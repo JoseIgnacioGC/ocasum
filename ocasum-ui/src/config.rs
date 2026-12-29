@@ -388,7 +388,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             schema_version: CURRENT_SCHEMA_VERSION,
-            paused: true,
+            paused: false,
             language: default_language(),
             logging_enabled: false,
             force_mode: ForceMode::NoForce,
@@ -844,6 +844,16 @@ fn migrate_toml_value(mut value: toml::Value, from_version: u32) -> toml::Value 
     value
 }
 
+fn log_config_issue(msg: &str) {
+    let path = app_data_dir().join("config-error.log");
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
 pub fn load_config() -> Config {
     let path = config_path();
     let legacy_path = legacy_app_data_dir().join("config.toml");
@@ -857,21 +867,42 @@ pub fn load_config() -> Config {
         }
     }
 
-    let raw_text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(_) => {
-            let cfg = Config::default();
-            let _ = save_config(&cfg);
-            return cfg;
+    if !path.exists() {
+        let cfg = Config::default();
+        let _ = save_config(&cfg);
+        return cfg;
+    }
+
+    let mut raw_text = None;
+    let mut last_read_err = None;
+    for _ in 0..4 {
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                raw_text = Some(text);
+                break;
+            }
+            Err(e) => {
+                last_read_err = Some(e.to_string());
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        }
+    }
+    let raw_text = match raw_text {
+        Some(t) => t,
+        None => {
+            log_config_issue(&format!(
+                "read_to_string failed: {}",
+                last_read_err.unwrap_or_default()
+            ));
+            return Config::default();
         }
     };
 
-    let parsed_value = match raw_text.parse::<toml::Value>() {
+    let parsed_value = match toml::from_str::<toml::Value>(&raw_text) {
         Ok(v) => v,
-        Err(_) => {
-            let cfg = Config::default();
-            let _ = save_config(&cfg);
-            return cfg;
+        Err(e) => {
+            log_config_issue(&format!("toml::from_str::<toml::Value> failed: {e}"));
+            return Config::default();
         }
     };
 
@@ -887,13 +918,25 @@ pub fn load_config() -> Config {
             let _ = fs::write(&backup_path, &raw_text);
         }
         let migrated = migrate_toml_value(parsed_value, version);
-        let mut cfg: Config = migrated.try_into().unwrap_or_default();
+        let mut cfg: Config = match migrated.try_into() {
+            Ok(c) => c,
+            Err(e) => {
+                log_config_issue(&format!("migrated try_into failed: {e}"));
+                Config::default()
+            }
+        };
         cfg.schema_version = CURRENT_SCHEMA_VERSION;
         let _ = save_config(&cfg);
         return cfg;
     }
 
-    let mut cfg: Config = parsed_value.try_into().unwrap_or_default();
+    let mut cfg: Config = match parsed_value.try_into() {
+        Ok(c) => c,
+        Err(e) => {
+            log_config_issue(&format!("try_into::<Config> failed: {e}"));
+            Config::default()
+        }
+    };
     cfg.schema_version = CURRENT_SCHEMA_VERSION;
     cfg
 }

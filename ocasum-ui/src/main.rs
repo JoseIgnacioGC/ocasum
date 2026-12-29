@@ -543,7 +543,10 @@ fn bind_f64_field(
         InputEvent::Change => {
             let txt = state.read(cx).value();
             if let Ok(parsed) = txt.trim().parse::<f64>() {
-                if parsed.is_finite() && (min..=max).contains(&parsed) {
+                if parsed.is_finite()
+                    && (min..=max).contains(&parsed)
+                    && (getter(&this.cfg) - parsed).abs() > 1e-6
+                {
                     setter(&mut this.cfg, parsed);
                     this.persist_and_sync();
                     cx.notify();
@@ -563,8 +566,10 @@ fn bind_f64_field(
             if txt.as_ref() != formatted {
                 state.update(cx, |s, cx| s.set_value(formatted, window, cx));
             }
-            setter(&mut this.cfg, val);
-            this.persist_and_sync();
+            if (getter(&this.cfg) - val).abs() > 1e-6 {
+                setter(&mut this.cfg, val);
+                this.persist_and_sync();
+            }
             this.editing_field = None;
             cx.notify();
         }

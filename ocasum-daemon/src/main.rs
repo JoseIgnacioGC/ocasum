@@ -909,7 +909,7 @@ fn main() {
 
     let cfg = load_config();
     logger::set_enabled(cfg.logging_enabled);
-    logger::log(&format!("daemon started v{}", env!("CARGO_PKG_VERSION")));
+    logger::log(&format!("daemon started v{}", env!("OCASUM_VERSION")));
     sync_autostart(cfg.autostart);
     sync_watchdog_task(cfg.autostart);
     conditions::ensure_gpu_sampler(cfg.skip_on_games && cfg.gpu_gaming_enabled, cfg.gpu_sample_secs);

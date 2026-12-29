@@ -181,22 +181,18 @@ begin
 
   if InstallState = isSameVersion then
   begin
-    Prompt := FmtMessage(
-      'Ocasum %1 is already installed.' + #13#10 + #13#10 +
-      'Do you want to reinstall and replace the existing installation?',
-      [InstalledVersion]
-    );
+    Prompt :=
+      'Ocasum ' + InstalledVersion + ' is already installed.' + #13#10#13#10 +
+      'Do you want to reinstall and replace the existing installation?';
     Reply := MsgBox(Prompt, mbConfirmation, MB_YESNO or MB_DEFBUTTON2);
     if Reply <> IDYES then
       Result := False;
   end
   else if InstallState = isDowngrade then
   begin
-    Prompt := FmtMessage(
-      'A newer version of Ocasum (%1) is already installed.' + #13#10 + #13#10 +
-      'Do you want to replace it with older version {#MyAppVersion}?',
-      [InstalledVersion]
-    );
+    Prompt :=
+      'A newer version of Ocasum (' + InstalledVersion + ') is already installed.' + #13#10#13#10 +
+      'Do you want to replace it with older version {#MyAppVersion}?';
     Reply := MsgBox(Prompt, mbConfirmation, MB_YESNO or MB_DEFBUTTON2);
     if Reply <> IDYES then
       Result := False;
@@ -208,12 +204,10 @@ begin
   if InstallState = isUpgrade then
   begin
     WizardForm.Caption := 'Update Ocasum';
-    WizardForm.WelcomeLabel1.Caption := FmtMessage('Update Ocasum to {#MyAppVersion}', []);
-    WizardForm.WelcomeLabel2.Caption := FmtMessage(
-      'Ocasum %1 is currently installed on your computer.' + #13#10 + #13#10 +
-      'This wizard will stop running Ocasum background processes and update your installation to {#MyAppVersion}, preserving your configuration.',
-      [InstalledVersion]
-    );
+    WizardForm.WelcomeLabel1.Caption := 'Update Ocasum to {#MyAppVersion}';
+    WizardForm.WelcomeLabel2.Caption :=
+      'Ocasum ' + InstalledVersion + ' is currently installed on your computer.' + #13#10#13#10 +
+      'This wizard will stop running Ocasum background processes and update your installation to {#MyAppVersion}, preserving your configuration.';
   end
   else if InstallState = isSameVersion then
   begin
