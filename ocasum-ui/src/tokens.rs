@@ -74,6 +74,7 @@ pub mod layout {
     pub const CURSOR_STRIP_HEIGHT: f32 = 68.0;
     pub const MOCKUP_WIDTH: f32 = 76.0;
     pub const MOCKUP_HEIGHT: f32 = 52.0;
+    #[cfg(debug_assertions)]
     pub const DEV_PANEL_WIDTH: f32 = 240.0;
     pub const DIMMED_OPACITY: f32 = 0.4;
 }
