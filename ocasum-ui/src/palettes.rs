@@ -1,4 +1,5 @@
 use crate::config::ThemeMode;
+use crate::tokens::colors;
 use gpui::{App, Hsla, rgb};
 use gpui_component::Theme;
 
@@ -22,32 +23,32 @@ impl UiPalette {
     pub fn resolve(mode: ThemeMode) -> Self {
         match mode {
             ThemeMode::Dark => Self {
-                chrome_bg: 0x111216,
-                body_bg: 0x181A20,
-                card_bg: 0x1F222A,
-                surface_alt: 0x282C36,
-                border: 0x313643,
-                text: 0xF4F4F6,
-                muted: 0x9CA3AF,
-                accent: 0xF97316,
-                accent_fg: 0x0B0C0E,
-                ok: 0x22C55E,
-                warn: 0xF59E0B,
-                danger: 0xEF4444,
+                chrome_bg: colors::DARK_CHROME_BG,
+                body_bg: colors::DARK_BODY_BG,
+                card_bg: colors::DARK_CARD_BG,
+                surface_alt: colors::DARK_SURFACE_ALT,
+                border: colors::DARK_BORDER,
+                text: colors::DARK_TEXT,
+                muted: colors::DARK_MUTED,
+                accent: colors::DARK_ACCENT,
+                accent_fg: colors::DARK_ACCENT_FG,
+                ok: colors::DARK_OK,
+                warn: colors::DARK_WARN,
+                danger: colors::DARK_DANGER,
             },
             ThemeMode::Light => Self {
-                chrome_bg: 0xECEAE4,
-                body_bg: 0xF8F7F4,
-                card_bg: 0xFFFFFF,
-                surface_alt: 0xF1EFEA,
-                border: 0xDFDCD4,
-                text: 0x18181B,
-                muted: 0x64646E,
-                accent: 0xEA580C,
-                accent_fg: 0xFFFFFF,
-                ok: 0x16A34A,
-                warn: 0xD97706,
-                danger: 0xDC2626,
+                chrome_bg: colors::LIGHT_CHROME_BG,
+                body_bg: colors::LIGHT_BODY_BG,
+                card_bg: colors::LIGHT_CARD_BG,
+                surface_alt: colors::LIGHT_SURFACE_ALT,
+                border: colors::LIGHT_BORDER,
+                text: colors::LIGHT_TEXT,
+                muted: colors::LIGHT_MUTED,
+                accent: colors::LIGHT_ACCENT,
+                accent_fg: colors::LIGHT_ACCENT_FG,
+                ok: colors::LIGHT_OK,
+                warn: colors::LIGHT_WARN,
+                danger: colors::LIGHT_DANGER,
             },
         }
     }

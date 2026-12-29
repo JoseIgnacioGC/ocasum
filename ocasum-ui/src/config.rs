@@ -1,12 +1,16 @@
+use crate::tokens::{brand, colors};
 use serde::{Deserialize, Serialize};
 use std::env;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::PathBuf;
 use std::ptr::null_mut;
 use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
     RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
+
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -219,8 +223,37 @@ impl Default for WallpaperSlot {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MonitorWallpaper {
+    pub monitor_id: String,
+    pub label: String,
+    pub light_path: String,
+    pub dark_path: String,
+}
+
 fn default_script_timeout_secs() -> u32 {
     30
+}
+
+fn default_schema_version() -> u32 {
+    CURRENT_SCHEMA_VERSION
+}
+
+fn default_language() -> String {
+    String::from("auto")
+}
+
+fn default_gpu_threshold_percent() -> u32 {
+    30
+}
+
+fn default_gpu_sample_secs() -> u32 {
+    5
+}
+
+fn default_als_lux_threshold() -> u32 {
+    150
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -267,12 +300,16 @@ pub struct DaemonStatus {
     pub last_script_errors: Vec<String>,
     pub last_error: String,
     pub version: String,
+    pub detected_monitors: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     pub paused: bool,
+    #[serde(default = "default_language")]
     pub language: String,
     pub logging_enabled: bool,
     pub force_mode: ForceMode,
@@ -287,6 +324,7 @@ pub struct Config {
     pub longitude: f64,
     pub sunrise_offset_min: i32,
     pub sunset_offset_min: i32,
+    pub postpone_hours: u32,
     pub postpone_minutes: u32,
     pub postponed_until_epoch: u64,
     pub windows_mode: AreaBehavior,
@@ -302,6 +340,11 @@ pub struct Config {
     pub switch_wallpaper: bool,
     pub light_wallpaper_slot: WallpaperSlot,
     pub dark_wallpaper_slot: WallpaperSlot,
+    pub per_monitor_wallpapers: bool,
+    pub monitor_wallpapers: Vec<MonitorWallpaper>,
+    pub use_theme_files: bool,
+    pub light_theme_path: String,
+    pub dark_theme_path: String,
     pub switch_accent_color: bool,
     pub light_accent_hex: String,
     pub dark_accent_hex: String,
@@ -311,6 +354,11 @@ pub struct Config {
     pub light_cursor_scheme: String,
     pub dark_cursor_scheme: String,
     pub skip_on_games: bool,
+    pub gpu_gaming_enabled: bool,
+    #[serde(default = "default_gpu_threshold_percent")]
+    pub gpu_threshold_percent: u32,
+    #[serde(default = "default_gpu_sample_secs")]
+    pub gpu_sample_secs: u32,
     pub skip_on_processes: bool,
     pub process_block_list: Vec<String>,
     pub require_idle: bool,
@@ -319,6 +367,9 @@ pub struct Config {
     pub notify_grace_min: u32,
     pub dark_on_energy_saver: bool,
     pub dark_on_battery: bool,
+    pub ac_resume_delay_secs: u32,
+    #[serde(default = "default_als_lux_threshold")]
+    pub als_lux_threshold: u32,
     pub hotkey_enabled: bool,
     pub toggle_hotkeys: Vec<HotkeyBinding>,
     pub force_light_hotkeys: Vec<HotkeyBinding>,
@@ -335,8 +386,9 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            schema_version: CURRENT_SCHEMA_VERSION,
             paused: true,
-            language: String::from("en-US"),
+            language: default_language(),
             logging_enabled: false,
             force_mode: ForceMode::NoForce,
             pause_on_rdp: false,
@@ -350,6 +402,7 @@ impl Default for Config {
             longitude: -70.6693,
             sunrise_offset_min: 0,
             sunset_offset_min: 0,
+            postpone_hours: 0,
             postpone_minutes: 15,
             postponed_until_epoch: 0,
             windows_mode: AreaBehavior::Adapt,
@@ -375,6 +428,11 @@ impl Default for Config {
                 position: WallpaperPosition::Fill,
                 solid_color: String::from("#141418"),
             },
+            per_monitor_wallpapers: false,
+            monitor_wallpapers: Vec::new(),
+            use_theme_files: false,
+            light_theme_path: String::new(),
+            dark_theme_path: String::new(),
             switch_accent_color: false,
             light_accent_hex: String::from("#EA580C"),
             dark_accent_hex: String::from("#F97316"),
@@ -384,6 +442,9 @@ impl Default for Config {
             light_cursor_scheme: String::from("W11 Tail Cursor Light Free by Jepri Creations"),
             dark_cursor_scheme: String::from("W11 Tail Cursor Dark Free by Jepri Creations"),
             skip_on_games: false,
+            gpu_gaming_enabled: false,
+            gpu_threshold_percent: default_gpu_threshold_percent(),
+            gpu_sample_secs: default_gpu_sample_secs(),
             skip_on_processes: false,
             process_block_list: Vec::new(),
             require_idle: false,
@@ -392,6 +453,8 @@ impl Default for Config {
             notify_grace_min: 5,
             dark_on_energy_saver: false,
             dark_on_battery: false,
+            ac_resume_delay_secs: 0,
+            als_lux_threshold: default_als_lux_threshold(),
             hotkey_enabled: false,
             toggle_hotkeys: Vec::new(),
             force_light_hotkeys: Vec::new(),
@@ -406,17 +469,6 @@ impl Default for Config {
         }
     }
 }
-
-pub const TASKBAR_DELAY_OPTIONS: [u32; 5] = [0, 400, 800, 1200, 2000];
-
-pub const ACCENT_SWATCHES: [&str; 12] = [
-    "#F97316", "#EA580C", "#F59E0B", "#EAB308", "#EF4444", "#EC4899", "#8B5CF6", "#6366F1",
-    "#3B82F6", "#0EA5E9", "#10B981", "#71717A",
-];
-
-pub const SOLID_COLOR_SWATCHES: [&str; 8] = [
-    "#F5F5F7", "#E4E4E7", "#CBD5E1", "#64748B", "#27272A", "#18181B", "#141418", "#0B0C0E",
-];
 
 pub const PROCESS_PRESETS: [&str; 6] = [
     "obs64.exe",
@@ -504,7 +556,14 @@ pub fn app_data_dir() -> PathBuf {
     env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("Umbra")
+        .join(brand::DATA_DIR_NAME)
+}
+
+pub fn legacy_app_data_dir() -> PathBuf {
+    env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(brand::LEGACY_DATA_DIR_NAME)
 }
 
 pub fn config_path() -> PathBuf {
@@ -516,7 +575,7 @@ pub fn status_path() -> PathBuf {
 }
 
 pub fn log_path() -> PathBuf {
-    app_data_dir().join("umbra-daemon.log")
+    app_data_dir().join(brand::LOG_FILE_NAME)
 }
 
 pub fn diagnostics_path() -> PathBuf {
@@ -532,6 +591,7 @@ pub fn load_daemon_status() -> DaemonStatus {
 
 #[derive(Serialize)]
 struct AnonymizedDiagnostics {
+    schema_version: u32,
     version: String,
     language: String,
     schedule_mode: String,
@@ -541,6 +601,8 @@ struct AnonymizedDiagnostics {
     logging_enabled: bool,
     pause_on_rdp: bool,
     switch_wallpaper: bool,
+    per_monitor_wallpapers: bool,
+    use_theme_files: bool,
     switch_cursors: bool,
     switch_accent_color: bool,
     accent_titlebar: bool,
@@ -550,12 +612,17 @@ struct AnonymizedDiagnostics {
     switch_lockscreen: bool,
     dark_color_filter: bool,
     skip_on_games: bool,
+    gpu_gaming_enabled: bool,
+    gpu_threshold_percent: u32,
+    gpu_sample_secs: u32,
     skip_on_processes: bool,
     blocked_process_count: usize,
     require_idle: bool,
     notify_before_switch: bool,
     dark_on_energy_saver: bool,
     dark_on_battery: bool,
+    ac_resume_delay_secs: u32,
+    als_lux_threshold: u32,
     hotkey_enabled: bool,
     hotkey_conflict_count: usize,
     scripts_enabled: bool,
@@ -580,6 +647,7 @@ pub fn export_anonymized_diagnostics(
         ForceMode::Dark => "dark",
     };
     let report = AnonymizedDiagnostics {
+        schema_version: cfg.schema_version,
         version,
         language: cfg.language.clone(),
         schedule_mode: cfg.schedule_mode.as_str().to_string(),
@@ -589,6 +657,8 @@ pub fn export_anonymized_diagnostics(
         logging_enabled: cfg.logging_enabled,
         pause_on_rdp: cfg.pause_on_rdp,
         switch_wallpaper: cfg.switch_wallpaper,
+        per_monitor_wallpapers: cfg.per_monitor_wallpapers,
+        use_theme_files: cfg.use_theme_files,
         switch_cursors: cfg.switch_cursors,
         switch_accent_color: cfg.switch_accent_color,
         accent_titlebar: cfg.accent_titlebar,
@@ -598,12 +668,17 @@ pub fn export_anonymized_diagnostics(
         switch_lockscreen: cfg.switch_lockscreen,
         dark_color_filter: cfg.dark_color_filter,
         skip_on_games: cfg.skip_on_games,
+        gpu_gaming_enabled: cfg.gpu_gaming_enabled,
+        gpu_threshold_percent: cfg.gpu_threshold_percent,
+        gpu_sample_secs: cfg.gpu_sample_secs,
         skip_on_processes: cfg.skip_on_processes,
         blocked_process_count: cfg.process_block_list.len(),
         require_idle: cfg.require_idle,
         notify_before_switch: cfg.notify_before_switch,
         dark_on_energy_saver: cfg.dark_on_energy_saver,
         dark_on_battery: cfg.dark_on_battery,
+        ac_resume_delay_secs: cfg.ac_resume_delay_secs,
+        als_lux_threshold: cfg.als_lux_threshold,
         hotkey_enabled: cfg.hotkey_enabled,
         hotkey_conflict_count: status.hotkey_conflicts.len(),
         scripts_enabled: cfg.scripts_enabled,
@@ -745,16 +820,81 @@ pub fn truncate_text_end(text: &str, max_chars: usize) -> String {
     format!("{head}…")
 }
 
+fn migrate_toml_value(mut value: toml::Value, from_version: u32) -> toml::Value {
+    if let Some(table) = value.as_table_mut() {
+        if from_version < 2 {
+            let total_postpone = table
+                .get("postpone_minutes")
+                .and_then(|v| v.as_integer())
+                .unwrap_or(15)
+                .max(0);
+            if !table.contains_key("postpone_hours") && total_postpone >= 60 {
+                let hrs = (total_postpone / 60).min(23);
+                let mins = total_postpone % 60;
+                table.insert("postpone_hours".to_string(), toml::Value::Integer(hrs));
+                table.insert("postpone_minutes".to_string(), toml::Value::Integer(mins));
+            }
+            table.insert(
+                "schema_version".to_string(),
+                toml::Value::Integer(CURRENT_SCHEMA_VERSION as i64),
+            );
+        }
+    }
+    value
+}
+
 pub fn load_config() -> Config {
     let path = config_path();
-    match fs::read_to_string(&path) {
-        Ok(text) => toml::from_str::<Config>(&text).unwrap_or_default(),
+    let legacy_path = legacy_app_data_dir().join("config.toml");
+
+    if !path.exists() && legacy_path.exists() {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(legacy_text) = fs::read_to_string(&legacy_path) {
+            let _ = fs::write(&path, legacy_text);
+        }
+    }
+
+    let raw_text = match fs::read_to_string(&path) {
+        Ok(text) => text,
         Err(_) => {
             let cfg = Config::default();
             let _ = save_config(&cfg);
-            cfg
+            return cfg;
         }
+    };
+
+    let parsed_value = match raw_text.parse::<toml::Value>() {
+        Ok(v) => v,
+        Err(_) => {
+            let cfg = Config::default();
+            let _ = save_config(&cfg);
+            return cfg;
+        }
+    };
+
+    let version = parsed_value
+        .get("schema_version")
+        .and_then(|v| v.as_integer())
+        .map(|n| n.max(0) as u32)
+        .unwrap_or(0);
+
+    if version < CURRENT_SCHEMA_VERSION {
+        let backup_path = path.with_file_name("config.toml.v1.bak");
+        if !backup_path.exists() {
+            let _ = fs::write(&backup_path, &raw_text);
+        }
+        let migrated = migrate_toml_value(parsed_value, version);
+        let mut cfg: Config = migrated.try_into().unwrap_or_default();
+        cfg.schema_version = CURRENT_SCHEMA_VERSION;
+        let _ = save_config(&cfg);
+        return cfg;
     }
+
+    let mut cfg: Config = parsed_value.try_into().unwrap_or_default();
+    cfg.schema_version = CURRENT_SCHEMA_VERSION;
+    cfg
 }
 
 pub fn save_config(cfg: &Config) -> Result<(), String> {
@@ -763,7 +903,13 @@ pub fn save_config(cfg: &Config) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let text = toml::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    fs::write(path, text).map_err(|e| e.to_string())
+    let tmp_path = path.with_file_name("config.toml.tmp");
+    {
+        let mut file = File::create(&tmp_path).map_err(|e| e.to_string())?;
+        file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+    }
+    fs::rename(&tmp_path, &path).map_err(|e| e.to_string())
 }
 
 pub fn to_wide(s: &str) -> Vec<u16> {
@@ -859,7 +1005,7 @@ pub fn list_cursor_schemes() -> Vec<String> {
 
 pub fn sync_daemon_autostart(enabled: bool, daemon_exe: Option<&PathBuf>) {
     let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
-    let value_name = to_wide("UmbraDaemon");
+    let value_name = to_wide(brand::RUN_VALUE_NAME);
     let mut hkey = null_mut();
     if unsafe {
         RegOpenKeyExW(
@@ -899,5 +1045,5 @@ pub fn sync_daemon_autostart(enabled: bool, daemon_exe: Option<&PathBuf>) {
 }
 
 pub fn hex_to_u32(hex: &str) -> u32 {
-    u32::from_str_radix(hex.trim().trim_start_matches('#'), 16).unwrap_or(0xF97316)
+    u32::from_str_radix(hex.trim().trim_start_matches('#'), 16).unwrap_or(colors::FALLBACK_ACCENT)
 }

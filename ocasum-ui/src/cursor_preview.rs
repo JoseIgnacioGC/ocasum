@@ -1,4 +1,5 @@
 use crate::config::{app_data_dir, query_cursor_scheme_paths, to_wide};
+use crate::tokens::colors;
 use std::collections::hash_map::DefaultHasher;
 use std::ffi::c_void;
 use std::fs;
@@ -332,9 +333,9 @@ pub fn cursor_strip_preview(scheme_name: &str, light: bool) -> Option<PathBuf> {
     }
     let fp = scheme_fingerprint(&all);
     let (tag, bg) = if light {
-        ("strip_l", Some((0xF3, 0xF2, 0xEE, 0xFF)))
+        ("strip_l", Some(colors::CURSOR_BG_LIGHT))
     } else {
-        ("strip_d", Some((0x16, 0x18, 0x1E, 0xFF)))
+        ("strip_d", Some(colors::CURSOR_BG_DARK))
     };
     ensure_rendered(scheme_name, tag, &chosen, 260, 68, 36, 22, bg, &fp)
 }
