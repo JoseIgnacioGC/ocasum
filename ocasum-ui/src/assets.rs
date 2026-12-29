@@ -2,14 +2,14 @@ use gpui::{AssetSource, Result, SharedString};
 use gpui_kit_assets::AllAssets;
 use std::borrow::Cow;
 
-const UMBRA_PNG: &[u8] = include_bytes!("../../assets/umbra.png");
+const OCASUM_PNG: &[u8] = include_bytes!("../../assets/ocasum.png");
 
-pub struct UmbraAssets;
+pub struct OcasumAssets;
 
-impl AssetSource for UmbraAssets {
+impl AssetSource for OcasumAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if path == "umbra.png" {
-            return Ok(Some(Cow::Borrowed(UMBRA_PNG)));
+        if path == "ocasum.png" {
+            return Ok(Some(Cow::Borrowed(OCASUM_PNG)));
         }
         AllAssets.load(path)
     }
@@ -17,7 +17,7 @@ impl AssetSource for UmbraAssets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut items = AllAssets.list(path)?;
         if path.is_empty() {
-            items.push(SharedString::from("umbra.png"));
+            items.push(SharedString::from("ocasum.png"));
         }
         Ok(items)
     }
