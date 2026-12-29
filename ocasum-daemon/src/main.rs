@@ -14,6 +14,8 @@ use std::env;
 use std::io::{self, Write};
 use std::process::Command;
 use std::ptr::{null, null_mut};
+use std::thread;
+use tauri_winrt_notification::{Duration as ToastDuration, Toast};
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -31,7 +33,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 
-const WINDOW_CLASS: &str = "UmbraDaemonWindowClass";
+const WINDOW_CLASS: &str = "OcasumDaemonWindowClass";
 const ERROR_HOTKEY_ALREADY_REGISTERED: u32 = 1409;
 const HOTKEY_TOGGLE_BASE: i32 = 100;
 const HOTKEY_LIGHT_BASE: i32 = 200;
@@ -43,6 +45,7 @@ const MAX_HOTKEYS_PER_ACTION: usize = 16;
 const TIMER_SCHEDULE_ID: usize = 1;
 const TIMER_CONDITION_ID: usize = 2;
 const TIMER_TASKBAR_ID: usize = 3;
+const TIMER_AC_RESUME_ID: usize = 4;
 const WM_TRAY_ICON: u32 = WM_APP + 1;
 const TRAY_UID: u32 = 1001;
 const MENU_TOGGLE: usize = 2001;
@@ -52,13 +55,20 @@ const MENU_RESET_AUTO: usize = 2004;
 const MENU_QUIT: usize = 2005;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 const PBT_APMPOWERSTATUSCHANGE: usize = 0x000A;
+const ALS_DEBOUNCE_SAMPLES: u8 = 2;
 
 struct DaemonState {
     cfg: Config,
     tray_visible: bool,
+    last_on_ac: bool,
     pending_auto_target: Option<ThemeMode>,
     pending_auto_source: SwitchSource,
     pending_taskbar_mode: Option<ThemeMode>,
+    notify_deferred_target: Option<ThemeMode>,
+    notify_deferred_source: SwitchSource,
+    notify_due_epoch: u64,
+    als_candidate_mode: Option<ThemeMode>,
+    als_candidate_count: u8,
     msg_reload: u32,
     msg_toggle: u32,
     msg_light: u32,
@@ -80,23 +90,45 @@ fn find_daemon_window() -> HWND {
 fn launch_ui() {
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let sibling = dir.join("umbra-ui.exe");
+            let sibling = dir.join("ocasum-ui.exe");
             if sibling.exists() {
                 let _ = Command::new(sibling).spawn();
                 return;
             }
             if let Some(root) = dir.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
                 let alt = root
-                    .join("umbra-ui")
+                    .join("ocasum-ui")
                     .join("target")
                     .join("release")
-                    .join("umbra-ui.exe");
+                    .join("ocasum-ui.exe");
                 if alt.exists() {
                     let _ = Command::new(alt).spawn();
                 }
             }
         }
     }
+}
+
+fn refresh_detected_monitors() {
+    let monitors = theme::enumerate_monitors();
+    update_status(|st| {
+        st.detected_monitors = monitors;
+    });
+}
+
+fn show_pre_switch_toast(grace_min: u32) {
+    let body = format!("Switching theme in {} min", grace_min);
+    thread::spawn(move || {
+        let _ = Toast::new(Toast::POWERSHELL_APP_ID)
+            .title("Ocasum")
+            .text1(&body)
+            .duration(ToastDuration::Short)
+            .show();
+    });
+}
+
+fn is_polling_schedule(mode: ScheduleMode) -> bool {
+    matches!(mode, ScheduleMode::NightLight | ScheduleMode::AmbientSensor)
 }
 
 fn make_notify_data(hwnd: HWND) -> NOTIFYICONDATAW {
@@ -113,7 +145,7 @@ fn make_notify_data(hwnd: HWND) -> NOTIFYICONDATAW {
     } else {
         unsafe { LoadIconW(null_mut(), IDI_APPLICATION) }
     };
-    let tip = "Umbra";
+    let tip = "Ocasum";
     for (dst, ch) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
         *dst = ch;
     }
@@ -178,15 +210,30 @@ fn update_hotkeys(hwnd: HWND, cfg: &Config) {
     let mut conflicts: Vec<String> = Vec::new();
     if cfg.hotkey_enabled {
         register_hotkey_group(hwnd, HOTKEY_TOGGLE_BASE, &cfg.toggle_hotkeys, &mut conflicts);
-        register_hotkey_group(hwnd, HOTKEY_LIGHT_BASE, &cfg.force_light_hotkeys, &mut conflicts);
-        register_hotkey_group(hwnd, HOTKEY_DARK_BASE, &cfg.force_dark_hotkeys, &mut conflicts);
+        register_hotkey_group(
+            hwnd,
+            HOTKEY_LIGHT_BASE,
+            &cfg.force_light_hotkeys,
+            &mut conflicts,
+        );
+        register_hotkey_group(
+            hwnd,
+            HOTKEY_DARK_BASE,
+            &cfg.force_dark_hotkeys,
+            &mut conflicts,
+        );
         register_hotkey_group(
             hwnd,
             HOTKEY_RESET_AUTO_BASE,
             &cfg.reset_auto_hotkeys,
             &mut conflicts,
         );
-        register_hotkey_group(hwnd, HOTKEY_POSTPONE_BASE, &cfg.postpone_hotkeys, &mut conflicts);
+        register_hotkey_group(
+            hwnd,
+            HOTKEY_POSTPONE_BASE,
+            &cfg.postpone_hotkeys,
+            &mut conflicts,
+        );
         register_hotkey_group(
             hwnd,
             HOTKEY_PAUSE_TOGGLE_BASE,
@@ -233,24 +280,29 @@ fn apply_forced(hwnd: HWND, state: &mut DaemonState, mode: ThemeMode, source: Sw
         update_status(|st| st.last_error = e);
     }
     state.pending_auto_target = None;
+    state.notify_deferred_target = None;
+    state.als_candidate_mode = None;
+    state.als_candidate_count = 0;
     unsafe {
         KillTimer(hwnd, TIMER_SCHEDULE_ID);
         KillTimer(hwnd, TIMER_CONDITION_ID);
+        KillTimer(hwnd, TIMER_AC_RESUME_ID);
     }
     apply_with_taskbar_timer(hwnd, state, mode, source);
 }
 
 fn postpone_next(state: &mut DaemonState) {
-    let until = conditions::now_unix_secs()
-        .saturating_add((state.cfg.postpone_minutes as u64) * 60);
+    let duration_secs = state.cfg.postpone_duration_secs();
+    let until = conditions::now_unix_secs().saturating_add(duration_secs);
     state.cfg.postponed_until_epoch = until;
+    state.notify_deferred_target = None;
     if let Err(e) = save_config(&state.cfg) {
         logger::log(&format!("save_config failed: {}", e));
         update_status(|st| st.last_error = e);
     }
     logger::log(&format!(
-        "postponed switches for {} minutes",
-        state.cfg.postpone_minutes
+        "postponed switches for {}h {}m ({}s)",
+        state.cfg.postpone_hours, state.cfg.postpone_minutes, duration_secs
     ));
 }
 
@@ -259,7 +311,7 @@ fn arm_schedule_timer(hwnd: HWND, cfg: &Config) {
         KillTimer(hwnd, TIMER_SCHEDULE_ID);
     }
     if cfg.schedule_enabled && !cfg.paused && cfg.force_mode == ForceMode::NoForce {
-        if cfg.schedule_mode == ScheduleMode::NightLight {
+        if is_polling_schedule(cfg.schedule_mode) {
             unsafe {
                 SetTimer(hwnd, TIMER_CONDITION_ID, 30_000, None);
             }
@@ -285,16 +337,70 @@ fn try_auto_apply(hwnd: HWND, state: &mut DaemonState, target: ThemeMode, source
         return;
     }
     state.pending_auto_target = None;
+    if theme::current_mode() == target {
+        state.notify_deferred_target = None;
+        if !(state.cfg.schedule_enabled
+            && !state.cfg.paused
+            && is_polling_schedule(state.cfg.schedule_mode))
+        {
+            unsafe {
+                KillTimer(hwnd, TIMER_CONDITION_ID);
+            }
+        }
+        return;
+    }
+    if state.cfg.notify_before_switch && state.cfg.notify_grace_min > 0 {
+        let now = conditions::now_unix_secs();
+        if state.notify_deferred_target == Some(target) {
+            if now < state.notify_due_epoch {
+                unsafe {
+                    SetTimer(hwnd, TIMER_CONDITION_ID, 15_000, None);
+                }
+                return;
+            }
+            state.notify_deferred_target = None;
+        } else {
+            state.notify_deferred_target = Some(target);
+            state.notify_deferred_source = source;
+            state.notify_due_epoch =
+                now.saturating_add((state.cfg.notify_grace_min as u64).saturating_mul(60));
+            show_pre_switch_toast(state.cfg.notify_grace_min);
+            logger::log(&format!(
+                "pre-switch toast shown; deferring {} switch by {} min",
+                target.as_str(),
+                state.cfg.notify_grace_min
+            ));
+            unsafe {
+                SetTimer(hwnd, TIMER_CONDITION_ID, 15_000, None);
+            }
+            return;
+        }
+    } else {
+        state.notify_deferred_target = None;
+    }
     if !(state.cfg.schedule_enabled
         && !state.cfg.paused
-        && state.cfg.schedule_mode == ScheduleMode::NightLight)
+        && is_polling_schedule(state.cfg.schedule_mode))
     {
         unsafe {
             KillTimer(hwnd, TIMER_CONDITION_ID);
         }
     }
-    if theme::current_mode() != target {
-        apply_with_taskbar_timer(hwnd, state, target, source);
+    apply_with_taskbar_timer(hwnd, state, target, source);
+}
+
+fn resolve_als_debounced(state: &mut DaemonState) -> Option<ThemeMode> {
+    let reading = theme::read_als_mode(&state.cfg)?;
+    if state.als_candidate_mode == Some(reading) {
+        state.als_candidate_count = state.als_candidate_count.saturating_add(1);
+    } else {
+        state.als_candidate_mode = Some(reading);
+        state.als_candidate_count = 1;
+    }
+    if state.als_candidate_count >= ALS_DEBOUNCE_SAMPLES {
+        Some(reading)
+    } else {
+        None
     }
 }
 
@@ -302,6 +408,7 @@ fn evaluate_power_and_schedule(hwnd: HWND, state: &mut DaemonState, source: Swit
     if state.cfg.paused || state.cfg.force_mode != ForceMode::NoForce {
         return;
     }
+    theme::refresh_geolocation_if_needed(&state.cfg);
     if conditions::power_forces_dark(&state.cfg) {
         let eff_source = match source {
             SwitchSource::Resume => SwitchSource::Resume,
@@ -312,7 +419,22 @@ fn evaluate_power_and_schedule(hwnd: HWND, state: &mut DaemonState, source: Swit
         return;
     }
     if state.cfg.schedule_enabled {
-        let target = theme::scheduled_mode(&state.cfg);
+        let target = if state.cfg.schedule_mode == ScheduleMode::AmbientSensor {
+            match resolve_als_debounced(state) {
+                Some(m) => m,
+                None => {
+                    if theme::read_als_mode(&state.cfg).is_some() {
+                        arm_schedule_timer(hwnd, &state.cfg);
+                        return;
+                    }
+                    theme::scheduled_mode(&state.cfg)
+                }
+            }
+        } else {
+            state.als_candidate_mode = None;
+            state.als_candidate_count = 0;
+            theme::scheduled_mode(&state.cfg)
+        };
         try_auto_apply(hwnd, state, target, source);
         arm_schedule_timer(hwnd, &state.cfg);
     }
@@ -320,6 +442,7 @@ fn evaluate_power_and_schedule(hwnd: HWND, state: &mut DaemonState, source: Swit
 
 fn reset_to_auto(hwnd: HWND, state: &mut DaemonState) {
     state.cfg.force_mode = ForceMode::NoForce;
+    state.notify_deferred_target = None;
     if let Err(e) = save_config(&state.cfg) {
         logger::log(&format!("save_config failed: {}", e));
         update_status(|st| st.last_error = e);
@@ -336,9 +459,11 @@ fn toggle_paused(hwnd: HWND, state: &mut DaemonState) {
     }
     if state.cfg.paused {
         state.pending_auto_target = None;
+        state.notify_deferred_target = None;
         unsafe {
             KillTimer(hwnd, TIMER_SCHEDULE_ID);
             KillTimer(hwnd, TIMER_CONDITION_ID);
+            KillTimer(hwnd, TIMER_AC_RESUME_ID);
         }
         logger::log("daemon paused");
     } else {
@@ -355,8 +480,8 @@ fn show_tray_menu(hwnd: HWND) {
     let label_toggle = to_wide("Toggle Light / Dark");
     let label_reset = to_wide("Reset to Auto");
     let label_postpone = to_wide("Postpone Next Switch");
-    let label_ui = to_wide("Open Umbra");
-    let label_quit = to_wide("Exit Umbra Daemon");
+    let label_ui = to_wide("Open Ocasum");
+    let label_quit = to_wide("Exit Ocasum Daemon");
     unsafe {
         AppendMenuW(hmenu, MF_STRING, MENU_TOGGLE, label_toggle.as_ptr());
         AppendMenuW(hmenu, MF_STRING, MENU_RESET_AUTO, label_reset.as_ptr());
@@ -398,12 +523,22 @@ unsafe extern "system" fn wnd_proc(
             logger::log("config reloaded");
             sync_autostart(state.cfg.autostart);
             sync_watchdog_task(state.cfg.autostart);
+            conditions::ensure_gpu_sampler(
+                state.cfg.skip_on_games && state.cfg.gpu_gaming_enabled,
+                state.cfg.gpu_sample_secs,
+            );
+            refresh_detected_monitors();
+            theme::refresh_geolocation_if_needed(&state.cfg);
             update_hotkeys(hwnd, &state.cfg);
             update_tray(hwnd, state);
+            state.als_candidate_mode = None;
+            state.als_candidate_count = 0;
             if state.cfg.paused || state.cfg.force_mode != ForceMode::NoForce {
+                state.notify_deferred_target = None;
                 unsafe {
                     KillTimer(hwnd, TIMER_SCHEDULE_ID);
                     KillTimer(hwnd, TIMER_CONDITION_ID);
+                    KillTimer(hwnd, TIMER_AC_RESUME_ID);
                 }
             } else {
                 arm_schedule_timer(hwnd, &state.cfg);
@@ -478,13 +613,16 @@ unsafe extern "system" fn wnd_proc(
                 true
             }
             WM_TIMER if wparam == TIMER_CONDITION_ID => {
-                if let Some(target) = state.pending_auto_target {
+                if let Some(target) = state.notify_deferred_target {
+                    let source = state.notify_deferred_source;
+                    try_auto_apply(hwnd, state, target, source);
+                } else if let Some(target) = state.pending_auto_target {
                     let source = state.pending_auto_source;
                     try_auto_apply(hwnd, state, target, source);
                 } else if state.cfg.schedule_enabled
                     && !state.cfg.paused
                     && state.cfg.force_mode == ForceMode::NoForce
-                    && state.cfg.schedule_mode == ScheduleMode::NightLight
+                    && is_polling_schedule(state.cfg.schedule_mode)
                 {
                     evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule);
                 } else {
@@ -503,15 +641,42 @@ unsafe extern "system" fn wnd_proc(
                 }
                 true
             }
-            WM_POWERBROADCAST
-                if wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMPOWERSTATUSCHANGE =>
-            {
-                let source = if wparam == PBT_APMRESUMEAUTOMATIC {
-                    SwitchSource::Resume
+            WM_TIMER if wparam == TIMER_AC_RESUME_ID => {
+                unsafe {
+                    KillTimer(hwnd, TIMER_AC_RESUME_ID);
+                }
+                evaluate_power_and_schedule(hwnd, state, SwitchSource::Battery);
+                true
+            }
+            WM_POWERBROADCAST if wparam == PBT_APMRESUMEAUTOMATIC => {
+                state.last_on_ac = conditions::is_on_ac_power();
+                evaluate_power_and_schedule(hwnd, state, SwitchSource::Resume);
+                true
+            }
+            WM_POWERBROADCAST if wparam == PBT_APMPOWERSTATUSCHANGE => {
+                let now_on_ac = conditions::is_on_ac_power();
+                let plugged_in = !state.last_on_ac && now_on_ac;
+                state.last_on_ac = now_on_ac;
+                if plugged_in && state.cfg.ac_resume_delay_secs > 0 {
+                    unsafe {
+                        KillTimer(hwnd, TIMER_AC_RESUME_ID);
+                        SetTimer(
+                            hwnd,
+                            TIMER_AC_RESUME_ID,
+                            state.cfg.ac_resume_delay_secs.saturating_mul(1000),
+                            None,
+                        );
+                    }
+                    logger::log(&format!(
+                        "AC power restored; delaying re-evaluation by {}s",
+                        state.cfg.ac_resume_delay_secs
+                    ));
                 } else {
-                    SwitchSource::Battery
-                };
-                evaluate_power_and_schedule(hwnd, state, source);
+                    unsafe {
+                        KillTimer(hwnd, TIMER_AC_RESUME_ID);
+                    }
+                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Battery);
+                }
                 true
             }
             WM_TRAY_ICON => {
@@ -556,6 +721,7 @@ unsafe extern "system" fn wnd_proc(
                     KillTimer(hwnd, TIMER_SCHEDULE_ID);
                     KillTimer(hwnd, TIMER_CONDITION_ID);
                     KillTimer(hwnd, TIMER_TASKBAR_ID);
+                    KillTimer(hwnd, TIMER_AC_RESUME_ID);
                 }
                 if state.tray_visible {
                     let nid = make_notify_data(hwnd);
@@ -586,7 +752,7 @@ fn handle_cli_command(arg: &str) -> bool {
     match arg {
         "--toggle" => {
             if !hwnd.is_null() {
-                let m = unsafe { RegisterWindowMessageW(to_wide("UMBRA_TOGGLE_NOW").as_ptr()) };
+                let m = unsafe { RegisterWindowMessageW(to_wide("OCASUM_TOGGLE_NOW").as_ptr()) };
                 unsafe { PostMessageW(hwnd, m, 0, 0) };
             } else {
                 let next = theme::current_mode().toggled();
@@ -603,7 +769,7 @@ fn handle_cli_command(arg: &str) -> bool {
         }
         "--light" => {
             if !hwnd.is_null() {
-                let m = unsafe { RegisterWindowMessageW(to_wide("UMBRA_APPLY_LIGHT").as_ptr()) };
+                let m = unsafe { RegisterWindowMessageW(to_wide("OCASUM_APPLY_LIGHT").as_ptr()) };
                 unsafe { PostMessageW(hwnd, m, 0, 0) };
             } else {
                 cfg.force_mode = ForceMode::Light;
@@ -616,7 +782,7 @@ fn handle_cli_command(arg: &str) -> bool {
         }
         "--dark" => {
             if !hwnd.is_null() {
-                let m = unsafe { RegisterWindowMessageW(to_wide("UMBRA_APPLY_DARK").as_ptr()) };
+                let m = unsafe { RegisterWindowMessageW(to_wide("OCASUM_APPLY_DARK").as_ptr()) };
                 unsafe { PostMessageW(hwnd, m, 0, 0) };
             } else {
                 cfg.force_mode = ForceMode::Dark;
@@ -629,7 +795,7 @@ fn handle_cli_command(arg: &str) -> bool {
         }
         "--reset-auto" => {
             if !hwnd.is_null() {
-                let m = unsafe { RegisterWindowMessageW(to_wide("UMBRA_RESET_AUTO").as_ptr()) };
+                let m = unsafe { RegisterWindowMessageW(to_wide("OCASUM_RESET_AUTO").as_ptr()) };
                 unsafe { PostMessageW(hwnd, m, 0, 0) };
             } else {
                 cfg.force_mode = ForceMode::NoForce;
@@ -649,11 +815,10 @@ fn handle_cli_command(arg: &str) -> bool {
         }
         "--postpone" => {
             if !hwnd.is_null() {
-                let m = unsafe { RegisterWindowMessageW(to_wide("UMBRA_POSTPONE").as_ptr()) };
+                let m = unsafe { RegisterWindowMessageW(to_wide("OCASUM_POSTPONE").as_ptr()) };
                 unsafe { PostMessageW(hwnd, m, 0, 0) };
             } else {
-                let until = conditions::now_unix_secs()
-                    .saturating_add((cfg.postpone_minutes as u64) * 60);
+                let until = conditions::now_unix_secs().saturating_add(cfg.postpone_duration_secs());
                 cfg.postponed_until_epoch = until;
                 let _ = save_config(&cfg);
             }
@@ -669,14 +834,14 @@ fn handle_cli_command(arg: &str) -> bool {
         }
         "--reload" => {
             if !hwnd.is_null() {
-                let m = unsafe { RegisterWindowMessageW(to_wide("UMBRA_RELOAD_CONFIG").as_ptr()) };
+                let m = unsafe { RegisterWindowMessageW(to_wide("OCASUM_RELOAD_CONFIG").as_ptr()) };
                 unsafe { PostMessageW(hwnd, m, 0, 0) };
             }
             true
         }
         "--quit" => {
             if !hwnd.is_null() {
-                let m = unsafe { RegisterWindowMessageW(to_wide("UMBRA_QUIT").as_ptr()) };
+                let m = unsafe { RegisterWindowMessageW(to_wide("OCASUM_QUIT").as_ptr()) };
                 unsafe { PostMessageW(hwnd, m, 0, 0) };
             }
             true
@@ -701,14 +866,17 @@ fn main() {
     logger::log(&format!("daemon started v{}", env!("CARGO_PKG_VERSION")));
     sync_autostart(cfg.autostart);
     sync_watchdog_task(cfg.autostart);
+    conditions::ensure_gpu_sampler(cfg.skip_on_games && cfg.gpu_gaming_enabled, cfg.gpu_sample_secs);
+    refresh_detected_monitors();
+    theme::refresh_geolocation_if_needed(&cfg);
 
-    let msg_reload = unsafe { RegisterWindowMessageW(to_wide("UMBRA_RELOAD_CONFIG").as_ptr()) };
-    let msg_toggle = unsafe { RegisterWindowMessageW(to_wide("UMBRA_TOGGLE_NOW").as_ptr()) };
-    let msg_light = unsafe { RegisterWindowMessageW(to_wide("UMBRA_APPLY_LIGHT").as_ptr()) };
-    let msg_dark = unsafe { RegisterWindowMessageW(to_wide("UMBRA_APPLY_DARK").as_ptr()) };
-    let msg_reset_auto = unsafe { RegisterWindowMessageW(to_wide("UMBRA_RESET_AUTO").as_ptr()) };
-    let msg_postpone = unsafe { RegisterWindowMessageW(to_wide("UMBRA_POSTPONE").as_ptr()) };
-    let msg_quit = unsafe { RegisterWindowMessageW(to_wide("UMBRA_QUIT").as_ptr()) };
+    let msg_reload = unsafe { RegisterWindowMessageW(to_wide("OCASUM_RELOAD_CONFIG").as_ptr()) };
+    let msg_toggle = unsafe { RegisterWindowMessageW(to_wide("OCASUM_TOGGLE_NOW").as_ptr()) };
+    let msg_light = unsafe { RegisterWindowMessageW(to_wide("OCASUM_APPLY_LIGHT").as_ptr()) };
+    let msg_dark = unsafe { RegisterWindowMessageW(to_wide("OCASUM_APPLY_DARK").as_ptr()) };
+    let msg_reset_auto = unsafe { RegisterWindowMessageW(to_wide("OCASUM_RESET_AUTO").as_ptr()) };
+    let msg_postpone = unsafe { RegisterWindowMessageW(to_wide("OCASUM_POSTPONE").as_ptr()) };
+    let msg_quit = unsafe { RegisterWindowMessageW(to_wide("OCASUM_QUIT").as_ptr()) };
 
     let hinstance = unsafe { GetModuleHandleW(null()) };
     let cls_w = to_wide(WINDOW_CLASS);
@@ -728,7 +896,7 @@ fn main() {
         RegisterClassW(&wc);
     }
 
-    let title_w = to_wide("Umbra Daemon");
+    let title_w = to_wide("Ocasum Background Service");
     let hwnd = unsafe {
         CreateWindowExW(
             0,
@@ -753,9 +921,15 @@ fn main() {
         let mut st = DaemonState {
             cfg,
             tray_visible: false,
+            last_on_ac: conditions::is_on_ac_power(),
             pending_auto_target: None,
             pending_auto_source: SwitchSource::Schedule,
             pending_taskbar_mode: None,
+            notify_deferred_target: None,
+            notify_deferred_source: SwitchSource::Schedule,
+            notify_due_epoch: 0,
+            als_candidate_mode: None,
+            als_candidate_count: 0,
             msg_reload,
             msg_toggle,
             msg_light,

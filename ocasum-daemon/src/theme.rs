@@ -4,12 +4,27 @@ use crate::config::{
     WallpaperSlot, to_wide, update_status,
 };
 use crate::logger;
+use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 use std::ptr::{null, null_mut};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+use windows::Devices::Geolocation::{GeolocationAccessStatus, Geolocator};
+use windows::Devices::Sensors::LightSensor;
+use windows::Win32::Foundation::{COLORREF, S_FALSE, S_OK};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
+use windows::Win32::UI::Shell::{
+    DESKTOP_WALLPAPER_POSITION, DSD_FORWARD, DWPOS_CENTER, DWPOS_FILL, DWPOS_FIT, DWPOS_SPAN,
+    DWPOS_STRETCH, DWPOS_TILE, DesktopWallpaper, IDesktopWallpaper,
+};
+use windows::core::{BSTR, GUID, HRESULT, IUnknown, Interface, PCWSTR};
 use windows_sys::Win32::Foundation::SYSTEMTIME;
 use windows_sys::Win32::Graphics::Gdi::COLOR_DESKTOP;
 use windows_sys::Win32::System::Registry::{
@@ -28,7 +43,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_RECORDED_SCRIPT_ERRORS: usize = 20;
+const GEO_REFRESH_INTERVAL_SECS: u64 = 1800;
 const NIGHT_LIGHT_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\DefaultAccount\Current\default$windows.data.bluelightreduction.bluelightreductionstate\windows.data.bluelightreduction.bluelightreductionstate";
+
+const CLSID_THEME_MANAGER: GUID = GUID::from_u128(0xc04b329e_5823_4415_9c93_ba44688947b0);
+const IID_ITHEME_MANAGER: GUID = GUID::from_u128(0x0646ebbe_c1b7_4045_8fd0_ffd65d3fc792);
 
 const CURSOR_KEYS: [&str; 17] = [
     "Arrow",
@@ -49,6 +68,54 @@ const CURSOR_KEYS: [&str; 17] = [
     "Pin",
     "Person",
 ];
+
+static CACHED_GEO_COORDS: Mutex<Option<(f64, f64)>> = Mutex::new(None);
+static LAST_GEO_FETCH_EPOCH: AtomicU64 = AtomicU64::new(0);
+static GEO_FETCH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct ComGuard {
+    should_uninit: bool,
+}
+
+impl ComGuard {
+    fn apartment() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Self {
+            should_uninit: hr == S_OK || hr == S_FALSE,
+        }
+    }
+
+    fn multithreaded() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Self {
+            should_uninit: hr == S_OK || hr == S_FALSE,
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+#[repr(C)]
+struct IThemeManagerVtbl {
+    query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    get_current_theme: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+    apply_theme: unsafe extern "system" fn(*mut c_void, *const u16) -> HRESULT,
+}
+
+#[repr(C)]
+struct IThemeManagerRaw {
+    vtbl: *const IThemeManagerVtbl,
+}
 
 pub fn current_mode() -> ThemeMode {
     match query_reg_dword(
@@ -282,6 +349,54 @@ fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
     Some((r, g, b))
 }
 
+fn create_desktop_wallpaper() -> Option<IDesktopWallpaper> {
+    unsafe {
+        CoCreateInstance(&DesktopWallpaper, None, CLSCTX_LOCAL_SERVER)
+            .or_else(|_| CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL))
+            .ok()
+    }
+}
+
+fn get_monitor_ids_from(dw: &IDesktopWallpaper) -> Vec<(String, String)> {
+    let Ok(count) = (unsafe { dw.GetMonitorDevicePathCount() }) else {
+        return Vec::new();
+    };
+    let mut result = Vec::with_capacity(count as usize);
+    for idx in 0..count {
+        if let Ok(pw) = unsafe { dw.GetMonitorDevicePathAt(idx) } {
+            if !pw.is_null() {
+                let id = unsafe { pw.to_string().unwrap_or_default() };
+                unsafe {
+                    CoTaskMemFree(Some(pw.as_ptr() as *const c_void));
+                }
+                if !id.is_empty() {
+                    result.push((id, format!("Monitor {}", idx + 1)));
+                }
+            }
+        }
+    }
+    result
+}
+
+pub fn enumerate_monitors() -> Vec<(String, String)> {
+    let _com = ComGuard::apartment();
+    let Some(dw) = create_desktop_wallpaper() else {
+        return Vec::new();
+    };
+    get_monitor_ids_from(&dw)
+}
+
+fn wallpaper_position_dw(pos: WallpaperPosition) -> DESKTOP_WALLPAPER_POSITION {
+    match pos {
+        WallpaperPosition::Fill => DWPOS_FILL,
+        WallpaperPosition::Fit => DWPOS_FIT,
+        WallpaperPosition::Stretch => DWPOS_STRETCH,
+        WallpaperPosition::Tile => DWPOS_TILE,
+        WallpaperPosition::Center => DWPOS_CENTER,
+        WallpaperPosition::Span => DWPOS_SPAN,
+    }
+}
+
 fn apply_wallpaper_position(pos: WallpaperPosition) {
     let (style, tile) = match pos {
         WallpaperPosition::Fill => ("10", "0"),
@@ -295,14 +410,94 @@ fn apply_wallpaper_position(pos: WallpaperPosition) {
     set_reg_sz(r"Control Panel\Desktop", Some("TileWallpaper"), tile);
 }
 
-fn apply_wallpaper_slot(slot: &WallpaperSlot) {
+fn apply_spotlight(dw: Option<&IDesktopWallpaper>) {
+    set_reg_dword(
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\Wallpapers",
+        "BackgroundType",
+        3,
+    );
+    set_reg_dword(
+        r"Software\Microsoft\Windows\CurrentVersion\DesktopSpotlight\Settings",
+        "EnabledState",
+        1,
+    );
+    if let Some(wallpaper) = dw {
+        unsafe {
+            let _ = wallpaper.AdvanceSlideshow(PCWSTR::null(), DSD_FORWARD);
+        }
+    }
+    broadcast_setting_change("Desktop");
+}
+
+fn apply_solid_color(hex: &str, dw: Option<&IDesktopWallpaper>, monitor_id: Option<&str>) {
+    set_reg_dword(
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\Wallpapers",
+        "BackgroundType",
+        1,
+    );
+    let empty_w = to_wide("");
+    if let Some(wallpaper) = dw {
+        let mon_w = monitor_id.map(to_wide);
+        let mon_ptr = mon_w
+            .as_ref()
+            .map(|v| PCWSTR(v.as_ptr()))
+            .unwrap_or(PCWSTR::null());
+        unsafe {
+            let _ = wallpaper.SetWallpaper(mon_ptr, PCWSTR(empty_w.as_ptr()));
+        }
+    } else {
+        unsafe {
+            SystemParametersInfoW(
+                SPI_SETDESKWALLPAPER,
+                0,
+                empty_w.as_ptr() as *mut _,
+                SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+            );
+        }
+    }
+    if let Some((r, g, b)) = parse_hex_rgb(hex) {
+        set_reg_sz(
+            r"Control Panel\Colors",
+            Some("Background"),
+            &format!("{} {} {}", r, g, b),
+        );
+        let colorref: u32 = (r as u32) | ((g as u32) << 8) | ((b as u32) << 16);
+        if let Some(wallpaper) = dw {
+            unsafe {
+                let _ = wallpaper.SetBackgroundColor(COLORREF(colorref));
+            }
+        }
+        let idx = COLOR_DESKTOP as i32;
+        unsafe {
+            windows_sys::Win32::Graphics::Gdi::SetSysColors(1, &idx, &colorref);
+        }
+    }
+}
+
+fn apply_single_wallpaper(slot: &WallpaperSlot, dw: Option<&IDesktopWallpaper>) {
     match slot.mode {
         WallpaperMode::Picture => {
             if slot.path.is_empty() || !Path::new(&slot.path).exists() {
                 return;
             }
+            set_reg_dword(
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\Wallpapers",
+                "BackgroundType",
+                0,
+            );
             apply_wallpaper_position(slot.position);
             let path_w = to_wide(&slot.path);
+            if let Some(wallpaper) = dw {
+                unsafe {
+                    let _ = wallpaper.SetPosition(wallpaper_position_dw(slot.position));
+                    if wallpaper
+                        .SetWallpaper(PCWSTR::null(), PCWSTR(path_w.as_ptr()))
+                        .is_ok()
+                    {
+                        return;
+                    }
+                }
+            }
             unsafe {
                 SystemParametersInfoW(
                     SPI_SETDESKWALLPAPER,
@@ -313,29 +508,127 @@ fn apply_wallpaper_slot(slot: &WallpaperSlot) {
             }
         }
         WallpaperMode::SolidColor => {
-            let empty_w = to_wide("");
-            unsafe {
-                SystemParametersInfoW(
-                    SPI_SETDESKWALLPAPER,
+            apply_solid_color(&slot.solid_color, dw, None);
+        }
+        WallpaperMode::Spotlight => {
+            apply_spotlight(dw);
+        }
+    }
+}
+
+fn apply_wallpaper_for_mode(mode: ThemeMode, cfg: &Config, slot: &WallpaperSlot) {
+    let _com = ComGuard::apartment();
+    let dw = create_desktop_wallpaper();
+    if !cfg.per_monitor_wallpapers {
+        apply_single_wallpaper(slot, dw.as_ref());
+        return;
+    }
+    let Some(wallpaper) = dw else {
+        apply_single_wallpaper(slot, None);
+        return;
+    };
+    let monitors = get_monitor_ids_from(&wallpaper);
+    if monitors.is_empty() {
+        apply_single_wallpaper(slot, Some(&wallpaper));
+        return;
+    }
+    unsafe {
+        let _ = wallpaper.SetPosition(wallpaper_position_dw(slot.position));
+    }
+    apply_wallpaper_position(slot.position);
+    let mut applied_any = false;
+    for (mon_id, _) in &monitors {
+        let entry = cfg
+            .monitor_wallpapers
+            .iter()
+            .find(|m| m.monitor_id == *mon_id);
+        let override_path = entry.map(|m| match mode {
+            ThemeMode::Light => m.light_path.as_str(),
+            ThemeMode::Dark => m.dark_path.as_str(),
+        });
+        if let Some(p) = override_path {
+            if !p.is_empty() && Path::new(p).exists() {
+                set_reg_dword(
+                    r"Software\Microsoft\Windows\CurrentVersion\Explorer\Wallpapers",
+                    "BackgroundType",
                     0,
-                    empty_w.as_ptr() as *mut _,
-                    SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
                 );
-            }
-            if let Some((r, g, b)) = parse_hex_rgb(&slot.solid_color) {
-                set_reg_sz(
-                    r"Control Panel\Colors",
-                    Some("Background"),
-                    &format!("{} {} {}", r, g, b),
-                );
-                let colorref: u32 = (r as u32) | ((g as u32) << 8) | ((b as u32) << 16);
-                let idx = COLOR_DESKTOP as i32;
+                let id_w = to_wide(mon_id);
+                let path_w = to_wide(p);
                 unsafe {
-                    windows_sys::Win32::Graphics::Gdi::SetSysColors(1, &idx, &colorref);
+                    if wallpaper
+                        .SetWallpaper(PCWSTR(id_w.as_ptr()), PCWSTR(path_w.as_ptr()))
+                        .is_ok()
+                    {
+                        applied_any = true;
+                        continue;
+                    }
                 }
             }
         }
-        WallpaperMode::Spotlight => {}
+        match slot.mode {
+            WallpaperMode::Picture => {
+                if !slot.path.is_empty() && Path::new(&slot.path).exists() {
+                    let id_w = to_wide(mon_id);
+                    let path_w = to_wide(&slot.path);
+                    unsafe {
+                        let _ = wallpaper
+                            .SetWallpaper(PCWSTR(id_w.as_ptr()), PCWSTR(path_w.as_ptr()));
+                    }
+                    applied_any = true;
+                }
+            }
+            WallpaperMode::SolidColor => {
+                apply_solid_color(&slot.solid_color, Some(&wallpaper), Some(mon_id));
+                applied_any = true;
+            }
+            WallpaperMode::Spotlight => {
+                apply_spotlight(Some(&wallpaper));
+                applied_any = true;
+            }
+        }
+    }
+    if !applied_any {
+        apply_single_wallpaper(slot, Some(&wallpaper));
+    }
+}
+
+fn apply_theme_file_com(path: &str) -> bool {
+    let _com = ComGuard::apartment();
+    let unk: IUnknown = match unsafe { CoCreateInstance(&CLSID_THEME_MANAGER, None, CLSCTX_ALL) } {
+        Ok(u) => u,
+        Err(_) => return false,
+    };
+    let mut raw_ptr: *mut c_void = null_mut();
+    let qi = unsafe { unk.query(&IID_ITHEME_MANAGER, &mut raw_ptr) };
+    if qi.is_err() || raw_ptr.is_null() {
+        return false;
+    }
+    let mgr = raw_ptr as *mut IThemeManagerRaw;
+    let bstr = BSTR::from(path);
+    let hr = unsafe { ((*(*mgr).vtbl).apply_theme)(raw_ptr, bstr.as_ptr()) };
+    unsafe {
+        ((*(*mgr).vtbl).release)(raw_ptr);
+    }
+    hr.is_ok()
+}
+
+fn apply_theme_file(path: &str) {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || !Path::new(trimmed).exists() {
+        return;
+    }
+    if apply_theme_file_com(trimmed) {
+        logger::log(&format!("applied theme file via COM: {}", trimmed));
+        return;
+    }
+    let res = Command::new("rundll32.exe")
+        .args(["themecpl.dll,OpenThemeAction", trimmed])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+    match res {
+        Ok(_) => logger::log(&format!("applied theme file via fallback: {}", trimmed)),
+        Err(e) => logger::log(&format!("failed to apply theme file {}: {}", trimmed, e)),
     }
 }
 
@@ -538,6 +831,13 @@ pub fn apply_taskbar_accent(mode: ThemeMode, cfg: &Config) {
 }
 
 pub fn apply_mode(mode: ThemeMode, cfg: &Config, source: SwitchSource) -> bool {
+    if cfg.use_theme_files {
+        let theme_path = match mode {
+            ThemeMode::Light => &cfg.light_theme_path,
+            ThemeMode::Dark => &cfg.dark_theme_path,
+        };
+        apply_theme_file(theme_path);
+    }
     let personalize = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
     let mut changed_theme = false;
     let mut defer_taskbar = false;
@@ -615,7 +915,10 @@ pub fn apply_mode(mode: ThemeMode, cfg: &Config, source: SwitchSource) -> bool {
             ThemeMode::Light => &cfg.light_wallpaper_slot,
             ThemeMode::Dark => &cfg.dark_wallpaper_slot,
         };
-        if slot.mode == WallpaperMode::Picture && !slot.path.is_empty() && Path::new(&slot.path).exists() {
+        if slot.mode == WallpaperMode::Picture
+            && !slot.path.is_empty()
+            && Path::new(&slot.path).exists()
+        {
             set_reg_sz(personalize, Some("LockScreenImage"), &slot.path);
         }
         changed_theme = true;
@@ -631,7 +934,7 @@ pub fn apply_mode(mode: ThemeMode, cfg: &Config, source: SwitchSource) -> bool {
             ThemeMode::Light => &cfg.light_wallpaper_slot,
             ThemeMode::Dark => &cfg.dark_wallpaper_slot,
         };
-        apply_wallpaper_slot(slot);
+        apply_wallpaper_for_mode(mode, cfg, slot);
     }
     if cfg.switch_cursors {
         let scheme = match mode {
@@ -652,6 +955,91 @@ pub fn apply_mode(mode: ThemeMode, cfg: &Config, source: SwitchSource) -> bool {
     ));
     run_custom_scripts(mode, cfg, source);
     defer_taskbar
+}
+
+pub fn refresh_geolocation_if_needed(cfg: &Config) {
+    if !cfg.schedule_enabled || cfg.schedule_mode != ScheduleMode::LocationService {
+        return;
+    }
+    let now = conditions::now_unix_secs();
+    let last = LAST_GEO_FETCH_EPOCH.load(Ordering::Relaxed);
+    if last > 0 && now.saturating_sub(last) < GEO_REFRESH_INTERVAL_SECS {
+        return;
+    }
+    if GEO_FETCH_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    thread::spawn(move || {
+        struct FlightGuard;
+        impl Drop for FlightGuard {
+            fn drop(&mut self) {
+                GEO_FETCH_IN_FLIGHT.store(false, Ordering::SeqCst);
+            }
+        }
+        let _flight = FlightGuard;
+        let _com = ComGuard::multithreaded();
+        let fetched = (|| -> Option<(f64, f64)> {
+            let access = Geolocator::RequestAccessAsync().ok()?.join().ok()?;
+            if access != GeolocationAccessStatus::Allowed {
+                logger::log("geolocation permission denied; using fallback coordinates");
+                return None;
+            }
+            let geolocator = Geolocator::new().ok()?;
+            let max_age = windows::Foundation::TimeSpan {
+                duration: 10 * 60 * 10_000_000,
+            };
+            let timeout = windows::Foundation::TimeSpan {
+                duration: 15 * 10_000_000,
+            };
+            let pos = geolocator
+                .GetGeopositionAsyncWithAgeAndTimeout(max_age, timeout)
+                .ok()?
+                .join()
+                .ok()?;
+            let coord = pos.Coordinate().ok()?.Point().ok()?.Position().ok()?;
+            Some((coord.Latitude, coord.Longitude))
+        })();
+        LAST_GEO_FETCH_EPOCH.store(conditions::now_unix_secs(), Ordering::Relaxed);
+        if let Some((lat, lon)) = fetched {
+            if let Ok(mut guard) = CACHED_GEO_COORDS.lock() {
+                *guard = Some((lat, lon));
+            }
+            logger::log(&format!(
+                "geolocation updated: lat={:.4} lon={:.4}",
+                lat, lon
+            ));
+        }
+    });
+}
+
+fn cached_or_configured_coords(cfg: &Config) -> (f64, f64) {
+    if cfg.schedule_mode == ScheduleMode::LocationService {
+        if let Ok(guard) = CACHED_GEO_COORDS.lock() {
+            if let Some(coords) = *guard {
+                return coords;
+            }
+        }
+    }
+    (cfg.latitude, cfg.longitude)
+}
+
+pub fn read_als_lux() -> Option<f32> {
+    let _com = ComGuard::apartment();
+    let sensor = LightSensor::GetDefault().ok()?;
+    let reading = sensor.GetCurrentReading().ok()?;
+    reading.IlluminanceInLux().ok()
+}
+
+pub fn read_als_mode(cfg: &Config) -> Option<ThemeMode> {
+    let lux = read_als_lux()?;
+    if lux < cfg.als_lux_threshold as f32 {
+        Some(ThemeMode::Dark)
+    } else {
+        Some(ThemeMode::Light)
+    }
 }
 
 pub fn read_night_light_mode() -> Option<ThemeMode> {
@@ -699,7 +1087,8 @@ fn solar_times_seconds(lat: f64, lon: f64) -> (u32, u32) {
 fn active_schedule_seconds(cfg: &Config) -> (u32, u32) {
     match cfg.schedule_mode {
         ScheduleMode::Coordinates | ScheduleMode::LocationService => {
-            let (rise, set) = solar_times_seconds(cfg.latitude, cfg.longitude);
+            let (lat, lon) = cached_or_configured_coords(cfg);
+            let (rise, set) = solar_times_seconds(lat, lon);
             let light_s =
                 (rise as i64 + cfg.sunrise_offset_min as i64 * 60).rem_euclid(86_400) as u32;
             let dark_s =
@@ -716,6 +1105,11 @@ fn active_schedule_seconds(cfg: &Config) -> (u32, u32) {
 pub fn scheduled_mode(cfg: &Config) -> ThemeMode {
     if cfg.schedule_mode == ScheduleMode::NightLight {
         if let Some(m) = read_night_light_mode() {
+            return m;
+        }
+    }
+    if cfg.schedule_mode == ScheduleMode::AmbientSensor {
+        if let Some(m) = read_als_mode(cfg) {
             return m;
         }
     }

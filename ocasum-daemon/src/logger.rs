@@ -1,49 +1,80 @@
-use crate::config::umbra_dir;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::sync::Mutex;
+use crate::config::logs_dir;
+use std::fs;
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use windows_sys::Win32::Foundation::SYSTEMTIME;
-use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use std::sync::{Once, OnceLock};
+use tracing_appender::non_blocking::{NonBlocking, WorkerGuard};
+use tracing_subscriber::fmt::MakeWriter;
 
-const MAX_LOG_BYTES: u64 = 512 * 1024;
+static LOGGING_ENABLED: AtomicBool = AtomicBool::new(false);
+static APPENDER: OnceLock<(NonBlocking, WorkerGuard)> = OnceLock::new();
+static INIT: Once = Once::new();
 
-static ENABLED: AtomicBool = AtomicBool::new(false);
-static LOG_LOCK: Mutex<()> = Mutex::new(());
-
-pub fn set_enabled(enabled: bool) {
-    ENABLED.store(enabled, Ordering::Relaxed);
+enum EitherWriter {
+    Enabled(NonBlocking),
+    Disabled(io::Sink),
 }
 
-pub fn log(message: &str) {
-    if !ENABLED.load(Ordering::Relaxed) {
-        return;
+impl Write for EitherWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            EitherWriter::Enabled(w) => w.write(buf),
+            EitherWriter::Disabled(s) => s.write(buf),
+        }
     }
-    let _guard = match LOG_LOCK.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    let dir = umbra_dir();
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            EitherWriter::Enabled(w) => w.flush(),
+            EitherWriter::Disabled(s) => s.flush(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GatedMakeWriter;
+
+impl<'a> MakeWriter<'a> for GatedMakeWriter {
+    type Writer = EitherWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        if LOGGING_ENABLED.load(Ordering::Relaxed) {
+            if let Some((nb, _)) = APPENDER.get() {
+                return EitherWriter::Enabled(nb.clone());
+            }
+        }
+        EitherWriter::Disabled(io::sink())
+    }
+}
+
+fn ensure_initialized() {
+    let dir = logs_dir();
     if fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let path = dir.join("umbra-daemon.log");
-    if let Ok(meta) = fs::metadata(&path) {
-        if meta.len() > MAX_LOG_BYTES {
-            let old = dir.join("umbra-daemon.log.old");
-            let _ = fs::remove_file(&old);
-            let _ = fs::rename(&path, &old);
-        }
+    let _ = APPENDER.get_or_init(|| {
+        let file_appender = tracing_appender::rolling::daily(&dir, "ocasum-daemon.log");
+        tracing_appender::non_blocking(file_appender)
+    });
+    INIT.call_once(|| {
+        let _ = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_target(false)
+            .with_writer(GatedMakeWriter)
+            .try_init();
+    });
+}
+
+pub fn set_enabled(enabled: bool) {
+    if enabled {
+        ensure_initialized();
     }
-    let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
-    unsafe {
-        GetLocalTime(&mut st);
+    LOGGING_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn log(message: &str) {
+    if !LOGGING_ENABLED.load(Ordering::Relaxed) {
+        return;
     }
-    let line = format!(
-        "[{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}] {}\n",
-        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, message
-    );
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = file.write_all(line.as_bytes());
-    }
+    tracing::info!("{}", message);
 }
