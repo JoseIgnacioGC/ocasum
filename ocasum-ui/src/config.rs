@@ -227,6 +227,7 @@ impl Default for WallpaperSlot {
 #[serde(default)]
 pub struct MonitorWallpaper {
     pub monitor_id: String,
+    #[serde(rename = "monitor_name", alias = "label")]
     pub label: String,
     pub light_path: String,
     pub dark_path: String,

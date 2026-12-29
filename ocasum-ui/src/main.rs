@@ -1160,82 +1160,133 @@ impl OcasumApp {
         }
     }
 
-    fn pick_wallpaper(&mut self, light: bool) {
-        let picked = FileDialog::new()
-            .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "webp"])
-            .pick_file();
-        if let Some(path) = picked {
-            let s = path.to_string_lossy().to_string();
-            if light {
-                self.cfg.light_wallpaper_slot.path = s;
-                self.cfg.light_wallpaper_slot.mode = WallpaperMode::Picture;
-            } else {
-                self.cfg.dark_wallpaper_slot.path = s;
-                self.cfg.dark_wallpaper_slot.mode = WallpaperMode::Picture;
+    fn pick_wallpaper(&mut self, light: bool, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    FileDialog::new()
+                        .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "webp"])
+                        .pick_file()
+                })
+                .await;
+            if let Some(path) = picked {
+                let s = path.to_string_lossy().to_string();
+                let _ = this.update(cx, |app, cx| {
+                    if light {
+                        app.cfg.light_wallpaper_slot.path = s;
+                        app.cfg.light_wallpaper_slot.mode = WallpaperMode::Picture;
+                    } else {
+                        app.cfg.dark_wallpaper_slot.path = s;
+                        app.cfg.dark_wallpaper_slot.mode = WallpaperMode::Picture;
+                    }
+                    app.persist_and_sync();
+                    cx.notify();
+                });
             }
-            self.persist_and_sync();
-        }
+        })
+        .detach();
     }
 
-    fn pick_theme_file(&mut self, light: bool) {
-        let picked = FileDialog::new()
-            .add_filter("Windows Theme", &["theme"])
-            .pick_file();
-        if let Some(path) = picked {
-            let s = path.to_string_lossy().to_string();
-            if light {
-                self.cfg.light_theme_path = s;
-            } else {
-                self.cfg.dark_theme_path = s;
+    fn pick_theme_file(&mut self, light: bool, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    FileDialog::new()
+                        .add_filter("Windows Theme", &["theme"])
+                        .pick_file()
+                })
+                .await;
+            if let Some(path) = picked {
+                let s = path.to_string_lossy().to_string();
+                let _ = this.update(cx, |app, cx| {
+                    if light {
+                        app.cfg.light_theme_path = s;
+                    } else {
+                        app.cfg.dark_theme_path = s;
+                    }
+                    app.persist_and_sync();
+                    cx.notify();
+                });
             }
-            self.persist_and_sync();
-        }
+        })
+        .detach();
     }
 
-    fn pick_monitor_wallpaper(&mut self, monitor_id: &str, label: &str, light: bool) {
-        let picked = FileDialog::new()
-            .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "webp"])
-            .pick_file();
-        if let Some(path) = picked {
-            let s = path.to_string_lossy().to_string();
-            if let Some(entry) = self
-                .cfg
-                .monitor_wallpapers
-                .iter_mut()
-                .find(|m| m.monitor_id == monitor_id)
-            {
-                if light {
-                    entry.light_path = s;
-                } else {
-                    entry.dark_path = s;
+    fn pick_monitor_wallpaper(
+        &mut self,
+        monitor_id: String,
+        label: String,
+        light: bool,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    FileDialog::new()
+                        .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "webp"])
+                        .pick_file()
+                })
+                .await;
+            if let Some(path) = picked {
+                let s = path.to_string_lossy().to_string();
+                let _ = this.update(cx, |app, cx| {
+                    if let Some(entry) = app
+                        .cfg
+                        .monitor_wallpapers
+                        .iter_mut()
+                        .find(|m| m.monitor_id == monitor_id)
+                    {
+                        if light {
+                            entry.light_path = s;
+                        } else {
+                            entry.dark_path = s;
+                        }
+                    } else {
+                        let mut entry = MonitorWallpaper {
+                            monitor_id,
+                            label,
+                            light_path: String::new(),
+                            dark_path: String::new(),
+                        };
+                        if light {
+                            entry.light_path = s;
+                        } else {
+                            entry.dark_path = s;
+                        }
+                        app.cfg.monitor_wallpapers.push(entry);
+                    }
+                    app.persist_and_sync();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn pick_blocked_process(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    FileDialog::new()
+                        .add_filter("Executables", &["exe"])
+                        .pick_file()
+                })
+                .await;
+            if let Some(path) = picked {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    let name = name.to_string();
+                    let _ = this.update(cx, |app, cx| {
+                        app.add_blocked_process(&name);
+                        cx.notify();
+                    });
                 }
-            } else {
-                let mut entry = MonitorWallpaper {
-                    monitor_id: monitor_id.to_string(),
-                    label: label.to_string(),
-                    light_path: String::new(),
-                    dark_path: String::new(),
-                };
-                if light {
-                    entry.light_path = s;
-                } else {
-                    entry.dark_path = s;
-                }
-                self.cfg.monitor_wallpapers.push(entry);
             }
-            self.persist_and_sync();
-        }
-    }
-
-    fn pick_blocked_process(&mut self) {
-        let picked = FileDialog::new()
-            .add_filter("Executables", &["exe"])
-            .pick_file();
-        if let Some(path) = picked {
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                self.add_blocked_process(name);
-            }
-        }
+        })
+        .detach();
     }
 
     fn add_blocked_process(&mut self, name: &str) {
@@ -1268,31 +1319,53 @@ impl OcasumApp {
         }
     }
 
-    fn pick_script_command(&mut self, idx: usize) {
-        let picked = FileDialog::new().pick_file();
-        if let Some(path) = picked {
-            let s = path.to_string_lossy().to_string();
-            if let Some(script) = self.cfg.scripts.get_mut(idx) {
-                if let Some(stem) = path.file_stem().and_then(|n| n.to_str()) {
-                    if script.name == "Custom Script" || script.name.trim().is_empty() {
-                        script.name = stem.to_string();
+    fn pick_script_command(&mut self, idx: usize, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move { FileDialog::new().pick_file() })
+                .await;
+            if let Some(path) = picked {
+                let s = path.to_string_lossy().to_string();
+                let stem = path
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                    .map(|v| v.to_string());
+                let _ = this.update(cx, |app, cx| {
+                    if let Some(script) = app.cfg.scripts.get_mut(idx) {
+                        if let Some(stem) = stem {
+                            if script.name == "Custom Script" || script.name.trim().is_empty() {
+                                script.name = stem;
+                            }
+                        }
+                        script.command = s;
+                        app.persist_and_sync();
+                        cx.notify();
                     }
-                }
-                script.command = s;
-                self.persist_and_sync();
+                });
             }
-        }
+        })
+        .detach();
     }
 
-    fn pick_script_folder(&mut self, idx: usize) {
-        let picked = FileDialog::new().pick_folder();
-        if let Some(path) = picked {
-            let s = path.to_string_lossy().to_string();
-            if let Some(script) = self.cfg.scripts.get_mut(idx) {
-                script.working_directory = s;
-                self.persist_and_sync();
+    fn pick_script_folder(&mut self, idx: usize, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move { FileDialog::new().pick_folder() })
+                .await;
+            if let Some(path) = picked {
+                let s = path.to_string_lossy().to_string();
+                let _ = this.update(cx, |app, cx| {
+                    if let Some(script) = app.cfg.scripts.get_mut(idx) {
+                        script.working_directory = s;
+                        app.persist_and_sync();
+                        cx.notify();
+                    }
+                });
             }
-        }
+        })
+        .detach();
     }
 
     fn hotkeys_mut(&mut self, action: HotkeyAction) -> &mut Vec<HotkeyBinding> {
@@ -2243,8 +2316,7 @@ impl OcasumApp {
                             .icon(Icon::new(IconName::FolderOpen))
                             .label(self.tr("common.browse"))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.pick_wallpaper(light);
-                                cx.notify();
+                                this.pick_wallpaper(light, cx);
                             })),
                     )
                     .child(Self::dropdown_select(
@@ -2604,8 +2676,9 @@ impl OcasumApp {
                                                                 .label(self.tr("common.browse"))
                                                                 .on_click(cx.listener(
                                                                     |this, _, _, cx| {
-                                                                        this.pick_theme_file(true);
-                                                                        cx.notify();
+                                                                        this.pick_theme_file(
+                                                                            true, cx,
+                                                                        );
                                                                     },
                                                                 )),
                                                         ),
@@ -2637,8 +2710,9 @@ impl OcasumApp {
                                                                 .label(self.tr("common.browse"))
                                                                 .on_click(cx.listener(
                                                                     |this, _, _, cx| {
-                                                                        this.pick_theme_file(false);
-                                                                        cx.notify();
+                                                                        this.pick_theme_file(
+                                                                            false, cx,
+                                                                        );
                                                                     },
                                                                 )),
                                                         ),
@@ -2746,10 +2820,11 @@ impl OcasumApp {
                                                                         .on_click(cx.listener(
                                                                             move |this, _, _, cx| {
                                                                                 this.pick_monitor_wallpaper(
-                                                                                    &id_l, &lbl_l,
+                                                                                    id_l.clone(),
+                                                                                    lbl_l.clone(),
                                                                                     true,
+                                                                                    cx,
                                                                                 );
-                                                                                cx.notify();
                                                                             },
                                                                         )),
                                                                     )
@@ -2765,10 +2840,11 @@ impl OcasumApp {
                                                                         .on_click(cx.listener(
                                                                             move |this, _, _, cx| {
                                                                                 this.pick_monitor_wallpaper(
-                                                                                    &id_d, &lbl_d,
+                                                                                    id_d.clone(),
+                                                                                    lbl_d.clone(),
                                                                                     false,
+                                                                                    cx,
                                                                                 );
-                                                                                cx.notify();
                                                                             },
                                                                         )),
                                                                     ),
@@ -3388,8 +3464,7 @@ impl OcasumApp {
                                     .icon(Icon::new(IconName::Plus))
                                     .label(self.tr("cond.procs.add_exe"))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.pick_blocked_process();
-                                        cx.notify();
+                                        this.pick_blocked_process(cx);
                                     })),
                             ),
                     )
@@ -4515,8 +4590,7 @@ impl OcasumApp {
                                             .icon(Icon::new(IconName::FileCode))
                                             .label(self.tr("scripts.pick_cmd"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.pick_script_command(i);
-                                                cx.notify();
+                                                this.pick_script_command(i, cx);
                                             })),
                                     )
                                     .child(
@@ -4525,8 +4599,7 @@ impl OcasumApp {
                                             .icon(Icon::new(IconName::FolderOpen))
                                             .label(self.tr("scripts.pick_dir"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.pick_script_folder(i);
-                                                cx.notify();
+                                                this.pick_script_folder(i, cx);
                                             })),
                                     )
                                     .child(
