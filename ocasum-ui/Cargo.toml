@@ -9,6 +9,7 @@ gpui-component = "1.2.0"
 gpui-kit-assets = "1.2.0"
 gpui_platform = "0.3.0"
 hot-ui = { version = "0.2.5", features = ["dev"] }
+minisign-verify = "0.3.2"
 rfd = "0.18.0"
 rust-i18n = { version = "4.2.4", default-features = false }
 self-replace = "1.5.1"

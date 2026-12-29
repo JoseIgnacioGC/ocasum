@@ -51,6 +51,8 @@ pub mod brand {
     pub const RELEASES_API_URL: &str =
         "https://api.github.com/repos/JoseIgnacioGC/ocasum/releases/latest";
     pub const USER_AGENT: &str = "Ocasum-Updater";
+    pub const MINISIGN_PUBLIC_KEY: &str =
+        "RWSH8hrsH4RBuBV5rdRhDd8HL172zRhkfymGtc6AnR210DTEjOkpelhs";
 
     pub const ECLIPSE_HALO_START: u32 = 0xFFE08A;
     pub const ECLIPSE_HALO_END: u32 = 0xEA580C;

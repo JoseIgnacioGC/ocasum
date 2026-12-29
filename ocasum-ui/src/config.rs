@@ -638,7 +638,7 @@ pub fn export_anonymized_diagnostics(
     status: &DaemonStatus,
 ) -> Result<PathBuf, String> {
     let version = if status.version.is_empty() {
-        String::from(env!("CARGO_PKG_VERSION"))
+        String::from(env!("OCASUM_VERSION"))
     } else {
         status.version.clone()
     };
@@ -898,6 +898,10 @@ pub fn load_config() -> Config {
     cfg
 }
 
+pub fn config_mtime() -> Option<std::time::SystemTime> {
+    fs::metadata(config_path()).ok()?.modified().ok()
+}
+
 pub fn save_config(cfg: &Config) -> Result<(), String> {
     let path = config_path();
     if let Some(parent) = path.parent() {
@@ -910,7 +914,17 @@ pub fn save_config(cfg: &Config) -> Result<(), String> {
         file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
     }
-    fs::rename(&tmp_path, &path).map_err(|e| e.to_string())
+    let mut last_err = None;
+    for _ in 0..6 {
+        match fs::rename(&tmp_path, &path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e.to_string());
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| String::from("Failed to save config.toml")))
 }
 
 pub fn to_wide(s: &str) -> Vec<u16> {

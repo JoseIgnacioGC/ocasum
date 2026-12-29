@@ -1,5 +1,6 @@
 use crate::ipc;
 use crate::tokens::brand;
+use minisign_verify::{PublicKey, Signature};
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -15,7 +16,7 @@ use zip::ZipArchive;
 
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-const MAX_PACKAGE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_PACKAGE_BYTES: u64 = 40 * 1024 * 1024;
 const MAX_TEXT_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -27,6 +28,7 @@ pub enum UpdateStatus {
         version: String,
         download_url: String,
         asset_name: String,
+        minisig_url: Option<String>,
         sha256_url: Option<String>,
     },
     Installing(String),
@@ -47,6 +49,7 @@ pub enum UpdateCheckOutcome {
         version: String,
         download_url: String,
         asset_name: String,
+        minisig_url: Option<String>,
         sha256_url: Option<String>,
     },
 }
@@ -103,7 +106,7 @@ fn check_latest_release() -> Result<UpdateCheckOutcome, String> {
     let release: GithubRelease =
         serde_json::from_str(&body).map_err(|e| format!("Failed to parse release JSON: {e}"))?;
 
-    let current = parse_version(env!("CARGO_PKG_VERSION"))?;
+    let current = parse_version(env!("OCASUM_VERSION"))?;
     let latest = parse_version(&release.tag_name)?;
     if latest <= current {
         return Ok(UpdateCheckOutcome::UpToDate(format!("v{current}")));
@@ -117,17 +120,25 @@ fn check_latest_release() -> Result<UpdateCheckOutcome, String> {
 
     let asset = release
         .assets
-        .into_iter()
+        .iter()
         .find(|a| {
             let low = a.name.to_ascii_lowercase();
             low.starts_with("ocasum-") && low.ends_with("-windows-x64.zip")
         })
         .ok_or_else(|| format!("Release v{latest} is missing windows-x64 zip asset"))?;
 
+    let expected_sig_name = format!("{}.minisig", asset.name);
+    let minisig_url = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(&expected_sig_name))
+        .map(|a| a.browser_download_url.clone());
+
     Ok(UpdateCheckOutcome::Available {
         version: format!("v{latest}"),
-        download_url: asset.browser_download_url,
-        asset_name: asset.name,
+        download_url: asset.browser_download_url.clone(),
+        asset_name: asset.name.clone(),
+        minisig_url,
         sha256_url,
     })
 }
@@ -136,14 +147,50 @@ pub fn spawn_install(
     version: String,
     download_url: String,
     asset_name: String,
+    minisig_url: Option<String>,
     sha256_url: Option<String>,
 ) -> Receiver<UpdateEvent> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let result = download_and_install(&version, &download_url, &asset_name, sha256_url.as_deref());
+        let result = download_and_install(
+            &version,
+            &download_url,
+            &asset_name,
+            minisig_url.as_deref(),
+            sha256_url.as_deref(),
+        );
         let _ = tx.send(UpdateEvent::Installed(result));
     });
     rx
+}
+
+fn verify_minisig(
+    agent: &ureq::Agent,
+    minisig_url: Option<&str>,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let Some(url) = minisig_url else {
+        return Err(String::from("Release does not include a .minisig signature"));
+    };
+    let mut resp = agent
+        .get(url)
+        .header("User-Agent", brand::USER_AGENT)
+        .call()
+        .map_err(|e| format!("Failed to fetch signature: {e}"))?;
+    let sig_text = resp
+        .body_mut()
+        .with_config()
+        .limit(MAX_TEXT_BYTES)
+        .read_to_string()
+        .map_err(|e| format!("Failed to read signature: {e}"))?;
+
+    let pub_key = PublicKey::from_base64(brand::MINISIGN_PUBLIC_KEY)
+        .map_err(|e| format!("Invalid embedded public key: {e}"))?;
+    let sig = Signature::decode(&sig_text)
+        .map_err(|e| format!("Invalid update signature format: {e}"))?;
+    pub_key
+        .verify(bytes, &sig, false)
+        .map_err(|_| String::from("Cryptographic signature verification failed; update rejected"))
 }
 
 fn verify_sha256(
@@ -228,6 +275,7 @@ fn download_and_install(
     version: &str,
     download_url: &str,
     asset_name: &str,
+    minisig_url: Option<&str>,
     sha256_url: Option<&str>,
 ) -> Result<String, String> {
     let agent = build_agent();
@@ -243,6 +291,7 @@ fn download_and_install(
         .read_to_vec()
         .map_err(|e| format!("Failed to read update package: {e}"))?;
 
+    verify_minisig(&agent, minisig_url, &bytes)?;
     verify_sha256(&agent, sha256_url, asset_name, &bytes)?;
 
     let temp_dir = std::env::temp_dir().join("ocasum-update");

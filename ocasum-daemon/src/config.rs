@@ -457,11 +457,18 @@ fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
         .unwrap_or_else(|| String::from("config.toml.tmp"));
     let tmp_path = path.with_file_name(tmp_name);
     fs::write(&tmp_path, content).map_err(|e| e.to_string())?;
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.to_string());
+    let mut last_err = None;
+    for _ in 0..6 {
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err.to_string());
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        }
     }
-    Ok(())
+    let _ = fs::remove_file(&tmp_path);
+    Err(last_err.unwrap_or_else(|| String::from("Failed to save file")))
 }
 
 fn migrate_legacy_hotkey_pair(
@@ -625,7 +632,7 @@ pub fn load_status() -> DaemonStatus {
     match fs::read_to_string(&path) {
         Ok(text) => {
             let mut st = toml::from_str::<DaemonStatus>(&text).unwrap_or_default();
-            st.version = String::from(env!("CARGO_PKG_VERSION"));
+            st.version = String::from(env!("OCASUM_VERSION"));
             st
         }
         Err(_) => DaemonStatus::default(),
@@ -645,7 +652,7 @@ pub fn update_status<F: FnOnce(&mut DaemonStatus)>(f: F) {
     };
     let mut st = load_status();
     f(&mut st);
-    st.version = String::from(env!("CARGO_PKG_VERSION"));
+    st.version = String::from(env!("OCASUM_VERSION"));
     let _ = save_status(&st);
 }
 
@@ -694,80 +701,11 @@ pub fn sync_autostart(enabled: bool) {
     }
 }
 
-fn escape_xml(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}
-
 pub fn sync_watchdog_task(enabled: bool) {
     if !enabled {
         let _ = Command::new("schtasks.exe")
             .args(["/Delete", "/TN", WATCHDOG_TASK_NAME, "/F"])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
-        return;
     }
-    let Ok(exe) = env::current_exe() else {
-        return;
-    };
-    let exe_escaped = escape_xml(&exe.to_string_lossy());
-    let xml = format!(
-        r#"<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <Triggers>
-    <LogonTrigger>
-      <Enabled>true</Enabled>
-    </LogonTrigger>
-  </Triggers>
-  <Principals>
-    <Principal id="Author">
-      <LogonType>InteractiveToken</LogonType>
-      <RunLevel>LeastPrivilege</RunLevel>
-    </Principal>
-  </Principals>
-  <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-    <AllowHardTerminate>true</AllowHardTerminate>
-    <StartWhenAvailable>true</StartWhenAvailable>
-    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <Enabled>true</Enabled>
-    <RestartOnFailure>
-      <Interval>PT1M</Interval>
-      <Count>3</Count>
-    </RestartOnFailure>
-  </Settings>
-  <Actions Context="Author">
-    <Exec>
-      <Command>{exe}</Command>
-    </Exec>
-  </Actions>
-</Task>"#,
-        exe = exe_escaped
-    );
-    let mut utf16_bytes = Vec::with_capacity(2 + xml.len() * 2);
-    utf16_bytes.extend_from_slice(&[0xFF, 0xFE]);
-    for unit in xml.encode_utf16() {
-        utf16_bytes.extend_from_slice(&unit.to_le_bytes());
-    }
-    let xml_path = env::temp_dir().join("ocasum-watchdog-task.xml");
-    if fs::write(&xml_path, utf16_bytes).is_err() {
-        return;
-    }
-    let _ = Command::new("schtasks.exe")
-        .args([
-            "/Create",
-            "/TN",
-            WATCHDOG_TASK_NAME,
-            "/XML",
-            &xml_path.to_string_lossy(),
-            "/F",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    let _ = fs::remove_file(xml_path);
 }

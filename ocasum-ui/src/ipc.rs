@@ -202,3 +202,38 @@ pub fn run_script_test(script: &CustomScript, is_light: bool) {
         let _ = cmd.spawn();
     });
 }
+
+pub fn locate_uninstaller() -> Option<PathBuf> {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("unins000.exe");
+            if sibling.exists() {
+                return Some(sibling);
+            }
+        }
+    }
+    let installed = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|p| {
+            p.join("Programs")
+                .join(brand::DATA_DIR_NAME)
+                .join("unins000.exe")
+        });
+    installed.filter(|p| p.exists())
+}
+
+pub fn start_uninstall() -> bool {
+    if is_daemon_running() {
+        send_ipc("OCASUM_QUIT");
+        for _ in 0..15 {
+            if !is_daemon_running() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+    }
+    if let Some(unins) = locate_uninstaller() {
+        return Command::new(unins).spawn().is_ok();
+    }
+    false
+}

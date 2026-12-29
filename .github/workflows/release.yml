@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without leading v (e.g. 0.1.0)"
+        description: "Release version without leading v (e.g. 0.1.3)"
         required: false
         type: string
 
@@ -62,15 +62,17 @@ jobs:
 
       - name: Build ocasum-daemon
         working-directory: ocasum-daemon
+        env:
+          OCASUM_VERSION: ${{ steps.version.outputs.version }}
         run: cargo build --release
 
       - name: Build ocasum-ui
         working-directory: ocasum-ui
+        env:
+          OCASUM_VERSION: ${{ steps.version.outputs.version }}
         run: cargo build --release
 
       - name: Package portable archive
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
         run: |
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Path "dist" -Force | Out-Null
@@ -127,14 +129,41 @@ jobs:
           & $iscc "/DMyAppVersion=$($env:VERSION)" "/O$outDir" "installer/ocasum.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Generate SHA256SUMS.txt
+      - name: Sign release artifacts with Minisign
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:MINISIGN_SECRET_KEY)) {
+            throw "MINISIGN_SECRET_KEY secret is not configured."
+          }
+          if (-not (Get-Command minisign -ErrorAction SilentlyContinue)) {
+            choco install minisign --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $env:Path = "$env:ChocolateyInstall\bin;$env:Path"
+          }
+          $keyPath = Join-Path $env:RUNNER_TEMP "ocasum-minisign.key"
+          [System.IO.File]::WriteAllText($keyPath, $env:MINISIGN_SECRET_KEY.Trim() + "`n", [System.Text.UTF8Encoding]::new($false))
+          try {
+            $zipOut = (Resolve-Path "dist/ocasum-windows-x64.zip").Path
+            $exeOut = (Resolve-Path "dist/ocasum-windows-x64-setup.exe").Path
+            cmd /c "echo.| minisign -S -s `"$keyPath`" -t `"Ocasum $($env:TAG) release`" -m `"$zipOut`" `"$exeOut`""
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            if (Test-Path $keyPath) {
+              Remove-Item $keyPath -Force
+            }
+          }
+
+      - name: Generate SHA256SUMS.txt
         run: |
           $ErrorActionPreference = "Stop"
           $artifacts = @(
             "ocasum-windows-x64-setup.exe",
-            "ocasum-windows-x64.zip"
+            "ocasum-windows-x64-setup.exe.minisig",
+            "ocasum-windows-x64.zip",
+            "ocasum-windows-x64.zip.minisig"
           )
           $lines = foreach ($name in $artifacts) {
             $path = Join-Path "dist" $name
@@ -156,5 +185,7 @@ jobs:
           generate_release_notes: true
           files: |
             dist/ocasum-windows-x64-setup.exe
+            dist/ocasum-windows-x64-setup.exe.minisig
             dist/ocasum-windows-x64.zip
+            dist/ocasum-windows-x64.zip.minisig
             dist/SHA256SUMS.txt

@@ -19,9 +19,10 @@ use color_wheel::{WheelPickerState, render_hsv_wheel};
 use config::{
     AreaBehavior, Config, CustomScript, DaemonStatus, ForceMode, HotkeyBinding, MonitorWallpaper,
     PROCESS_PRESETS, ScheduleMode, SwitchSource, ThemeMode, WallpaperMode, WallpaperPosition,
-    current_windows_mode, export_anonymized_diagnostics, hex_to_u32, hotkey_binding_label,
-    list_cursor_schemes, load_config, load_daemon_status, log_path, modifiers_preview_label,
-    save_config, sync_daemon_autostart, truncate_path_left, truncate_text_end,
+    config_mtime, current_windows_mode, export_anonymized_diagnostics, hex_to_u32,
+    hotkey_binding_label, list_cursor_schemes, load_config, load_daemon_status, log_path,
+    modifiers_preview_label, save_config, sync_daemon_autostart, truncate_path_left,
+    truncate_text_end,
 };
 use cursor_preview::{cursor_arrow_preview, cursor_strip_preview};
 use gpui::{
@@ -387,6 +388,9 @@ struct OcasumApp {
     recording_modifiers: u32,
     recorder: Option<HotkeyRecorder>,
     diag_notice: Option<String>,
+    show_uninstall_modal: bool,
+    last_config_mtime: Option<SystemTime>,
+    pending_input_sync: bool,
     update_status: UpdateStatus,
     update_rx: Option<Receiver<UpdateEvent>>,
     editing_field: Option<EditField>,
@@ -870,6 +874,7 @@ impl OcasumApp {
             )
         });
 
+        let last_config_mtime = config_mtime();
         let mut app = Self {
             cfg,
             mode,
@@ -886,6 +891,9 @@ impl OcasumApp {
             recording_modifiers: 0,
             recorder: None,
             diag_notice: None,
+            show_uninstall_modal: false,
+            last_config_mtime,
+            pending_input_sync: false,
             update_status: UpdateStatus::Idle,
             update_rx: None,
             editing_field: None,
@@ -1063,33 +1071,60 @@ impl OcasumApp {
     fn start_live_ticker(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
-                .timer(Duration::from_secs(1))
+                .timer(Duration::from_millis(500))
                 .await;
             let keep = this
                 .update(cx, |app, cx| {
+                    let mut dirty = false;
+
+                    let os_mode = current_windows_mode();
+                    if os_mode != app.mode {
+                        app.mode = os_mode;
+                        sync_gpui_component_theme(os_mode, cx);
+                        dirty = true;
+                    }
+
+                    let cur_mtime = config_mtime();
+                    if cur_mtime.is_some() && cur_mtime != app.last_config_mtime {
+                        app.cfg = load_config();
+                        app.last_config_mtime = cur_mtime;
+                        rust_i18n::set_locale(resolve_locale(&app.cfg.language));
+                        app.pending_input_sync = true;
+                        dirty = true;
+                    }
+
+                    let prev_state = app.service_state;
+                    app.refresh_service_status();
+                    if app.service_state != prev_state {
+                        dirty = true;
+                    }
+
+                    let next_status = load_daemon_status();
+                    if next_status.hotkey_conflicts != app.daemon_status.hotkey_conflicts
+                        || next_status.last_script_errors != app.daemon_status.last_script_errors
+                        || next_status.detected_monitors != app.daemon_status.detected_monitors
+                        || next_status.last_switch_epoch != app.daemon_status.last_switch_epoch
+                        || next_status.last_switch_source != app.daemon_status.last_switch_source
+                    {
+                        app.daemon_status = next_status;
+                        dirty = true;
+                    }
+
                     let now = Self::now_epoch_secs();
                     match app.page {
                         NavPage::Schedule => {
                             if app.cfg.postponed_until_epoch > now {
-                                cx.notify();
+                                dirty = true;
                             }
                         }
                         NavPage::About => {
-                            app.refresh_service_status();
-                            app.daemon_status = load_daemon_status();
-                            cx.notify();
-                        }
-                        NavPage::Hotkeys | NavPage::Scripts | NavPage::Personalization => {
-                            let next = load_daemon_status();
-                            if next.hotkey_conflicts != app.daemon_status.hotkey_conflicts
-                                || next.last_script_errors != app.daemon_status.last_script_errors
-                                || next.detected_monitors != app.daemon_status.detected_monitors
-                            {
-                                app.daemon_status = next;
-                                cx.notify();
-                            }
+                            dirty = true;
                         }
                         _ => {}
+                    }
+
+                    if dirty {
+                        cx.notify();
                     }
                     true
                 })
@@ -1126,12 +1161,14 @@ impl OcasumApp {
                             version,
                             download_url,
                             asset_name,
+                            minisig_url,
                             sha256_url,
                         }))) => {
                             app.update_status = UpdateStatus::Available {
                                 version,
                                 download_url,
                                 asset_name,
+                                minisig_url,
                                 sha256_url,
                             };
                             app.update_rx = None;
@@ -1218,6 +1255,7 @@ impl OcasumApp {
         let exe = ipc::locate_daemon_exe();
         sync_daemon_autostart(self.cfg.autostart && !self.cfg.paused, exe.as_ref());
         if save_config(&self.cfg).is_ok() {
+            self.last_config_mtime = config_mtime();
             if self.cfg.paused {
                 if ipc::is_daemon_running() {
                     ipc::send_ipc("OCASUM_QUIT");
@@ -5424,7 +5462,7 @@ impl OcasumApp {
         };
 
         let version_label = if self.daemon_status.version.trim().is_empty() {
-            format!("v{}", env!("CARGO_PKG_VERSION"))
+            format!("v{}", env!("OCASUM_VERSION"))
         } else {
             let v = self.daemon_status.version.trim();
             if v.starts_with('v') {
@@ -5481,11 +5519,13 @@ impl OcasumApp {
                 version,
                 download_url,
                 asset_name,
+                minisig_url,
                 sha256_url,
             } => {
                 let ver_c = version.clone();
                 let url_c = download_url.clone();
                 let asset_c = asset_name.clone();
+                let sig_c = minisig_url.clone();
                 let sha_c = sha256_url.clone();
                 (
                     format!("{}: {version} ({asset_name})", self.tr("about.update.available")),
@@ -5500,6 +5540,7 @@ impl OcasumApp {
                                 ver_c.clone(),
                                 url_c.clone(),
                                 asset_c.clone(),
+                                sig_c.clone(),
                                 sha_c.clone(),
                             ));
                             this.poll_updater(cx);
@@ -5891,6 +5932,110 @@ impl OcasumApp {
                         cx.notify();
                     })),
             ))
+            .child(
+                div()
+                    .pt(px(spacing::MD))
+                    .text_xs()
+                    .text_color(rgb(pal.danger))
+                    .child(self.tr("set.section.danger")),
+            )
+            .child(self.setting_card(
+                pal,
+                IconName::Trash,
+                self.tr("set.uninstall.title"),
+                self.tr("set.uninstall.desc"),
+                Button::new("btn-open-uninstall-modal")
+                    .small()
+                    .danger()
+                    .icon(Icon::new(IconName::Trash))
+                    .label(self.tr("set.uninstall.btn"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_uninstall_modal = true;
+                        cx.notify();
+                    })),
+            ))
+    }
+
+    fn render_uninstall_modal(&self, pal: &UiPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("uninstall-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x00000099))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.show_uninstall_modal = false;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("uninstall-dialog")
+                    .w(px(400.0))
+                    .p(px(spacing::XXXL))
+                    .rounded_xl()
+                    .bg(rgb(pal.card_bg))
+                    .border_1()
+                    .border_color(rgb(pal.border))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(spacing::XL))
+                    .on_click(|_, _, _| {})
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(spacing::MD))
+                            .child(
+                                Icon::new(IconName::Trash)
+                                    .size(px(sizes::ICON_BASE))
+                                    .text_color(rgb(pal.danger)),
+                            )
+                            .child(
+                                div()
+                                    .text_base()
+                                    .text_color(rgb(pal.text))
+                                    .child(self.tr("set.uninstall.confirm_title")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(pal.muted))
+                            .child(self.tr("set.uninstall.confirm_desc")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(spacing::MD))
+                            .child(
+                                Button::new("btn-cancel-uninstall")
+                                    .small()
+                                    .label(self.tr("common.cancel"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_uninstall_modal = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-confirm-uninstall")
+                                    .small()
+                                    .danger()
+                                    .icon(Icon::new(IconName::Trash))
+                                    .label(self.tr("set.uninstall.confirm_btn"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_uninstall_modal = false;
+                                        sync_daemon_autostart(false, None);
+                                        ipc::start_uninstall();
+                                        cx.quit();
+                                    })),
+                            ),
+                    ),
+            )
     }
 
     #[cfg(debug_assertions)]
@@ -5994,6 +6139,10 @@ impl Render for OcasumApp {
         if self.recording_target.is_some() && !window.is_window_active() {
             self.stop_recording();
         }
+        if self.pending_input_sync {
+            self.pending_input_sync = false;
+            self.sync_all_inputs_from_config(window, cx);
+        }
 
         let pal = UiPalette::resolve(self.mode);
         self.sync_color_wheels(&pal, cx);
@@ -6069,8 +6218,113 @@ impl Render for OcasumApp {
         #[cfg(debug_assertions)]
         let root_div = root_div.child(self.render_dev_overlay(&pal, cx));
 
-        root_div
+        root_div.when(self.show_uninstall_modal, |d| {
+            d.child(self.render_uninstall_modal(&pal, cx))
+        })
     }
+}
+
+struct SingleInstanceGuard(*mut std::ffi::c_void);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe extern "system" {
+                fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
+            }
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn focus_existing_ui_window() {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, SW_RESTORE, SetForegroundWindow,
+        ShowWindow,
+    };
+
+    unsafe extern "system" {
+        fn GetCurrentProcessId() -> u32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn QueryFullProcessImageNameW(
+            process: *mut c_void,
+            flags: u32,
+            exe_name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+        fn CloseHandle(h: *mut c_void) -> i32;
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
+        let current_pid = lparam as u32;
+        if unsafe { IsWindowVisible(hwnd) } == 0 {
+            return 1;
+        }
+        let mut pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        if pid == 0 || pid == current_pid {
+            return 1;
+        }
+        let proc_h = unsafe { OpenProcess(0x1000, 0, pid) };
+        if proc_h.is_null() {
+            return 1;
+        }
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(proc_h, 0, buf.as_mut_ptr(), &mut len) };
+        unsafe {
+            CloseHandle(proc_h);
+        }
+        if ok != 0 {
+            let path = String::from_utf16_lossy(&buf[..len as usize]);
+            if path.to_ascii_lowercase().ends_with(brand::UI_EXE) {
+                unsafe {
+                    ShowWindow(hwnd, SW_RESTORE);
+                    SetForegroundWindow(hwnd);
+                }
+                return 0;
+            }
+        }
+        1
+    }
+
+    let current_pid = unsafe { GetCurrentProcessId() };
+    unsafe {
+        EnumWindows(Some(enum_proc), current_pid as LPARAM);
+    }
+}
+
+fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    unsafe extern "system" {
+        fn CreateMutexW(
+            attrs: *const std::ffi::c_void,
+            initial_owner: i32,
+            name: *const u16,
+        ) -> *mut std::ffi::c_void;
+        fn GetLastError() -> u32;
+    }
+    let name = config::to_wide("Local\\OcasumUIInstanceMutex");
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        if !handle.is_null() {
+            unsafe extern "system" {
+                fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
+            }
+            unsafe {
+                CloseHandle(handle);
+            }
+        }
+        focus_existing_ui_window();
+        return None;
+    }
+    Some(SingleInstanceGuard(handle))
 }
 
 fn install_crash_logger() {
@@ -6092,6 +6346,10 @@ fn install_crash_logger() {
 }
 
 fn main() {
+    let _instance_guard = match acquire_single_instance() {
+        Some(g) => g,
+        None => return,
+    };
     install_crash_logger();
     application()
         .with_assets(OcasumAssets)
@@ -6111,6 +6369,10 @@ fn main() {
                 cx,
             );
             let options = WindowOptions {
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some(SharedString::from(brand::APP_NAME)),
+                    ..TitleBar::title_bar_options()
+                }),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(
                     px(layout::WINDOW_MIN_WIDTH),
