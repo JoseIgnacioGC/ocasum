@@ -1,48 +1,126 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+rust_i18n::i18n!("locales", fallback = "en-US");
+
 mod assets;
+mod color_wheel;
 mod config;
 mod cursor_preview;
 mod hot_bridge;
 mod hot_views;
 mod hotkey_recorder;
-mod i18n;
 mod ipc;
 mod palettes;
+mod tokens;
+mod updater;
 
-use assets::UmbraAssets;
+use assets::OcasumAssets;
+use color_wheel::{WheelPickerState, render_hsv_wheel};
 use config::{
-    AreaBehavior, Config, CustomScript, DaemonStatus, ForceMode, HotkeyBinding, PROCESS_PRESETS,
-    SOLID_COLOR_SWATCHES, ScheduleMode, SwitchSource, TASKBAR_DELAY_OPTIONS, ThemeMode,
-    WallpaperMode, WallpaperPosition, ACCENT_SWATCHES, current_windows_mode,
-    export_anonymized_diagnostics, hex_to_u32, hotkey_binding_label, list_cursor_schemes,
-    load_config, load_daemon_status, log_path, modifiers_preview_label, save_config,
-    sync_daemon_autostart, truncate_path_left, truncate_text_end,
+    AreaBehavior, Config, CustomScript, DaemonStatus, ForceMode, HotkeyBinding, MonitorWallpaper,
+    PROCESS_PRESETS, ScheduleMode, SwitchSource, ThemeMode, WallpaperMode, WallpaperPosition,
+    current_windows_mode, export_anonymized_diagnostics, hex_to_u32, hotkey_binding_label,
+    list_cursor_schemes, load_config, load_daemon_status, log_path, modifiers_preview_label,
+    save_config, sync_daemon_autostart, truncate_path_left, truncate_text_end,
 };
 use cursor_preview::{cursor_arrow_preview, cursor_strip_preview};
 use gpui::{
-    App, Bounds, Context, ElementId, ObjectFit, SharedString, Window, WindowBounds,
-    WindowControlArea, WindowOptions, div, img, linear_color_stop, linear_gradient, prelude::*,
-    px, rgb, size,
+    App, Bounds, Context, ElementId, Entity, MouseDownEvent, MouseMoveEvent, ObjectFit,
+    SharedString, Subscription, Window, WindowBounds, WindowControlArea, WindowOptions, div, img,
+    linear_color_stop, linear_gradient, prelude::*, px, rgb, size,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::checkbox::Checkbox;
+use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::popover::Popover;
 use gpui_component::switch::Switch;
-use gpui_component::{Icon, Root, Sizable as _, TitleBar};
+use gpui_component::{Disableable as _, Icon, Root, Sizable as _, TitleBar};
 use gpui_kit_assets::IconName;
 use gpui_platform::application;
 use hot_views::HeaderProps;
 use hotkey_recorder::{HotkeyRecorder, RecorderEvent};
-use i18n::{LANGUAGES, language_label, t};
 use palettes::{UiPalette, sync_gpui_component_theme};
 use rfd::FileDialog;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::mpsc::TryRecvError;
+use std::rc::Rc;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokens::{brand, colors, layout, radii, sizes, spacing, swatches};
+use updater::{UpdateCheckOutcome, UpdateEvent, UpdateStatus};
 
-const RELEASES_URL: &str = "https://github.com/JoseIgnacioGC/umbra/releases";
+const LANGUAGES: [(&str, &str); 5] = [
+    ("auto", "set.lang.auto"),
+    ("en-US", "English"),
+    ("zh-Hans", "简体中文"),
+    ("ru", "Русский"),
+    ("es", "Español"),
+];
+
+fn resolve_locale(setting: &str) -> &'static str {
+    match setting {
+        "en-US" => "en-US",
+        "zh-Hans" => "zh-Hans",
+        "ru" => "ru",
+        "es" => "es",
+        _ => match sys_locale::get_locale() {
+            Some(sys) => {
+                let low = sys.to_ascii_lowercase();
+                if low.starts_with("zh") {
+                    "zh-Hans"
+                } else if low.starts_with("ru") {
+                    "ru"
+                } else if low.starts_with("es") {
+                    "es"
+                } else {
+                    "en-US"
+                }
+            }
+            None => "en-US",
+        },
+    }
+}
+
+fn language_display_label(code: &str) -> String {
+    match code {
+        "zh-Hans" => String::from("简体中文"),
+        "ru" => String::from("Русский"),
+        "es" => String::from("Español"),
+        "en-US" => String::from("English"),
+        _ => rust_i18n::t!("set.lang.auto").into_owned(),
+    }
+}
+
+fn is_valid_uint(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_valid_int(s: &str) -> bool {
+    if s.is_empty() {
+        return true;
+    }
+    let rest = s.strip_prefix('-').unwrap_or(s);
+    rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_valid_float(s: &str) -> bool {
+    if s.is_empty() {
+        return true;
+    }
+    let rest = s.strip_prefix('-').unwrap_or(s);
+    let mut seen_dot = false;
+    for b in rest.bytes() {
+        if b == b'.' {
+            if seen_dot {
+                return false;
+            }
+            seen_dot = true;
+        } else if !b.is_ascii_digit() {
+            return false;
+        }
+    }
+    true
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavPage {
@@ -115,7 +193,141 @@ struct RecordingTarget {
     slot_index: Option<usize>,
 }
 
-struct UmbraApp {
+struct ColorWheelView {
+    id: SharedString,
+    state: WheelPickerState,
+    border_color: u32,
+    text_color: u32,
+    on_change: Rc<dyn Fn(String, bool, &mut App)>,
+}
+
+impl ColorWheelView {
+    fn new(
+        id: impl Into<SharedString>,
+        hex: &str,
+        border_color: u32,
+        text_color: u32,
+        on_change: impl Fn(String, bool, &mut App) + 'static,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            state: WheelPickerState::new(hex),
+            border_color,
+            text_color,
+            on_change: Rc::new(on_change),
+        }
+    }
+
+    fn sync(&mut self, hex: &str, border_color: u32, text_color: u32) {
+        self.state.sync_from_hex(hex);
+        self.border_color = border_color;
+        self.text_color = text_color;
+    }
+
+    fn local_coords(&self, pos: gpui::Point<gpui::Pixels>) -> Option<(f32, f32)> {
+        let bounds = self.state.bounds.get()?;
+        let lx = f32::from(pos.x - bounds.origin.x);
+        let ly = f32::from(pos.y - bounds.origin.y);
+        Some((lx, ly))
+    }
+
+    fn handle_down(&mut self, ev: &MouseDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        if let Some((lx, ly)) = self.local_coords(ev.position) {
+            if let Some(target) = self.state.hit_target(lx, ly) {
+                self.state.dragging = Some(target);
+                self.state.apply_drag(target, lx, ly);
+                let hex = self.state.hsv.to_hex();
+                let cb = self.on_change.clone();
+                cb(hex, false, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_move(&mut self, ev: &MouseMoveEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(target) = self.state.dragging {
+            if let Some((lx, ly)) = self.local_coords(ev.position) {
+                self.state.apply_drag(target, lx, ly);
+                let hex = self.state.hsv.to_hex();
+                let cb = self.on_change.clone();
+                cb(hex, false, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_release(&mut self, cx: &mut Context<Self>) {
+        if self.state.dragging.take().is_some() {
+            let hex = self.state.hsv.to_hex();
+            let cb = self.on_change.clone();
+            cb(hex, true, cx);
+            cx.notify();
+        }
+    }
+}
+
+impl Render for ColorWheelView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let hex = self.state.hsv.to_hex();
+        let preview_u32 = self.state.hsv.to_u32();
+        let border_c = self.border_color;
+        let text_c = self.text_color;
+        let id = self.id.clone();
+
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(spacing::MD))
+            .child(render_hsv_wheel(
+                id,
+                &self.state,
+                border_c,
+                cx,
+                Self::handle_down,
+                Self::handle_move,
+                Self::handle_release,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(spacing::MD))
+                    .child(
+                        div()
+                            .size(px(sizes::SWATCH_SM))
+                            .rounded(px(radii::SM))
+                            .bg(rgb(preview_u32))
+                            .border_1()
+                            .border_color(rgb(border_c)),
+                    )
+                    .child(div().text_xs().text_color(rgb(text_c)).child(hex)),
+            )
+    }
+}
+
+struct NumericInputs {
+    light_hour: Entity<InputState>,
+    light_minute: Entity<InputState>,
+    dark_hour: Entity<InputState>,
+    dark_minute: Entity<InputState>,
+    postpone_hours: Entity<InputState>,
+    postpone_minutes: Entity<InputState>,
+    idle_threshold_min: Entity<InputState>,
+    notify_grace_min: Entity<InputState>,
+    taskbar_delay_ms: Entity<InputState>,
+    gpu_threshold_percent: Entity<InputState>,
+    gpu_sample_secs: Entity<InputState>,
+    als_lux_threshold: Entity<InputState>,
+    ac_resume_delay_secs: Entity<InputState>,
+    sunrise_offset_min: Entity<InputState>,
+    sunset_offset_min: Entity<InputState>,
+    latitude: Entity<InputState>,
+    longitude: Entity<InputState>,
+    script_timeouts: Vec<Entity<InputState>>,
+}
+
+struct OcasumApp {
     cfg: Config,
     mode: ThemeMode,
     page: NavPage,
@@ -131,15 +343,190 @@ struct UmbraApp {
     recording_modifiers: u32,
     recorder: Option<HotkeyRecorder>,
     diag_notice: Option<String>,
+    update_status: UpdateStatus,
+    update_rx: Option<Receiver<UpdateEvent>>,
+    inputs: NumericInputs,
+    _input_subs: Vec<Subscription>,
+    _script_subs: Vec<Subscription>,
+    accent_wheel_light: Entity<ColorWheelView>,
+    accent_wheel_dark: Entity<ColorWheelView>,
+    solid_wheel_light: Entity<ColorWheelView>,
+    solid_wheel_dark: Entity<ColorWheelView>,
     #[cfg(debug_assertions)]
     dev_menu_open: bool,
 }
 
-impl UmbraApp {
-    fn new(cx: &mut App) -> Self {
+fn make_uint_input(
+    initial: String,
+    window: &mut Window,
+    cx: &mut Context<OcasumApp>,
+) -> Entity<InputState> {
+    cx.new(|cx| {
+        InputState::new(window, cx)
+            .default_value(initial)
+            .validate(|s, _| is_valid_uint(s))
+    })
+}
+
+fn make_int_input(
+    initial: String,
+    window: &mut Window,
+    cx: &mut Context<OcasumApp>,
+) -> Entity<InputState> {
+    cx.new(|cx| {
+        InputState::new(window, cx)
+            .default_value(initial)
+            .validate(|s, _| is_valid_int(s))
+    })
+}
+
+fn make_float_input(
+    initial: String,
+    window: &mut Window,
+    cx: &mut Context<OcasumApp>,
+) -> Entity<InputState> {
+    cx.new(|cx| {
+        InputState::new(window, cx)
+            .default_value(initial)
+            .validate(|s, _| is_valid_float(s))
+    })
+}
+
+fn bind_u32_field(
+    entity: &Entity<InputState>,
+    min: u32,
+    max: u32,
+    pad2: bool,
+    window: &mut Window,
+    cx: &mut Context<OcasumApp>,
+    getter: fn(&Config) -> u32,
+    setter: fn(&mut Config, u32),
+) -> Subscription {
+    cx.subscribe_in(entity, window, move |this, state, event, window, cx| match event {
+        InputEvent::Change => {
+            let txt = state.read(cx).value();
+            if let Ok(parsed) = txt.trim().parse::<u32>() {
+                if (min..=max).contains(&parsed) && getter(&this.cfg) != parsed {
+                    setter(&mut this.cfg, parsed);
+                    this.persist_and_sync();
+                    cx.notify();
+                }
+            }
+        }
+        InputEvent::PressEnter { .. } | InputEvent::Blur => {
+            let txt = state.read(cx).value();
+            let val = txt
+                .trim()
+                .parse::<u32>()
+                .unwrap_or_else(|_| getter(&this.cfg))
+                .clamp(min, max);
+            let formatted = if pad2 {
+                format!("{val:02}")
+            } else {
+                val.to_string()
+            };
+            if txt.as_ref() != formatted {
+                state.update(cx, |s, cx| s.set_value(formatted, window, cx));
+            }
+            if getter(&this.cfg) != val {
+                setter(&mut this.cfg, val);
+                this.persist_and_sync();
+            }
+            cx.notify();
+        }
+        InputEvent::Focus => {}
+    })
+}
+
+fn bind_i32_field(
+    entity: &Entity<InputState>,
+    min: i32,
+    max: i32,
+    window: &mut Window,
+    cx: &mut Context<OcasumApp>,
+    getter: fn(&Config) -> i32,
+    setter: fn(&mut Config, i32),
+) -> Subscription {
+    cx.subscribe_in(entity, window, move |this, state, event, window, cx| match event {
+        InputEvent::Change => {
+            let txt = state.read(cx).value();
+            if let Ok(parsed) = txt.trim().parse::<i32>() {
+                if (min..=max).contains(&parsed) && getter(&this.cfg) != parsed {
+                    setter(&mut this.cfg, parsed);
+                    this.persist_and_sync();
+                    cx.notify();
+                }
+            }
+        }
+        InputEvent::PressEnter { .. } | InputEvent::Blur => {
+            let txt = state.read(cx).value();
+            let val = txt
+                .trim()
+                .parse::<i32>()
+                .unwrap_or_else(|_| getter(&this.cfg))
+                .clamp(min, max);
+            let formatted = val.to_string();
+            if txt.as_ref() != formatted {
+                state.update(cx, |s, cx| s.set_value(formatted, window, cx));
+            }
+            if getter(&this.cfg) != val {
+                setter(&mut this.cfg, val);
+                this.persist_and_sync();
+            }
+            cx.notify();
+        }
+        InputEvent::Focus => {}
+    })
+}
+
+fn bind_f64_field(
+    entity: &Entity<InputState>,
+    min: f64,
+    max: f64,
+    window: &mut Window,
+    cx: &mut Context<OcasumApp>,
+    getter: fn(&Config) -> f64,
+    setter: fn(&mut Config, f64),
+) -> Subscription {
+    cx.subscribe_in(entity, window, move |this, state, event, window, cx| match event {
+        InputEvent::Change => {
+            let txt = state.read(cx).value();
+            if let Ok(parsed) = txt.trim().parse::<f64>() {
+                if parsed.is_finite() && (min..=max).contains(&parsed) {
+                    setter(&mut this.cfg, parsed);
+                    this.persist_and_sync();
+                    cx.notify();
+                }
+            }
+        }
+        InputEvent::PressEnter { .. } | InputEvent::Blur => {
+            let txt = state.read(cx).value();
+            let raw = txt
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .unwrap_or_else(|| getter(&this.cfg));
+            let val = raw.clamp(min, max);
+            let formatted = format!("{val:.2}");
+            if txt.as_ref() != formatted {
+                state.update(cx, |s, cx| s.set_value(formatted, window, cx));
+            }
+            setter(&mut this.cfg, val);
+            this.persist_and_sync();
+            cx.notify();
+        }
+        InputEvent::Focus => {}
+    })
+}
+
+impl OcasumApp {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let cfg = load_config();
+        rust_i18n::set_locale(resolve_locale(&cfg.language));
         let mode = current_windows_mode();
         sync_gpui_component_theme(mode, cx);
+        let pal = UiPalette::resolve(mode);
 
         if !cfg.paused && !ipc::is_daemon_running() {
             let _ = ipc::start_daemon();
@@ -165,7 +552,276 @@ impl UmbraApp {
             cursor_strip_cache.insert((cfg.dark_cursor_scheme.clone(), false), p);
         }
 
-        Self {
+        let inputs = NumericInputs {
+            light_hour: make_uint_input(format!("{:02}", cfg.light_hour), window, cx),
+            light_minute: make_uint_input(format!("{:02}", cfg.light_minute), window, cx),
+            dark_hour: make_uint_input(format!("{:02}", cfg.dark_hour), window, cx),
+            dark_minute: make_uint_input(format!("{:02}", cfg.dark_minute), window, cx),
+            postpone_hours: make_uint_input(cfg.postpone_hours.to_string(), window, cx),
+            postpone_minutes: make_uint_input(cfg.postpone_minutes.to_string(), window, cx),
+            idle_threshold_min: make_uint_input(cfg.idle_threshold_min.to_string(), window, cx),
+            notify_grace_min: make_uint_input(cfg.notify_grace_min.to_string(), window, cx),
+            taskbar_delay_ms: make_uint_input(cfg.taskbar_switch_delay_ms.to_string(), window, cx),
+            gpu_threshold_percent: make_uint_input(
+                cfg.gpu_threshold_percent.to_string(),
+                window,
+                cx,
+            ),
+            gpu_sample_secs: make_uint_input(cfg.gpu_sample_secs.to_string(), window, cx),
+            als_lux_threshold: make_uint_input(cfg.als_lux_threshold.to_string(), window, cx),
+            ac_resume_delay_secs: make_uint_input(cfg.ac_resume_delay_secs.to_string(), window, cx),
+            sunrise_offset_min: make_int_input(cfg.sunrise_offset_min.to_string(), window, cx),
+            sunset_offset_min: make_int_input(cfg.sunset_offset_min.to_string(), window, cx),
+            latitude: make_float_input(format!("{:.2}", cfg.latitude), window, cx),
+            longitude: make_float_input(format!("{:.2}", cfg.longitude), window, cx),
+            script_timeouts: Vec::new(),
+        };
+
+        let input_subs = vec![
+            bind_u32_field(
+                &inputs.light_hour,
+                0,
+                23,
+                true,
+                window,
+                cx,
+                |c| c.light_hour as u32,
+                |c, v| c.light_hour = v as u8,
+            ),
+            bind_u32_field(
+                &inputs.light_minute,
+                0,
+                59,
+                true,
+                window,
+                cx,
+                |c| c.light_minute as u32,
+                |c, v| c.light_minute = v as u8,
+            ),
+            bind_u32_field(
+                &inputs.dark_hour,
+                0,
+                23,
+                true,
+                window,
+                cx,
+                |c| c.dark_hour as u32,
+                |c, v| c.dark_hour = v as u8,
+            ),
+            bind_u32_field(
+                &inputs.dark_minute,
+                0,
+                59,
+                true,
+                window,
+                cx,
+                |c| c.dark_minute as u32,
+                |c, v| c.dark_minute = v as u8,
+            ),
+            bind_u32_field(
+                &inputs.postpone_hours,
+                0,
+                23,
+                false,
+                window,
+                cx,
+                |c| c.postpone_hours,
+                |c, v| c.postpone_hours = v,
+            ),
+            bind_u32_field(
+                &inputs.postpone_minutes,
+                0,
+                59,
+                false,
+                window,
+                cx,
+                |c| c.postpone_minutes,
+                |c, v| c.postpone_minutes = v,
+            ),
+            bind_u32_field(
+                &inputs.idle_threshold_min,
+                1,
+                120,
+                false,
+                window,
+                cx,
+                |c| c.idle_threshold_min,
+                |c, v| c.idle_threshold_min = v,
+            ),
+            bind_u32_field(
+                &inputs.notify_grace_min,
+                1,
+                60,
+                false,
+                window,
+                cx,
+                |c| c.notify_grace_min,
+                |c, v| c.notify_grace_min = v,
+            ),
+            bind_u32_field(
+                &inputs.taskbar_delay_ms,
+                0,
+                10000,
+                false,
+                window,
+                cx,
+                |c| c.taskbar_switch_delay_ms,
+                |c, v| c.taskbar_switch_delay_ms = v,
+            ),
+            bind_u32_field(
+                &inputs.gpu_threshold_percent,
+                1,
+                100,
+                false,
+                window,
+                cx,
+                |c| c.gpu_threshold_percent,
+                |c, v| c.gpu_threshold_percent = v,
+            ),
+            bind_u32_field(
+                &inputs.gpu_sample_secs,
+                1,
+                60,
+                false,
+                window,
+                cx,
+                |c| c.gpu_sample_secs,
+                |c, v| c.gpu_sample_secs = v,
+            ),
+            bind_u32_field(
+                &inputs.als_lux_threshold,
+                1,
+                2000,
+                false,
+                window,
+                cx,
+                |c| c.als_lux_threshold,
+                |c, v| c.als_lux_threshold = v,
+            ),
+            bind_u32_field(
+                &inputs.ac_resume_delay_secs,
+                0,
+                300,
+                false,
+                window,
+                cx,
+                |c| c.ac_resume_delay_secs,
+                |c, v| c.ac_resume_delay_secs = v,
+            ),
+            bind_i32_field(
+                &inputs.sunrise_offset_min,
+                -120,
+                120,
+                window,
+                cx,
+                |c| c.sunrise_offset_min,
+                |c, v| c.sunrise_offset_min = v,
+            ),
+            bind_i32_field(
+                &inputs.sunset_offset_min,
+                -120,
+                120,
+                window,
+                cx,
+                |c| c.sunset_offset_min,
+                |c, v| c.sunset_offset_min = v,
+            ),
+            bind_f64_field(
+                &inputs.latitude,
+                -90.0,
+                90.0,
+                window,
+                cx,
+                |c| c.latitude,
+                |c, v| c.latitude = v,
+            ),
+            bind_f64_field(
+                &inputs.longitude,
+                -180.0,
+                180.0,
+                window,
+                cx,
+                |c| c.longitude,
+                |c, v| c.longitude = v,
+            ),
+        ];
+
+        let weak_al = cx.weak_entity();
+        let accent_wheel_light = cx.new(|_| {
+            ColorWheelView::new(
+                "accent-wheel-light",
+                &cfg.light_accent_hex,
+                pal.border,
+                pal.text,
+                move |hex, commit, cx| {
+                    let _ = weak_al.update(cx, |app, cx| {
+                        app.cfg.light_accent_hex = hex;
+                        app.cfg.light_auto_accent = false;
+                        if commit {
+                            app.persist_and_sync();
+                        }
+                        cx.notify();
+                    });
+                },
+            )
+        });
+        let weak_ad = cx.weak_entity();
+        let accent_wheel_dark = cx.new(|_| {
+            ColorWheelView::new(
+                "accent-wheel-dark",
+                &cfg.dark_accent_hex,
+                pal.border,
+                pal.text,
+                move |hex, commit, cx| {
+                    let _ = weak_ad.update(cx, |app, cx| {
+                        app.cfg.dark_accent_hex = hex;
+                        app.cfg.dark_auto_accent = false;
+                        if commit {
+                            app.persist_and_sync();
+                        }
+                        cx.notify();
+                    });
+                },
+            )
+        });
+        let weak_sl = cx.weak_entity();
+        let solid_wheel_light = cx.new(|_| {
+            ColorWheelView::new(
+                "solid-wheel-light",
+                &cfg.light_wallpaper_slot.solid_color,
+                pal.border,
+                pal.text,
+                move |hex, commit, cx| {
+                    let _ = weak_sl.update(cx, |app, cx| {
+                        app.cfg.light_wallpaper_slot.solid_color = hex;
+                        if commit {
+                            app.persist_and_sync();
+                        }
+                        cx.notify();
+                    });
+                },
+            )
+        });
+        let weak_sd = cx.weak_entity();
+        let solid_wheel_dark = cx.new(|_| {
+            ColorWheelView::new(
+                "solid-wheel-dark",
+                &cfg.dark_wallpaper_slot.solid_color,
+                pal.border,
+                pal.text,
+                move |hex, commit, cx| {
+                    let _ = weak_sd.update(cx, |app, cx| {
+                        app.cfg.dark_wallpaper_slot.solid_color = hex;
+                        if commit {
+                            app.persist_and_sync();
+                        }
+                        cx.notify();
+                    });
+                },
+            )
+        });
+
+        let mut app = Self {
             cfg,
             mode,
             page: NavPage::Personalization,
@@ -181,9 +837,139 @@ impl UmbraApp {
             recording_modifiers: 0,
             recorder: None,
             diag_notice: None,
+            update_status: UpdateStatus::Idle,
+            update_rx: None,
+            inputs,
+            _input_subs: input_subs,
+            _script_subs: Vec::new(),
+            accent_wheel_light,
+            accent_wheel_dark,
+            solid_wheel_light,
+            solid_wheel_dark,
             #[cfg(debug_assertions)]
             dev_menu_open: false,
+        };
+        app.rebuild_script_timeout_inputs(window, cx);
+        app
+    }
+
+    fn rebuild_script_timeout_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.inputs.script_timeouts.clear();
+        self._script_subs.clear();
+        for idx in 0..self.cfg.scripts.len() {
+            let val = self.cfg.scripts[idx].timeout_secs.clamp(1, 600);
+            let input = make_uint_input(val.to_string(), window, cx);
+            let sub = cx.subscribe_in(&input, window, move |this, state, event, window, cx| {
+                match event {
+                    InputEvent::Change => {
+                        let txt = state.read(cx).value();
+                        if let Ok(parsed) = txt.trim().parse::<u32>() {
+                            if (1..=600).contains(&parsed) {
+                                if let Some(item) = this.cfg.scripts.get_mut(idx) {
+                                    if item.timeout_secs != parsed {
+                                        item.timeout_secs = parsed;
+                                        this.persist_and_sync();
+                                        cx.notify();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                        let txt = state.read(cx).value();
+                        let fallback = this
+                            .cfg
+                            .scripts
+                            .get(idx)
+                            .map(|s| s.timeout_secs)
+                            .unwrap_or(30);
+                        let clamped = txt.trim().parse::<u32>().unwrap_or(fallback).clamp(1, 600);
+                        let formatted = clamped.to_string();
+                        if txt.as_ref() != formatted {
+                            state.update(cx, |s, cx| s.set_value(formatted, window, cx));
+                        }
+                        if let Some(item) = this.cfg.scripts.get_mut(idx) {
+                            if item.timeout_secs != clamped {
+                                item.timeout_secs = clamped;
+                                this.persist_and_sync();
+                            }
+                        }
+                        cx.notify();
+                    }
+                    InputEvent::Focus => {}
+                }
+            });
+            self.inputs.script_timeouts.push(input);
+            self._script_subs.push(sub);
         }
+    }
+
+    fn sync_all_inputs_from_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pairs: Vec<(&Entity<InputState>, String)> = vec![
+            (&self.inputs.light_hour, format!("{:02}", self.cfg.light_hour)),
+            (&self.inputs.light_minute, format!("{:02}", self.cfg.light_minute)),
+            (&self.inputs.dark_hour, format!("{:02}", self.cfg.dark_hour)),
+            (&self.inputs.dark_minute, format!("{:02}", self.cfg.dark_minute)),
+            (&self.inputs.postpone_hours, self.cfg.postpone_hours.to_string()),
+            (&self.inputs.postpone_minutes, self.cfg.postpone_minutes.to_string()),
+            (
+                &self.inputs.idle_threshold_min,
+                self.cfg.idle_threshold_min.to_string(),
+            ),
+            (
+                &self.inputs.notify_grace_min,
+                self.cfg.notify_grace_min.to_string(),
+            ),
+            (
+                &self.inputs.taskbar_delay_ms,
+                self.cfg.taskbar_switch_delay_ms.to_string(),
+            ),
+            (
+                &self.inputs.gpu_threshold_percent,
+                self.cfg.gpu_threshold_percent.to_string(),
+            ),
+            (
+                &self.inputs.gpu_sample_secs,
+                self.cfg.gpu_sample_secs.to_string(),
+            ),
+            (
+                &self.inputs.als_lux_threshold,
+                self.cfg.als_lux_threshold.to_string(),
+            ),
+            (
+                &self.inputs.ac_resume_delay_secs,
+                self.cfg.ac_resume_delay_secs.to_string(),
+            ),
+            (
+                &self.inputs.sunrise_offset_min,
+                self.cfg.sunrise_offset_min.to_string(),
+            ),
+            (
+                &self.inputs.sunset_offset_min,
+                self.cfg.sunset_offset_min.to_string(),
+            ),
+            (&self.inputs.latitude, format!("{:.2}", self.cfg.latitude)),
+            (&self.inputs.longitude, format!("{:.2}", self.cfg.longitude)),
+        ];
+        for (entity, val) in pairs {
+            entity.update(cx, |s, cx| s.set_value(val, window, cx));
+        }
+        self.rebuild_script_timeout_inputs(window, cx);
+    }
+
+    fn sync_color_wheels(&self, pal: &UiPalette, cx: &mut Context<Self>) {
+        self.accent_wheel_light.update(cx, |w, _| {
+            w.sync(&self.cfg.light_accent_hex, pal.border, pal.text);
+        });
+        self.accent_wheel_dark.update(cx, |w, _| {
+            w.sync(&self.cfg.dark_accent_hex, pal.border, pal.text);
+        });
+        self.solid_wheel_light.update(cx, |w, _| {
+            w.sync(&self.cfg.light_wallpaper_slot.solid_color, pal.border, pal.text);
+        });
+        self.solid_wheel_dark.update(cx, |w, _| {
+            w.sync(&self.cfg.dark_wallpaper_slot.solid_color, pal.border, pal.text);
+        });
     }
 
     fn start_live_ticker(&self, cx: &mut Context<Self>) {
@@ -205,10 +991,11 @@ impl UmbraApp {
                             app.daemon_status = load_daemon_status();
                             cx.notify();
                         }
-                        NavPage::Hotkeys | NavPage::Scripts => {
+                        NavPage::Hotkeys | NavPage::Scripts | NavPage::Personalization => {
                             let next = load_daemon_status();
                             if next.hotkey_conflicts != app.daemon_status.hotkey_conflicts
                                 || next.last_script_errors != app.daemon_status.last_script_errors
+                                || next.detected_monitors != app.daemon_status.detected_monitors
                             {
                                 app.daemon_status = next;
                                 cx.notify();
@@ -226,6 +1013,83 @@ impl UmbraApp {
         .detach();
     }
 
+    fn poll_updater(&mut self, cx: &mut Context<Self>) {
+        let Some(rx) = self.update_rx.take() else {
+            return;
+        };
+        self.update_rx = Some(rx);
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(80))
+                .await;
+            let keep = this
+                .update(cx, |app, cx| {
+                    let Some(rx) = app.update_rx.as_ref() else {
+                        return false;
+                    };
+                    match rx.try_recv() {
+                        Ok(UpdateEvent::Checked(Ok(UpdateCheckOutcome::UpToDate(ver)))) => {
+                            app.update_status = UpdateStatus::UpToDate(ver);
+                            app.update_rx = None;
+                            cx.notify();
+                            false
+                        }
+                        Ok(UpdateEvent::Checked(Ok(UpdateCheckOutcome::Available {
+                            version,
+                            download_url,
+                            asset_name,
+                        }))) => {
+                            app.update_status = UpdateStatus::Available {
+                                version,
+                                download_url,
+                                asset_name,
+                            };
+                            app.update_rx = None;
+                            cx.notify();
+                            false
+                        }
+                        Ok(UpdateEvent::Checked(Err(err))) => {
+                            app.update_status = UpdateStatus::Error(err);
+                            app.update_rx = None;
+                            cx.notify();
+                            false
+                        }
+                        Ok(UpdateEvent::Installed(Ok(msg))) => {
+                            app.update_rx = None;
+                            if let Some(ver) = msg.strip_prefix("RESTART:") {
+                                app.update_status = UpdateStatus::Installed(ver.to_string());
+                                cx.notify();
+                                cx.quit();
+                            } else {
+                                app.update_status = UpdateStatus::Installed(msg);
+                                cx.notify();
+                            }
+                            false
+                        }
+                        Ok(UpdateEvent::Installed(Err(err))) => {
+                            app.update_status = UpdateStatus::Error(err);
+                            app.update_rx = None;
+                            cx.notify();
+                            false
+                        }
+                        Err(TryRecvError::Empty) => true,
+                        Err(TryRecvError::Disconnected) => {
+                            app.update_rx = None;
+                            app.update_status =
+                                UpdateStatus::Error(String::from("Update task stopped unexpectedly"));
+                            cx.notify();
+                            false
+                        }
+                    }
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
+            }
+        })
+        .detach();
+    }
+
     fn now_epoch_secs() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -233,8 +1097,8 @@ impl UmbraApp {
             .unwrap_or(0)
     }
 
-    fn tr(&self, key: &str) -> &'static str {
-        t(&self.cfg.language, key)
+    fn tr(&self, key: &str) -> String {
+        rust_i18n::t!(key).into_owned()
     }
 
     fn refresh_service_status(&mut self) {
@@ -260,7 +1124,7 @@ impl UmbraApp {
         if save_config(&self.cfg).is_ok() {
             if self.cfg.paused {
                 if ipc::is_daemon_running() {
-                    ipc::send_ipc("UMBRA_QUIT");
+                    ipc::send_ipc("OCASUM_QUIT");
                 }
                 self.service_running = false;
                 self.service_ram_mb = None;
@@ -283,12 +1147,6 @@ impl UmbraApp {
             ipc::trigger_mode(target == ThemeMode::Light);
         }
         cx.notify();
-    }
-
-    fn step_time(hour: &mut u8, minute: &mut u8, delta_min: i32) {
-        let total = ((*hour as i32) * 60 + (*minute as i32) + delta_min).rem_euclid(1440);
-        *hour = (total / 60) as u8;
-        *minute = (total % 60) as u8;
     }
 
     fn format_countdown(remaining_secs: u64) -> String {
@@ -314,6 +1172,56 @@ impl UmbraApp {
             } else {
                 self.cfg.dark_wallpaper_slot.path = s;
                 self.cfg.dark_wallpaper_slot.mode = WallpaperMode::Picture;
+            }
+            self.persist_and_sync();
+        }
+    }
+
+    fn pick_theme_file(&mut self, light: bool) {
+        let picked = FileDialog::new()
+            .add_filter("Windows Theme", &["theme"])
+            .pick_file();
+        if let Some(path) = picked {
+            let s = path.to_string_lossy().to_string();
+            if light {
+                self.cfg.light_theme_path = s;
+            } else {
+                self.cfg.dark_theme_path = s;
+            }
+            self.persist_and_sync();
+        }
+    }
+
+    fn pick_monitor_wallpaper(&mut self, monitor_id: &str, label: &str, light: bool) {
+        let picked = FileDialog::new()
+            .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "webp"])
+            .pick_file();
+        if let Some(path) = picked {
+            let s = path.to_string_lossy().to_string();
+            if let Some(entry) = self
+                .cfg
+                .monitor_wallpapers
+                .iter_mut()
+                .find(|m| m.monitor_id == monitor_id)
+            {
+                if light {
+                    entry.light_path = s;
+                } else {
+                    entry.dark_path = s;
+                }
+            } else {
+                let mut entry = MonitorWallpaper {
+                    monitor_id: monitor_id.to_string(),
+                    label: label.to_string(),
+                    light_path: String::new(),
+                    dark_path: String::new(),
+                };
+                if light {
+                    entry.light_path = s;
+                } else {
+                    entry.dark_path = s;
+                }
+                self.cfg.monitor_wallpapers.push(entry);
             }
             self.persist_and_sync();
         }
@@ -522,6 +1430,46 @@ impl UmbraApp {
         .detach();
     }
 
+    fn render_wheel_popover(
+        id: impl Into<ElementId> + Clone,
+        label: String,
+        hex: &str,
+        wheel: Entity<ColorWheelView>,
+        pal: &UiPalette,
+    ) -> impl IntoElement {
+        let card_bg = pal.card_bg;
+        let border = pal.border;
+        let pop_id = id.clone().into();
+        let preview_u32 = hex_to_u32(hex);
+
+        let trigger = Button::new(id)
+            .xsmall()
+            .label(label)
+            .child(
+                div()
+                    .size(px(12.0))
+                    .rounded(px(radii::SM))
+                    .bg(rgb(preview_u32))
+                    .border_1()
+                    .border_color(rgb(border)),
+            );
+
+        Popover::new(SharedString::from(format!("cpop:{pop_id:?}")))
+            .appearance(false)
+            .overlay_closable(true)
+            .trigger(trigger)
+            .content(move |_, _, _| {
+                div()
+                    .p(px(spacing::XL))
+                    .rounded_lg()
+                    .bg(rgb(card_bg))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .shadow_lg()
+                    .child(wheel.clone())
+            })
+    }
+
     fn dropdown_select(
         id: impl Into<ElementId> + Clone,
         current_label: impl Into<SharedString>,
@@ -536,7 +1484,7 @@ impl UmbraApp {
         let hover_bg = pal.surface_alt;
         let text_color = pal.text;
         let accent = pal.accent;
-        let on_pick = std::rc::Rc::new(on_pick);
+        let on_pick = Rc::new(on_pick);
         let weak = cx.weak_entity();
         let pop_id: ElementId = id.clone().into();
         let trigger = Button::new(id)
@@ -556,15 +1504,15 @@ impl UmbraApp {
                     .flex()
                     .flex_col()
                     .min_w(px(min_width))
-                    .max_w(px(340.0))
-                    .max_h(px(280.0))
-                    .p(px(4.0))
+                    .max_w(px(layout::DROPDOWN_MAX_WIDTH))
+                    .max_h(px(layout::DROPDOWN_MAX_HEIGHT))
+                    .p(px(spacing::XS))
                     .rounded_lg()
                     .bg(rgb(card_bg))
                     .border_1()
                     .border_color(rgb(border))
                     .shadow_lg()
-                    .gap(px(2.0))
+                    .gap(px(spacing::XXS))
                     .overflow_hidden();
 
                 for (idx, (label, selected, preview_path)) in options.iter().enumerate() {
@@ -579,11 +1527,11 @@ impl UmbraApp {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(10.0))
+                        .gap(px(spacing::LG))
                         .w_full()
                         .min_w_0()
-                        .px(px(10.0))
-                        .py(px(6.0))
+                        .px(px(spacing::LG))
+                        .py(px(spacing::SM))
                         .rounded_md()
                         .text_xs()
                         .cursor_pointer()
@@ -612,19 +1560,19 @@ impl UmbraApp {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .size(px(20.0))
+                                .size(px(sizes::CURSOR_THUMB_BOX))
                                 .flex_shrink_0()
                                 .when(sel, |d| {
                                     d.child(
                                         Icon::new(IconName::Check)
-                                            .size(px(13.0))
+                                            .size(px(sizes::ICON_SM))
                                             .text_color(rgb(accent)),
                                     )
                                 })
                                 .when(!sel && preview.is_some(), |d| {
                                     d.child(
                                         img(preview.unwrap())
-                                            .size(px(18.0))
+                                            .size(px(sizes::CURSOR_THUMB))
                                             .object_fit(ObjectFit::Contain),
                                     )
                                 }),
@@ -652,19 +1600,19 @@ impl UmbraApp {
             .items_center()
             .justify_between()
             .w_full()
-            .h(px(44.0))
-            .px(px(12.0))
+            .h(px(layout::TITLEBAR_HEIGHT))
+            .px(px(spacing::XL))
             .bg(rgb(pal.chrome_bg))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(spacing::MD))
                     .window_control_area(WindowControlArea::Drag)
                     .child(
                         div()
                             .relative()
-                            .size(px(21.0))
+                            .size(px(sizes::TITLEBAR_ICON))
                             .flex_shrink_0()
                             .child(
                                 div()
@@ -675,8 +1623,8 @@ impl UmbraApp {
                                     .rounded_full()
                                     .bg(linear_gradient(
                                         135.0,
-                                        linear_color_stop(rgb(0xFFE08A), 0.0),
-                                        linear_color_stop(rgb(0xEA580C), 1.0),
+                                        linear_color_stop(rgb(brand::ECLIPSE_HALO_START), 0.0),
+                                        linear_color_stop(rgb(brand::ECLIPSE_HALO_END), 1.0),
                                     )),
                             )
                             .child(
@@ -688,12 +1636,17 @@ impl UmbraApp {
                                     .rounded_full()
                                     .bg(linear_gradient(
                                         135.0,
-                                        linear_color_stop(rgb(0x2A2A32), 0.0),
-                                        linear_color_stop(rgb(0x09090C), 1.0),
+                                        linear_color_stop(rgb(brand::ECLIPSE_BODY_START), 0.0),
+                                        linear_color_stop(rgb(brand::ECLIPSE_BODY_END), 1.0),
                                     )),
                             ),
                     )
-                    .child(div().text_sm().text_color(rgb(pal.text)).child("Umbra")),
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(pal.text))
+                            .child(brand::APP_NAME),
+                    ),
             )
             .child(
                 div()
@@ -705,14 +1658,14 @@ impl UmbraApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(spacing::SM))
                     .child(
                         div()
                             .id("titlebar-theme-btn")
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(28.0))
+                            .size(px(sizes::TITLEBAR_BTN))
                             .rounded_md()
                             .cursor_pointer()
                             .hover(move |s| s.bg(rgb(hover_bg)))
@@ -725,25 +1678,31 @@ impl UmbraApp {
                                 } else {
                                     IconName::Sun
                                 })
-                                .size(px(15.0))
+                                .size(px(sizes::ICON_BASE))
                                 .text_color(rgb(pal.text)),
                             ),
                     )
-                    .child(div().w(px(1.0)).h(px(16.0)).mx(px(4.0)).bg(rgb(pal.border)))
+                    .child(
+                        div()
+                            .w(px(1.0))
+                            .h(px(sizes::ICON_LG))
+                            .mx(px(spacing::XS))
+                            .bg(rgb(pal.border)),
+                    )
                     .child(
                         div()
                             .id("win-btn-min")
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(28.0))
+                            .size(px(sizes::TITLEBAR_BTN))
                             .rounded_md()
                             .cursor_pointer()
                             .hover(move |s| s.bg(rgb(hover_bg)))
                             .on_click(|_, window, _| window.minimize_window())
                             .child(
                                 Icon::new(IconName::Minus)
-                                    .size(px(13.0))
+                                    .size(px(sizes::ICON_SM))
                                     .text_color(rgb(pal.text)),
                             ),
                     )
@@ -753,7 +1712,7 @@ impl UmbraApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(28.0))
+                            .size(px(sizes::TITLEBAR_BTN))
                             .rounded_md()
                             .cursor_pointer()
                             .hover(move |s| s.bg(rgb(hover_bg)))
@@ -764,7 +1723,7 @@ impl UmbraApp {
                                 } else {
                                     IconName::Square
                                 })
-                                .size(px(12.0))
+                                .size(px(sizes::ICON_XS))
                                 .text_color(rgb(pal.text)),
                             ),
                     )
@@ -774,14 +1733,14 @@ impl UmbraApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(28.0))
+                            .size(px(sizes::TITLEBAR_BTN))
                             .rounded_md()
                             .cursor_pointer()
                             .hover(move |s| s.bg(rgb(danger_bg)))
                             .on_click(|_, window, _| window.remove_window())
                             .child(
                                 Icon::new(IconName::X)
-                                    .size(px(13.0))
+                                    .size(px(sizes::ICON_SM))
                                     .text_color(rgb(pal.text)),
                             ),
                     ),
@@ -793,7 +1752,7 @@ impl UmbraApp {
         id: &'static str,
         page: NavPage,
         icon: IconName,
-        label: &'static str,
+        label: String,
         pal: &UiPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -802,15 +1761,19 @@ impl UmbraApp {
             .id(id)
             .flex()
             .items_center()
-            .gap(px(10.0))
+            .gap(px(spacing::LG))
             .w_full()
             .min_w_0()
             .overflow_hidden()
-            .px(px(10.0))
-            .py(px(8.0))
+            .px(px(spacing::LG))
+            .py(px(spacing::MD))
             .rounded_md()
             .cursor_pointer()
-            .bg(rgb(if active { pal.surface_alt } else { pal.chrome_bg }))
+            .bg(rgb(if active {
+                pal.surface_alt
+            } else {
+                pal.chrome_bg
+            }))
             .text_color(rgb(if active { pal.text } else { pal.muted }))
             .hover(|s| s.bg(rgb(pal.surface_alt)).text_color(rgb(pal.text)))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -824,7 +1787,7 @@ impl UmbraApp {
             }))
             .child(
                 Icon::new(icon)
-                    .size(px(16.0))
+                    .size(px(sizes::ICON_LG))
                     .flex_shrink_0()
                     .text_color(rgb(if active { pal.accent } else { pal.muted })),
             )
@@ -834,7 +1797,7 @@ impl UmbraApp {
                     .min_w_0()
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .child(truncate_text_end(label, 22)),
+                    .child(truncate_text_end(&label, 22)),
             )
     }
 
@@ -843,17 +1806,17 @@ impl UmbraApp {
             .flex()
             .flex_col()
             .justify_between()
-            .w(px(212.0))
+            .w(px(layout::SIDEBAR_WIDTH))
             .flex_shrink_0()
             .h_full()
-            .px(px(10.0))
-            .py(px(10.0))
+            .px(px(spacing::LG))
+            .py(px(spacing::LG))
             .bg(rgb(pal.chrome_bg))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(spacing::XS))
                     .child(self.nav_item(
                         "nav-personalization",
                         NavPage::Personalization,
@@ -899,8 +1862,8 @@ impl UmbraApp {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
-                    .pt(px(8.0))
+                    .gap(px(spacing::XS))
+                    .pt(px(spacing::MD))
                     .border_t_1()
                     .border_color(rgb(pal.border))
                     .child(self.nav_item(
@@ -934,11 +1897,11 @@ impl UmbraApp {
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(12.0))
+            .gap(px(spacing::XL))
             .w_full()
             .min_w_0()
             .overflow_hidden()
-            .p(px(14.0))
+            .p(px(spacing::XXL))
             .rounded_lg()
             .bg(rgb(pal.card_bg))
             .border_1()
@@ -947,12 +1910,12 @@ impl UmbraApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(12.0))
+                    .gap(px(spacing::XL))
                     .flex_1()
                     .min_w_0()
                     .child(
                         Icon::new(icon)
-                            .size(px(18.0))
+                            .size(px(sizes::ICON_XL))
                             .text_color(rgb(pal.muted))
                             .flex_shrink_0(),
                     )
@@ -960,7 +1923,7 @@ impl UmbraApp {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(spacing::XXS))
                             .min_w_0()
                             .overflow_hidden()
                             .child(
@@ -994,11 +1957,11 @@ impl UmbraApp {
         div()
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(spacing::SM))
             .w_full()
             .min_w_0()
             .overflow_hidden()
-            .p(px(12.0))
+            .p(px(spacing::XL))
             .rounded_lg()
             .bg(rgb(pal.surface_alt))
             .border_1()
@@ -1007,11 +1970,11 @@ impl UmbraApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(spacing::MD))
                     .min_w_0()
                     .child(
                         Icon::new(IconName::TriangleAlert)
-                            .size(px(15.0))
+                            .size(px(sizes::ICON_BASE))
                             .flex_shrink_0()
                             .text_color(rgb(tone)),
                     )
@@ -1036,7 +1999,14 @@ impl UmbraApp {
             }))
     }
 
-    fn render_wallpaper_preview_card(
+    fn numeric_box(state: &Entity<InputState>, width: f32) -> impl IntoElement {
+        div()
+            .w(px(width))
+            .flex_shrink_0()
+            .child(Input::new(state).small())
+    }
+
+    fn render_wallpaper_panel(
         &self,
         light: bool,
         pal: &UiPalette,
@@ -1052,26 +2022,34 @@ impl UmbraApp {
         } else {
             self.tr("pers.wp.dark_mode")
         };
-        let mockup_bg = if light { 0xF4F4F6 } else { 0x16181E };
-        let mockup_line = if light { 0xCBD5E1 } else { 0x334155 };
+        let mockup_bg = if light {
+            colors::MOCKUP_BG_LIGHT
+        } else {
+            colors::MOCKUP_BG_DARK
+        };
+        let mockup_line = if light {
+            colors::MOCKUP_LINE_LIGHT
+        } else {
+            colors::MOCKUP_LINE_DARK
+        };
         let path_exists = !slot.path.is_empty() && PathBuf::from(&slot.path).exists();
         let solid_hex = slot.solid_color.clone();
         let solid_u32 = hex_to_u32(&solid_hex);
         let display_path = if slot.mode == WallpaperMode::SolidColor {
             format!("{}: {}", self.tr("pers.wp.solid_color"), solid_hex)
         } else if slot.path.is_empty() {
-            self.tr("pers.wp.no_path").to_string()
+            self.tr("pers.wp.no_path")
         } else {
             truncate_path_left(&slot.path, 38)
         };
 
         let mode_opts: Vec<(String, bool, Option<PathBuf>)> = WallpaperMode::ALL
             .iter()
-            .map(|m| (self.tr(m.i18n_key()).to_string(), *m == slot.mode, None))
+            .map(|m| (self.tr(m.i18n_key()), *m == slot.mode, None))
             .collect();
         let pos_opts: Vec<(String, bool, Option<PathBuf>)> = WallpaperPosition::ALL
             .iter()
-            .map(|p| (self.tr(p.i18n_key()).to_string(), *p == slot.position, None))
+            .map(|p| (self.tr(p.i18n_key()), *p == slot.position, None))
             .collect();
 
         let browse_id = if light {
@@ -1085,10 +2063,15 @@ impl UmbraApp {
             "wp-mode-dark"
         };
         let pos_id = if light { "wp-pos-light" } else { "wp-pos-dark" };
-        let cycle_id = if light {
-            "wp-solid-cycle-light"
+        let picker_id = if light {
+            "wp-wheel-light"
         } else {
-            "wp-solid-cycle-dark"
+            "wp-wheel-dark"
+        };
+        let wheel = if light {
+            self.solid_wheel_light.clone()
+        } else {
+            self.solid_wheel_dark.clone()
         };
 
         let is_solid = slot.mode == WallpaperMode::SolidColor;
@@ -1101,20 +2084,15 @@ impl UmbraApp {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            .p(px(12.0))
-            .rounded_lg()
-            .bg(rgb(pal.card_bg))
-            .border_1()
-            .border_color(rgb(pal.border))
+            .gap(px(spacing::LG))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(spacing::SM))
                     .child(
                         Icon::new(if light { IconName::Sun } else { IconName::Moon })
-                            .size(px(14.0))
+                            .size(px(sizes::ICON_MD))
                             .text_color(rgb(pal.accent)),
                     )
                     .child(div().text_sm().text_color(rgb(pal.text)).child(label)),
@@ -1123,7 +2101,7 @@ impl UmbraApp {
                 div()
                     .relative()
                     .w_full()
-                    .h(px(148.0))
+                    .h(px(layout::WALLPAPER_PREVIEW_HEIGHT))
                     .rounded_md()
                     .overflow_hidden()
                     .border_1()
@@ -1151,11 +2129,11 @@ impl UmbraApp {
                     .child(
                         div()
                             .absolute()
-                            .right(px(10.0))
-                            .bottom(px(10.0))
-                            .w(px(76.0))
-                            .h(px(52.0))
-                            .p(px(6.0))
+                            .right(px(spacing::LG))
+                            .bottom(px(spacing::LG))
+                            .w(px(layout::MOCKUP_WIDTH))
+                            .h(px(layout::MOCKUP_HEIGHT))
+                            .p(px(spacing::SM))
                             .rounded_md()
                             .bg(rgb(mockup_bg))
                             .border_1()
@@ -1167,7 +2145,7 @@ impl UmbraApp {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(4.0))
+                                    .gap(px(spacing::XS))
                                     .child(
                                         div()
                                             .h(px(3.0))
@@ -1220,15 +2198,15 @@ impl UmbraApp {
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap(px(6.0))
-                        .children(SOLID_COLOR_SWATCHES.iter().enumerate().map(|(i, hex)| {
+                        .gap(px(spacing::SM))
+                        .children(swatches::SOLID_COLOR.iter().enumerate().map(|(i, hex)| {
                             let hex_s = (*hex).to_string();
                             let selected = current_hex.eq_ignore_ascii_case(hex);
                             let id_prefix = if light { "solid-l" } else { "solid-d" };
                             div()
                                 .id((id_prefix, i))
-                                .size(px(20.0))
-                                .rounded_sm()
+                                .size(px(sizes::SWATCH_SM))
+                                .rounded(px(radii::SM))
                                 .bg(rgb(hex_to_u32(hex)))
                                 .border_2()
                                 .border_color(rgb(if selected { text_c } else { border_c }))
@@ -1243,26 +2221,13 @@ impl UmbraApp {
                                     cx.notify();
                                 }))
                         }))
-                        .child(
-                            Button::new(cycle_id)
-                                .xsmall()
-                                .icon(Icon::new(IconName::RefreshCw))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let slot = if light {
-                                        &mut this.cfg.light_wallpaper_slot
-                                    } else {
-                                        &mut this.cfg.dark_wallpaper_slot
-                                    };
-                                    let cur = SOLID_COLOR_SWATCHES
-                                        .iter()
-                                        .position(|h| h.eq_ignore_ascii_case(&slot.solid_color))
-                                        .unwrap_or(0);
-                                    let next = (cur + 1) % SOLID_COLOR_SWATCHES.len();
-                                    slot.solid_color = SOLID_COLOR_SWATCHES[next].to_string();
-                                    this.persist_and_sync();
-                                    cx.notify();
-                                })),
-                        ),
+                        .child(Self::render_wheel_popover(
+                            picker_id,
+                            self.tr("pers.wp.pick_color"),
+                            &solid_hex,
+                            wheel,
+                            pal,
+                        )),
                 )
             })
             .child(
@@ -1270,7 +2235,7 @@ impl UmbraApp {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(spacing::SM))
                     .child(
                         Button::new(browse_id)
                             .small()
@@ -1319,7 +2284,7 @@ impl UmbraApp {
             )
     }
 
-    fn render_cursor_preview_card(
+    fn render_cursor_panel(
         &self,
         light: bool,
         pal: &UiPalette,
@@ -1335,7 +2300,11 @@ impl UmbraApp {
         } else {
             self.tr("pers.cur.dark")
         };
-        let preview_bg = if light { 0xF3F2EE } else { 0x16181E };
+        let preview_bg = if light {
+            colors::CURSOR_BG_LIGHT_HEX
+        } else {
+            colors::CURSOR_BG_DARK_HEX
+        };
         let preview_path = self
             .cursor_strip_cache
             .get(&(selected.clone(), light))
@@ -1349,7 +2318,7 @@ impl UmbraApp {
             })
             .collect();
         let trigger_label = if selected.is_empty() {
-            self.tr("pers.cur.select").to_string()
+            self.tr("pers.cur.select")
         } else {
             truncate_text_end(selected, 30)
         };
@@ -1365,20 +2334,15 @@ impl UmbraApp {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            .p(px(12.0))
-            .rounded_lg()
-            .bg(rgb(pal.card_bg))
-            .border_1()
-            .border_color(rgb(pal.border))
+            .gap(px(spacing::LG))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(spacing::SM))
                     .child(
                         Icon::new(if light { IconName::Sun } else { IconName::Moon })
-                            .size(px(14.0))
+                            .size(px(sizes::ICON_MD))
                             .text_color(rgb(pal.accent)),
                     )
                     .child(div().text_sm().text_color(rgb(pal.text)).child(label)),
@@ -1389,14 +2353,18 @@ impl UmbraApp {
                     .items_center()
                     .justify_center()
                     .w_full()
-                    .h(px(78.0))
+                    .h(px(layout::CURSOR_PREVIEW_HEIGHT))
                     .rounded_md()
                     .overflow_hidden()
                     .border_1()
                     .border_color(rgb(pal.border))
                     .bg(rgb(preview_bg))
                     .when_some(preview_path, |d, p| {
-                        d.child(img(p).h(px(68.0)).object_fit(ObjectFit::Contain))
+                        d.child(
+                            img(p)
+                                .h(px(layout::CURSOR_STRIP_HEIGHT))
+                                .object_fit(ObjectFit::Contain),
+                        )
                     }),
             )
             .child(
@@ -1438,98 +2406,464 @@ impl UmbraApp {
         } else {
             self.cfg.light_auto_accent
         };
+        let active_accent_wheel = if edit_dark {
+            self.accent_wheel_dark.clone()
+        } else {
+            self.accent_wheel_light.clone()
+        };
         let win_mode_opts: Vec<(String, bool, Option<PathBuf>)> = AreaBehavior::ALL
             .iter()
-            .map(|b| (self.tr(b.i18n_key()).to_string(), *b == self.cfg.windows_mode, None))
+            .map(|b| (self.tr(b.i18n_key()), *b == self.cfg.windows_mode, None))
             .collect();
         let app_mode_opts: Vec<(String, bool, Option<PathBuf>)> = AreaBehavior::ALL
             .iter()
-            .map(|b| (self.tr(b.i18n_key()).to_string(), *b == self.cfg.apps_mode, None))
+            .map(|b| (self.tr(b.i18n_key()), *b == self.cfg.apps_mode, None))
             .collect();
 
         let dark_only_label = self.tr("common.dark_only");
         let light_only_label = self.tr("common.light_only");
         let titlebar_scope_opts = vec![
-            (
-                dark_only_label.to_string(),
-                self.cfg.accent_titlebar_dark_only,
-                None,
-            ),
-            (
-                light_only_label.to_string(),
-                !self.cfg.accent_titlebar_dark_only,
-                None,
-            ),
+            (dark_only_label.clone(), self.cfg.accent_titlebar_dark_only, None),
+            (light_only_label.clone(), !self.cfg.accent_titlebar_dark_only, None),
         ];
         let taskbar_scope_opts = vec![
-            (
-                dark_only_label.to_string(),
-                self.cfg.accent_taskbar_dark_only,
-                None,
-            ),
-            (
-                light_only_label.to_string(),
-                !self.cfg.accent_taskbar_dark_only,
-                None,
-            ),
+            (dark_only_label.clone(), self.cfg.accent_taskbar_dark_only, None),
+            (light_only_label.clone(), !self.cfg.accent_taskbar_dark_only, None),
         ];
+        let light_theme_label = if self.cfg.light_theme_path.is_empty() {
+            self.tr("pers.wp.no_path")
+        } else {
+            truncate_path_left(&self.cfg.light_theme_path, 34)
+        };
+        let dark_theme_label = if self.cfg.dark_theme_path.is_empty() {
+            self.tr("pers.wp.no_path")
+        } else {
+            truncate_path_left(&self.cfg.dark_theme_path, 34)
+        };
+        let wp_dim = if self.cfg.switch_wallpaper {
+            1.0
+        } else {
+            layout::DIMMED_OPACITY
+        };
+        let cur_dim = if self.cfg.switch_cursors {
+            1.0
+        } else {
+            layout::DIMMED_OPACITY
+        };
 
         div()
             .flex()
             .flex_col()
-            .gap(px(14.0))
+            .gap(px(spacing::XXL))
             .w_full()
             .min_w_0()
-            .child(self.setting_card(
-                pal,
-                IconName::Image,
-                self.tr("pers.wp.title"),
-                self.tr("pers.wp.desc"),
-                Switch::new("sw-wallpaper")
-                    .checked(self.cfg.switch_wallpaper)
-                    .on_click(cx.listener(|this, v: &bool, _, cx| {
-                        this.cfg.switch_wallpaper = *v;
-                        this.persist_and_sync();
-                        cx.notify();
-                    })),
-            ))
             .child(
                 div()
                     .flex()
-                    .gap(px(12.0))
+                    .flex_col()
+                    .gap(px(spacing::XL))
                     .w_full()
                     .min_w_0()
-                    .child(self.render_wallpaper_preview_card(true, pal, cx))
-                    .child(self.render_wallpaper_preview_card(false, pal, cx)),
-            )
-            .child(self.setting_card(
-                pal,
-                IconName::MousePointer,
-                self.tr("pers.cur.title"),
-                self.tr("pers.cur.desc"),
-                Switch::new("sw-cursors")
-                    .checked(self.cfg.switch_cursors)
-                    .on_click(cx.listener(|this, v: &bool, _, cx| {
-                        this.cfg.switch_cursors = *v;
-                        this.persist_and_sync();
-                        cx.notify();
-                    })),
-            ))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(12.0))
-                    .w_full()
-                    .min_w_0()
-                    .child(self.render_cursor_preview_card(true, pal, cx))
-                    .child(self.render_cursor_preview_card(false, pal, cx)),
+                    .overflow_hidden()
+                    .p(px(spacing::XXL))
+                    .rounded_lg()
+                    .bg(rgb(pal.card_bg))
+                    .border_1()
+                    .border_color(rgb(pal.border))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(spacing::XL))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(spacing::XL))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        Icon::new(IconName::Image)
+                                            .size(px(sizes::ICON_XL))
+                                            .text_color(rgb(pal.muted))
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(spacing::XXS))
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(rgb(pal.text))
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .child(self.tr("pers.wp.title")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(pal.muted))
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .child(self.tr("pers.wp.desc")),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("sw-wallpaper")
+                                    .checked(self.cfg.switch_wallpaper)
+                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                        this.cfg.switch_wallpaper = *v;
+                                        this.persist_and_sync();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(spacing::XL))
+                            .w_full()
+                            .min_w_0()
+                            .opacity(wp_dim)
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(spacing::XXXL))
+                                    .w_full()
+                                    .min_w_0()
+                                    .child(self.render_wallpaper_panel(true, pal, cx))
+                                    .child(self.render_wallpaper_panel(false, pal, cx)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(spacing::MD))
+                                    .pt(px(spacing::LG))
+                                    .border_t_1()
+                                    .border_color(rgb(pal.border))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(spacing::MD))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(pal.text))
+                                                    .child(self.tr("pers.wp.use_theme_files")),
+                                            )
+                                            .child(
+                                                Switch::new("sw-theme-files")
+                                                    .checked(self.cfg.use_theme_files)
+                                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                                        this.cfg.use_theme_files = *v;
+                                                        this.persist_and_sync();
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
+                                    .when(self.cfg.use_theme_files, |d| {
+                                        d.child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap(px(spacing::XL))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(spacing::MD))
+                                                        .child(
+                                                            div()
+                                                                .min_w_0()
+                                                                .overflow_hidden()
+                                                                .whitespace_nowrap()
+                                                                .text_xs()
+                                                                .text_color(rgb(pal.muted))
+                                                                .child(format!(
+                                                                    "{}: {}",
+                                                                    self.tr("pers.wp.theme_light"),
+                                                                    light_theme_label
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            Button::new("btn-theme-light")
+                                                                .xsmall()
+                                                                .label(self.tr("common.browse"))
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.pick_theme_file(true);
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(spacing::MD))
+                                                        .child(
+                                                            div()
+                                                                .min_w_0()
+                                                                .overflow_hidden()
+                                                                .whitespace_nowrap()
+                                                                .text_xs()
+                                                                .text_color(rgb(pal.muted))
+                                                                .child(format!(
+                                                                    "{}: {}",
+                                                                    self.tr("pers.wp.theme_dark"),
+                                                                    dark_theme_label
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            Button::new("btn-theme-dark")
+                                                                .xsmall()
+                                                                .label(self.tr("common.browse"))
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.pick_theme_file(false);
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        ),
+                                                ),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(spacing::MD))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(pal.text))
+                                                    .child(self.tr("pers.wp.per_monitor")),
+                                            )
+                                            .child(
+                                                Switch::new("sw-per-monitor")
+                                                    .checked(self.cfg.per_monitor_wallpapers)
+                                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                                        this.cfg.per_monitor_wallpapers = *v;
+                                                        this.persist_and_sync();
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
+                                    .when(self.cfg.per_monitor_wallpapers, |d| {
+                                        if self.daemon_status.detected_monitors.is_empty() {
+                                            d.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(pal.muted))
+                                                    .child(self.tr("pers.wp.per_monitor_empty")),
+                                            )
+                                        } else {
+                                            d.children(
+                                                self.daemon_status
+                                                    .detected_monitors
+                                                    .iter()
+                                                    .enumerate()
+                                                    .map(|(mi, (mon_id, mon_label))| {
+                                                        let slot = self
+                                                            .cfg
+                                                            .monitor_wallpapers
+                                                            .iter()
+                                                            .find(|m| m.monitor_id == *mon_id);
+                                                        let l_lbl = slot
+                                                            .filter(|s| !s.light_path.is_empty())
+                                                            .map(|s| {
+                                                                truncate_path_left(
+                                                                    &s.light_path,
+                                                                    22,
+                                                                )
+                                                            })
+                                                            .unwrap_or_else(|| {
+                                                                self.tr("common.not_set")
+                                                            });
+                                                        let d_lbl = slot
+                                                            .filter(|s| !s.dark_path.is_empty())
+                                                            .map(|s| {
+                                                                truncate_path_left(&s.dark_path, 22)
+                                                            })
+                                                            .unwrap_or_else(|| {
+                                                                self.tr("common.not_set")
+                                                            });
+                                                        let id_l = mon_id.clone();
+                                                        let lbl_l = mon_label.clone();
+                                                        let id_d = mon_id.clone();
+                                                        let lbl_d = mon_label.clone();
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap(px(spacing::MD))
+                                                            .min_w_0()
+                                                            .py(px(spacing::XS))
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(rgb(pal.text))
+                                                                    .min_w_0()
+                                                                    .overflow_hidden()
+                                                                    .whitespace_nowrap()
+                                                                    .child(truncate_text_end(
+                                                                        mon_label, 28,
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(spacing::SM))
+                                                                    .flex_shrink_0()
+                                                                    .child(
+                                                                        Button::new((
+                                                                            "mon-wp-l", mi,
+                                                                        ))
+                                                                        .xsmall()
+                                                                        .label(format!(
+                                                                            "{}: {l_lbl}",
+                                                                            self.tr("common.light")
+                                                                        ))
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                this.pick_monitor_wallpaper(
+                                                                                    &id_l, &lbl_l,
+                                                                                    true,
+                                                                                );
+                                                                                cx.notify();
+                                                                            },
+                                                                        )),
+                                                                    )
+                                                                    .child(
+                                                                        Button::new((
+                                                                            "mon-wp-d", mi,
+                                                                        ))
+                                                                        .xsmall()
+                                                                        .label(format!(
+                                                                            "{}: {d_lbl}",
+                                                                            self.tr("common.dark")
+                                                                        ))
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                this.pick_monitor_wallpaper(
+                                                                                    &id_d, &lbl_d,
+                                                                                    false,
+                                                                                );
+                                                                                cx.notify();
+                                                                            },
+                                                                        )),
+                                                                    ),
+                                                            )
+                                                    }),
+                                            )
+                                        }
+                                    }),
+                            ),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
-                    .p(px(14.0))
+                    .gap(px(spacing::XL))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .p(px(spacing::XXL))
+                    .rounded_lg()
+                    .bg(rgb(pal.card_bg))
+                    .border_1()
+                    .border_color(rgb(pal.border))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(spacing::XL))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(spacing::XL))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        Icon::new(IconName::MousePointer)
+                                            .size(px(sizes::ICON_XL))
+                                            .text_color(rgb(pal.muted))
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(spacing::XXS))
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(rgb(pal.text))
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .child(self.tr("pers.cur.title")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(pal.muted))
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .child(self.tr("pers.cur.desc")),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("sw-cursors")
+                                    .checked(self.cfg.switch_cursors)
+                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                        this.cfg.switch_cursors = *v;
+                                        this.persist_and_sync();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(spacing::XXXL))
+                            .w_full()
+                            .min_w_0()
+                            .opacity(cur_dim)
+                            .child(self.render_cursor_panel(true, pal, cx))
+                            .child(self.render_cursor_panel(false, pal, cx)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(spacing::LG))
+                    .p(px(spacing::XXL))
                     .rounded_lg()
                     .bg(rgb(pal.card_bg))
                     .border_1()
@@ -1543,10 +2877,10 @@ impl UmbraApp {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(10.0))
+                                    .gap(px(spacing::LG))
                                     .child(
                                         Icon::new(IconName::Palette)
-                                            .size(px(18.0))
+                                            .size(px(sizes::ICON_XL))
                                             .text_color(rgb(pal.muted)),
                                     )
                                     .child(
@@ -1569,8 +2903,9 @@ impl UmbraApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(spacing::SM))
                             .child(
                                 Button::new("accent-tab-light")
                                     .small()
@@ -1595,18 +2930,33 @@ impl UmbraApp {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(pal.muted))
-                                    .ml(px(6.0))
-                                    .child(format!("{}: {}", self.tr("pers.accent.selected"), active_hex)),
-                            ),
+                                    .ml(px(spacing::SM))
+                                    .child(format!(
+                                        "{}: {}",
+                                        self.tr("pers.accent.selected"),
+                                        active_hex
+                                    )),
+                            )
+                            .child(Self::render_wheel_popover(
+                                if edit_dark {
+                                    "accent-wheel-pop-d"
+                                } else {
+                                    "accent-wheel-pop-l"
+                                },
+                                self.tr("pers.accent.picker"),
+                                active_hex,
+                                active_accent_wheel,
+                                pal,
+                            )),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(10.0))
-                            .py(px(6.0))
-                            .px(px(10.0))
+                            .gap(px(spacing::LG))
+                            .py(px(spacing::SM))
+                            .px(px(spacing::LG))
                             .rounded_md()
                             .bg(rgb(pal.surface_alt))
                             .child(
@@ -1650,13 +3000,13 @@ impl UmbraApp {
                         div()
                             .flex()
                             .flex_wrap()
-                            .gap(px(8.0))
-                            .children(ACCENT_SWATCHES.iter().enumerate().map(|(idx, hex)| {
+                            .gap(px(spacing::MD))
+                            .children(swatches::ACCENT.iter().enumerate().map(|(idx, hex)| {
                                 let hex_s = (*hex).to_string();
                                 let selected = active_hex.eq_ignore_ascii_case(hex);
                                 div()
                                     .id(("swatch", idx))
-                                    .size(px(26.0))
+                                    .size(px(sizes::SWATCH_MD))
                                     .rounded_md()
                                     .bg(rgb(hex_to_u32(hex)))
                                     .border_2()
@@ -1680,7 +3030,7 @@ impl UmbraApp {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(spacing::MD))
                     .child(
                         div()
                             .text_xs()
@@ -1731,13 +3081,13 @@ impl UmbraApp {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(spacing::MD))
                             .child(Self::dropdown_select(
                                 "dd-title-accent-scope",
                                 if self.cfg.accent_titlebar_dark_only {
-                                    dark_only_label
+                                    dark_only_label.clone()
                                 } else {
-                                    light_only_label
+                                    light_only_label.clone()
                                 },
                                 titlebar_scope_opts,
                                 130.0,
@@ -1766,7 +3116,7 @@ impl UmbraApp {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(spacing::MD))
                             .child(Self::dropdown_select(
                                 "dd-taskbar-accent-scope",
                                 if self.cfg.accent_taskbar_dark_only {
@@ -1801,47 +3151,16 @@ impl UmbraApp {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                Button::new("tb-delay-minus")
-                                    .xsmall()
-                                    .label("-")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let pos = TASKBAR_DELAY_OPTIONS
-                                            .iter()
-                                            .position(|&v| v == this.cfg.taskbar_switch_delay_ms)
-                                            .unwrap_or(0);
-                                        let next = pos.saturating_sub(1);
-                                        this.cfg.taskbar_switch_delay_ms =
-                                            TASKBAR_DELAY_OPTIONS[next];
-                                        this.persist_and_sync();
-                                        cx.notify();
-                                    })),
-                            )
+                            .gap(px(spacing::SM))
+                            .child(Self::numeric_box(
+                                &self.inputs.taskbar_delay_ms,
+                                sizes::INPUT_DELAY_W,
+                            ))
                             .child(
                                 div()
-                                    .min_w(px(56.0))
-                                    .text_center()
                                     .text_xs()
-                                    .text_color(rgb(pal.text))
-                                    .child(format!("{} ms", self.cfg.taskbar_switch_delay_ms)),
-                            )
-                            .child(
-                                Button::new("tb-delay-plus")
-                                    .xsmall()
-                                    .label("+")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let pos = TASKBAR_DELAY_OPTIONS
-                                            .iter()
-                                            .position(|&v| v == this.cfg.taskbar_switch_delay_ms)
-                                            .unwrap_or(0);
-                                        let next =
-                                            (pos + 1).min(TASKBAR_DELAY_OPTIONS.len() - 1);
-                                        this.cfg.taskbar_switch_delay_ms =
-                                            TASKBAR_DELAY_OPTIONS[next];
-                                        this.persist_and_sync();
-                                        cx.notify();
-                                    })),
+                                    .text_color(rgb(pal.muted))
+                                    .child(self.tr("common.ms_short")),
                             ),
                     ))
                     .child(self.setting_card(
@@ -1890,7 +3209,7 @@ impl UmbraApp {
         div()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(spacing::LG))
             .w_full()
             .min_w_0()
             .child(self.setting_card(
@@ -1906,6 +3225,124 @@ impl UmbraApp {
                         cx.notify();
                     })),
             ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(spacing::LG))
+                    .w_full()
+                    .min_w_0()
+                    .p(px(spacing::XXL))
+                    .rounded_lg()
+                    .bg(rgb(pal.card_bg))
+                    .border_1()
+                    .border_color(rgb(pal.border))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(spacing::XL))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(spacing::XL))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        Icon::new(IconName::Gauge)
+                                            .size(px(sizes::ICON_XL))
+                                            .text_color(rgb(pal.muted))
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(spacing::XXS))
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(rgb(pal.text))
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .child(self.tr("cond.gpu.title")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(pal.muted))
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .child(self.tr("cond.gpu.desc")),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                Checkbox::new("chk-gpu-gaming")
+                                    .checked(self.cfg.gpu_gaming_enabled)
+                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                        this.cfg.gpu_gaming_enabled = *v;
+                                        this.persist_and_sync();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .when(self.cfg.gpu_gaming_enabled, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(spacing::XXXL))
+                                .pt(px(spacing::MD))
+                                .border_t_1()
+                                .border_color(rgb(pal.border))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(spacing::SM))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(pal.muted))
+                                                .child(self.tr("cond.gpu.threshold")),
+                                        )
+                                        .child(Self::numeric_box(
+                                            &self.inputs.gpu_threshold_percent,
+                                            sizes::INPUT_NUM_W,
+                                        ))
+                                        .child(div().text_xs().text_color(rgb(pal.muted)).child("%")),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(spacing::SM))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(pal.muted))
+                                                .child(self.tr("cond.gpu.sample")),
+                                        )
+                                        .child(Self::numeric_box(
+                                            &self.inputs.gpu_sample_secs,
+                                            sizes::INPUT_NUM_W,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(pal.muted))
+                                                .child(self.tr("common.seconds_short")),
+                                        ),
+                                ),
+                        )
+                    }),
+            )
             .child(self.setting_card(
                 pal,
                 IconName::Monitor,
@@ -1923,11 +3360,11 @@ impl UmbraApp {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
+                    .gap(px(spacing::LG))
                     .w_full()
                     .min_w_0()
                     .overflow_hidden()
-                    .p(px(14.0))
+                    .p(px(spacing::XXL))
                     .rounded_lg()
                     .bg(rgb(pal.card_bg))
                     .border_1()
@@ -1937,7 +3374,7 @@ impl UmbraApp {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(px(spacing::MD))
                             .child(
                                 div()
                                     .text_xs()
@@ -1960,7 +3397,7 @@ impl UmbraApp {
                         div()
                             .flex()
                             .flex_wrap()
-                            .gap(px(6.0))
+                            .gap(px(spacing::SM))
                             .children(PROCESS_PRESETS.iter().enumerate().map(|(i, exe)| {
                                 let active = self
                                     .cfg
@@ -1970,8 +3407,8 @@ impl UmbraApp {
                                 let exe_s = (*exe).to_string();
                                 div()
                                     .id(("proc-preset", i))
-                                    .px(px(8.0))
-                                    .py(px(4.0))
+                                    .px(px(spacing::MD))
+                                    .py(px(spacing::XS))
                                     .rounded_md()
                                     .text_xs()
                                     .cursor_pointer()
@@ -2011,7 +3448,7 @@ impl UmbraApp {
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(4.0))
+                                .gap(px(spacing::XS))
                                 .w_full()
                                 .min_w_0()
                                 .children(self.cfg.process_block_list.iter().enumerate().map(
@@ -2021,12 +3458,12 @@ impl UmbraApp {
                                             .flex()
                                             .items_center()
                                             .justify_between()
-                                            .gap(px(8.0))
+                                            .gap(px(spacing::MD))
                                             .w_full()
                                             .min_w_0()
                                             .overflow_hidden()
-                                            .px(px(10.0))
-                                            .py(px(6.0))
+                                            .px(px(spacing::LG))
+                                            .py(px(spacing::SM))
                                             .rounded_md()
                                             .bg(rgb(pal.surface_alt))
                                             .child(
@@ -2076,34 +3513,16 @@ impl UmbraApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        Button::new("idle-minus")
-                            .xsmall()
-                            .label("-")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cfg.idle_threshold_min =
-                                    this.cfg.idle_threshold_min.saturating_sub(1).max(1);
-                                this.persist_and_sync();
-                                cx.notify();
-                            })),
-                    )
+                    .gap(px(spacing::SM))
+                    .child(Self::numeric_box(
+                        &self.inputs.idle_threshold_min,
+                        sizes::INPUT_NUM_W,
+                    ))
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(pal.text))
-                            .child(format!("{}m", self.cfg.idle_threshold_min)),
-                    )
-                    .child(
-                        Button::new("idle-plus")
-                            .xsmall()
-                            .label("+")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cfg.idle_threshold_min =
-                                    (this.cfg.idle_threshold_min + 1).min(60);
-                                this.persist_and_sync();
-                                cx.notify();
-                            })),
+                            .text_color(rgb(pal.muted))
+                            .child(self.tr("common.minutes_short")),
                     )
                     .child(
                         Checkbox::new("chk-idle")
@@ -2123,34 +3542,16 @@ impl UmbraApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        Button::new("grace-minus")
-                            .xsmall()
-                            .label("-")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cfg.notify_grace_min =
-                                    this.cfg.notify_grace_min.saturating_sub(1).max(1);
-                                this.persist_and_sync();
-                                cx.notify();
-                            })),
-                    )
+                    .gap(px(spacing::SM))
+                    .child(Self::numeric_box(
+                        &self.inputs.notify_grace_min,
+                        sizes::INPUT_NUM_W,
+                    ))
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(pal.text))
-                            .child(format!("{}m", self.cfg.notify_grace_min)),
-                    )
-                    .child(
-                        Button::new("grace-plus")
-                            .xsmall()
-                            .label("+")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cfg.notify_grace_min =
-                                    (this.cfg.notify_grace_min + 1).min(60);
-                                this.persist_and_sync();
-                                cx.notify();
-                            })),
+                            .text_color(rgb(pal.muted))
+                            .child(self.tr("common.minutes_short")),
                     )
                     .child(
                         Checkbox::new("chk-notify")
@@ -2177,7 +3578,7 @@ impl UmbraApp {
             ))
             .child(
                 div()
-                    .pt(px(8.0))
+                    .pt(px(spacing::MD))
                     .text_xs()
                     .text_color(rgb(pal.muted))
                     .child(self.tr("cond.section.battery")),
@@ -2195,185 +3596,67 @@ impl UmbraApp {
                         cx.notify();
                     })),
             ))
+            .child(self.setting_card(
+                pal,
+                IconName::Timer,
+                self.tr("cond.ac_delay.title"),
+                self.tr("cond.ac_delay.desc"),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(spacing::SM))
+                    .child(Self::numeric_box(
+                        &self.inputs.ac_resume_delay_secs,
+                        sizes::INPUT_NUM_W,
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(pal.muted))
+                            .child(self.tr("common.seconds_short")),
+                    ),
+            ))
     }
 
-    fn render_time_stepper(
+    fn render_time_pair_row(
         &self,
-        prefix: &'static str,
         icon: IconName,
-        label: &'static str,
-        value: String,
-        light: bool,
+        label: String,
+        hour_input: &Entity<InputState>,
+        minute_input: &Entity<InputState>,
         pal: &UiPalette,
-        cx: &mut Context<Self>,
     ) -> impl IntoElement {
         div()
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(spacing::MD))
             .w_full()
             .min_w_0()
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(Icon::new(icon).size(px(15.0)).text_color(rgb(pal.accent)))
+                    .gap(px(spacing::MD))
+                    .child(
+                        Icon::new(icon)
+                            .size(px(sizes::ICON_BASE))
+                            .text_color(rgb(pal.accent)),
+                    )
                     .child(div().text_sm().text_color(rgb(pal.text)).child(label)),
             )
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
                     .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        Button::new(SharedString::from(format!("{prefix}-mh")))
-                            .xsmall()
-                            .label("-1h")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if light {
-                                    Self::step_time(
-                                        &mut this.cfg.light_hour,
-                                        &mut this.cfg.light_minute,
-                                        -60,
-                                    );
-                                } else {
-                                    Self::step_time(
-                                        &mut this.cfg.dark_hour,
-                                        &mut this.cfg.dark_minute,
-                                        -60,
-                                    );
-                                }
-                                this.persist_and_sync();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("{prefix}-m15")))
-                            .xsmall()
-                            .label("-15m")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if light {
-                                    Self::step_time(
-                                        &mut this.cfg.light_hour,
-                                        &mut this.cfg.light_minute,
-                                        -15,
-                                    );
-                                } else {
-                                    Self::step_time(
-                                        &mut this.cfg.dark_hour,
-                                        &mut this.cfg.dark_minute,
-                                        -15,
-                                    );
-                                }
-                                this.persist_and_sync();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("{prefix}-m1")))
-                            .xsmall()
-                            .label("-1m")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if light {
-                                    Self::step_time(
-                                        &mut this.cfg.light_hour,
-                                        &mut this.cfg.light_minute,
-                                        -1,
-                                    );
-                                } else {
-                                    Self::step_time(
-                                        &mut this.cfg.dark_hour,
-                                        &mut this.cfg.dark_minute,
-                                        -1,
-                                    );
-                                }
-                                this.persist_and_sync();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .min_w(px(52.0))
-                            .text_center()
-                            .text_sm()
-                            .text_color(rgb(pal.text))
-                            .child(value),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("{prefix}-p1")))
-                            .xsmall()
-                            .label("+1m")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if light {
-                                    Self::step_time(
-                                        &mut this.cfg.light_hour,
-                                        &mut this.cfg.light_minute,
-                                        1,
-                                    );
-                                } else {
-                                    Self::step_time(
-                                        &mut this.cfg.dark_hour,
-                                        &mut this.cfg.dark_minute,
-                                        1,
-                                    );
-                                }
-                                this.persist_and_sync();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("{prefix}-p15")))
-                            .xsmall()
-                            .label("+15m")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if light {
-                                    Self::step_time(
-                                        &mut this.cfg.light_hour,
-                                        &mut this.cfg.light_minute,
-                                        15,
-                                    );
-                                } else {
-                                    Self::step_time(
-                                        &mut this.cfg.dark_hour,
-                                        &mut this.cfg.dark_minute,
-                                        15,
-                                    );
-                                }
-                                this.persist_and_sync();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("{prefix}-ph")))
-                            .xsmall()
-                            .label("+1h")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if light {
-                                    Self::step_time(
-                                        &mut this.cfg.light_hour,
-                                        &mut this.cfg.light_minute,
-                                        60,
-                                    );
-                                } else {
-                                    Self::step_time(
-                                        &mut this.cfg.dark_hour,
-                                        &mut this.cfg.dark_minute,
-                                        60,
-                                    );
-                                }
-                                this.persist_and_sync();
-                                cx.notify();
-                            })),
-                    ),
+                    .gap(px(spacing::SM))
+                    .child(Self::numeric_box(hour_input, sizes::INPUT_TIME_W))
+                    .child(div().text_sm().text_color(rgb(pal.muted)).child(":"))
+                    .child(Self::numeric_box(minute_input, sizes::INPUT_TIME_W)),
             )
     }
 
     fn render_schedule(&self, pal: &UiPalette, cx: &mut Context<Self>) -> impl IntoElement {
-        let light_str = format!("{:02}:{:02}", self.cfg.light_hour, self.cfg.light_minute);
-        let dark_str = format!("{:02}:{:02}", self.cfg.dark_hour, self.cfg.dark_minute);
         let now_s = Self::now_epoch_secs();
         let is_postponed = self.cfg.postponed_until_epoch > now_s;
         let postpone_subtitle = if is_postponed {
@@ -2385,18 +3668,19 @@ impl UmbraApp {
                 self.tr("common.remaining")
             )
         } else {
-            self.tr("sched.postpone.inactive").to_string()
+            self.tr("sched.postpone.inactive")
         };
         let force_opts: Vec<(String, bool, Option<PathBuf>)> = ForceMode::ALL
             .iter()
-            .map(|f| (self.tr(f.i18n_key()).to_string(), *f == self.cfg.force_mode, None))
+            .map(|f| (self.tr(f.i18n_key()), *f == self.cfg.force_mode, None))
             .collect();
         let show_coords = self.cfg.schedule_mode == ScheduleMode::Coordinates;
+        let show_als = self.cfg.schedule_mode == ScheduleMode::AmbientSensor;
 
         div()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(spacing::XL))
             .w_full()
             .min_w_0()
             .child(self.setting_card(
@@ -2434,10 +3718,10 @@ impl UmbraApp {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(spacing::MD))
                     .w_full()
                     .min_w_0()
-                    .p(px(14.0))
+                    .p(px(spacing::XXL))
                     .rounded_lg()
                     .bg(rgb(pal.card_bg))
                     .border_1()
@@ -2448,87 +3732,78 @@ impl UmbraApp {
                             .text_color(rgb(pal.muted))
                             .child(self.tr("sched.section.mode")),
                     )
-                    .children(
-                        ScheduleMode::ALL
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, m)| {
-                                let active = self.cfg.schedule_mode == m;
+                    .children(ScheduleMode::ALL.into_iter().enumerate().map(|(i, m)| {
+                        let active = self.cfg.schedule_mode == m;
+                        div()
+                            .id(("sched-mode", i))
+                            .flex()
+                            .items_center()
+                            .gap(px(spacing::LG))
+                            .px(px(spacing::LG))
+                            .py(px(7.0))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(rgb(if active {
+                                pal.surface_alt
+                            } else {
+                                pal.card_bg
+                            }))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.cfg.schedule_mode = m;
+                                this.persist_and_sync();
+                                cx.notify();
+                            }))
+                            .child(
                                 div()
-                                    .id(("sched-mode", i))
+                                    .size(px(sizes::RADIO_OUTER))
+                                    .rounded_full()
+                                    .border_2()
+                                    .border_color(rgb(if active {
+                                        pal.accent
+                                    } else {
+                                        pal.border
+                                    }))
                                     .flex()
                                     .items_center()
-                                    .gap(px(10.0))
-                                    .px(px(10.0))
-                                    .py(px(7.0))
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .bg(rgb(if active {
-                                        pal.surface_alt
-                                    } else {
-                                        pal.card_bg
-                                    }))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.cfg.schedule_mode = m;
-                                        this.persist_and_sync();
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .size(px(14.0))
-                                            .rounded_full()
-                                            .border_2()
-                                            .border_color(rgb(if active {
-                                                pal.accent
-                                            } else {
-                                                pal.border
-                                            }))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .when(active, |d| {
-                                                d.child(
-                                                    div()
-                                                        .size(px(6.0))
-                                                        .rounded_full()
-                                                        .bg(rgb(pal.accent)),
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(rgb(pal.text))
-                                            .child(self.tr(m.i18n_key())),
-                                    )
-                            }),
-                    )
+                                    .justify_center()
+                                    .when(active, |d| {
+                                        d.child(
+                                            div()
+                                                .size(px(sizes::RADIO_INNER))
+                                                .rounded_full()
+                                                .bg(rgb(pal.accent)),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(pal.text))
+                                    .child(self.tr(m.i18n_key())),
+                            )
+                    }))
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(8.0))
-                            .pt(px(10.0))
-                            .mt(px(4.0))
+                            .gap(px(spacing::MD))
+                            .pt(px(spacing::LG))
+                            .mt(px(spacing::XS))
                             .border_t_1()
                             .border_color(rgb(pal.border))
-                            .child(self.render_time_stepper(
-                                "t-light",
+                            .child(self.render_time_pair_row(
                                 IconName::Sun,
                                 self.tr("common.light"),
-                                light_str,
-                                true,
+                                &self.inputs.light_hour,
+                                &self.inputs.light_minute,
                                 pal,
-                                cx,
                             ))
-                            .child(self.render_time_stepper(
-                                "t-dark",
+                            .child(self.render_time_pair_row(
                                 IconName::Moon,
                                 self.tr("common.dark"),
-                                dark_str,
-                                false,
+                                &self.inputs.dark_hour,
+                                &self.inputs.dark_minute,
                                 pal,
-                                cx,
                             )),
                     ),
             )
@@ -2537,10 +3812,10 @@ impl UmbraApp {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(10.0))
+                        .gap(px(spacing::LG))
                         .w_full()
                         .min_w_0()
-                        .p(px(14.0))
+                        .p(px(spacing::XXL))
                         .rounded_lg()
                         .bg(rgb(pal.card_bg))
                         .border_1()
@@ -2549,10 +3824,10 @@ impl UmbraApp {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(px(spacing::MD))
                                 .child(
                                     Icon::new(IconName::MapPin)
-                                        .size(px(15.0))
+                                        .size(px(sizes::ICON_BASE))
                                         .text_color(rgb(pal.accent)),
                                 )
                                 .child(
@@ -2567,7 +3842,7 @@ impl UmbraApp {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(8.0))
+                                .gap(px(spacing::MD))
                                 .child(
                                     div()
                                         .text_xs()
@@ -2578,59 +3853,12 @@ impl UmbraApp {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(4.0))
-                                        .child(
-                                            Button::new("lat-m1")
-                                                .xsmall()
-                                                .label("-1")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.cfg.latitude =
-                                                        (this.cfg.latitude - 1.0).clamp(-90.0, 90.0);
-                                                    this.persist_and_sync();
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("lat-m01")
-                                                .xsmall()
-                                                .label("-0.1")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.cfg.latitude =
-                                                        (this.cfg.latitude - 0.1).clamp(-90.0, 90.0);
-                                                    this.persist_and_sync();
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .child(
-                                            div()
-                                                .min_w(px(64.0))
-                                                .text_center()
-                                                .text_xs()
-                                                .text_color(rgb(pal.text))
-                                                .child(format!("{:.2}°", self.cfg.latitude)),
-                                        )
-                                        .child(
-                                            Button::new("lat-p01")
-                                                .xsmall()
-                                                .label("+0.1")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.cfg.latitude =
-                                                        (this.cfg.latitude + 0.1).clamp(-90.0, 90.0);
-                                                    this.persist_and_sync();
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("lat-p1")
-                                                .xsmall()
-                                                .label("+1")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.cfg.latitude =
-                                                        (this.cfg.latitude + 1.0).clamp(-90.0, 90.0);
-                                                    this.persist_and_sync();
-                                                    cx.notify();
-                                                })),
-                                        ),
+                                        .gap(px(spacing::XS))
+                                        .child(Self::numeric_box(
+                                            &self.inputs.latitude,
+                                            sizes::INPUT_COORD_W,
+                                        ))
+                                        .child(div().text_xs().text_color(rgb(pal.muted)).child("°")),
                                 ),
                         )
                         .child(
@@ -2638,7 +3866,7 @@ impl UmbraApp {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(8.0))
+                                .gap(px(spacing::MD))
                                 .child(
                                     div()
                                         .text_xs()
@@ -2649,59 +3877,12 @@ impl UmbraApp {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(4.0))
-                                        .child(
-                                            Button::new("lon-m1")
-                                                .xsmall()
-                                                .label("-1")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.cfg.longitude = (this.cfg.longitude - 1.0)
-                                                        .clamp(-180.0, 180.0);
-                                                    this.persist_and_sync();
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("lon-m01")
-                                                .xsmall()
-                                                .label("-0.1")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.cfg.longitude = (this.cfg.longitude - 0.1)
-                                                        .clamp(-180.0, 180.0);
-                                                    this.persist_and_sync();
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .child(
-                                            div()
-                                                .min_w(px(64.0))
-                                                .text_center()
-                                                .text_xs()
-                                                .text_color(rgb(pal.text))
-                                                .child(format!("{:.2}°", self.cfg.longitude)),
-                                        )
-                                        .child(
-                                            Button::new("lon-p01")
-                                                .xsmall()
-                                                .label("+0.1")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.cfg.longitude = (this.cfg.longitude + 0.1)
-                                                        .clamp(-180.0, 180.0);
-                                                    this.persist_and_sync();
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("lon-p1")
-                                                .xsmall()
-                                                .label("+1")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.cfg.longitude = (this.cfg.longitude + 1.0)
-                                                        .clamp(-180.0, 180.0);
-                                                    this.persist_and_sync();
-                                                    cx.notify();
-                                                })),
-                                        ),
+                                        .gap(px(spacing::XS))
+                                        .child(Self::numeric_box(
+                                            &self.inputs.longitude,
+                                            sizes::INPUT_COORD_W,
+                                        ))
+                                        .child(div().text_xs().text_color(rgb(pal.muted)).child("°")),
                                 ),
                         )
                         .child(
@@ -2709,7 +3890,7 @@ impl UmbraApp {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(8.0))
+                                .gap(px(spacing::MD))
                                 .child(
                                     div()
                                         .text_xs()
@@ -2720,38 +3901,16 @@ impl UmbraApp {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(4.0))
-                                        .child(
-                                            Button::new("sr-off-m")
-                                                .xsmall()
-                                                .label("-5m")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.cfg.sunrise_offset_min =
-                                                        (this.cfg.sunrise_offset_min - 5)
-                                                            .clamp(-180, 180);
-                                                    this.persist_and_sync();
-                                                    cx.notify();
-                                                })),
-                                        )
+                                        .gap(px(spacing::XS))
+                                        .child(Self::numeric_box(
+                                            &self.inputs.sunrise_offset_min,
+                                            sizes::INPUT_NUM_W,
+                                        ))
                                         .child(
                                             div()
-                                                .min_w(px(64.0))
-                                                .text_center()
                                                 .text_xs()
-                                                .text_color(rgb(pal.text))
-                                                .child(format!("{:+}m", self.cfg.sunrise_offset_min)),
-                                        )
-                                        .child(
-                                            Button::new("sr-off-p")
-                                                .xsmall()
-                                                .label("+5m")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.cfg.sunrise_offset_min =
-                                                        (this.cfg.sunrise_offset_min + 5)
-                                                            .clamp(-180, 180);
-                                                    this.persist_and_sync();
-                                                    cx.notify();
-                                                })),
+                                                .text_color(rgb(pal.muted))
+                                                .child(self.tr("common.minutes_short")),
                                         ),
                                 ),
                         )
@@ -2760,7 +3919,7 @@ impl UmbraApp {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(8.0))
+                                .gap(px(spacing::MD))
                                 .child(
                                     div()
                                         .text_xs()
@@ -2771,42 +3930,42 @@ impl UmbraApp {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(4.0))
-                                        .child(
-                                            Button::new("ss-off-m")
-                                                .xsmall()
-                                                .label("-5m")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.cfg.sunset_offset_min =
-                                                        (this.cfg.sunset_offset_min - 5)
-                                                            .clamp(-180, 180);
-                                                    this.persist_and_sync();
-                                                    cx.notify();
-                                                })),
-                                        )
+                                        .gap(px(spacing::XS))
+                                        .child(Self::numeric_box(
+                                            &self.inputs.sunset_offset_min,
+                                            sizes::INPUT_NUM_W,
+                                        ))
                                         .child(
                                             div()
-                                                .min_w(px(64.0))
-                                                .text_center()
                                                 .text_xs()
-                                                .text_color(rgb(pal.text))
-                                                .child(format!("{:+}m", self.cfg.sunset_offset_min)),
-                                        )
-                                        .child(
-                                            Button::new("ss-off-p")
-                                                .xsmall()
-                                                .label("+5m")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.cfg.sunset_offset_min =
-                                                        (this.cfg.sunset_offset_min + 5)
-                                                            .clamp(-180, 180);
-                                                    this.persist_and_sync();
-                                                    cx.notify();
-                                                })),
+                                                .text_color(rgb(pal.muted))
+                                                .child(self.tr("common.minutes_short")),
                                         ),
                                 ),
                         ),
                 )
+            })
+            .when(show_als, |d| {
+                d.child(self.setting_card(
+                    pal,
+                    IconName::Sun,
+                    self.tr("sched.als.title"),
+                    self.tr("sched.als.desc"),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SM))
+                        .child(Self::numeric_box(
+                            &self.inputs.als_lux_threshold,
+                            sizes::INPUT_NUM_W,
+                        ))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(pal.muted))
+                                .child(self.tr("sched.als.lux")),
+                        ),
+                ))
             })
             .child(self.setting_card(
                 pal,
@@ -2816,44 +3975,36 @@ impl UmbraApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        Button::new("postpone-m5")
-                            .xsmall()
-                            .label("-5m")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cfg.postpone_minutes =
-                                    this.cfg.postpone_minutes.saturating_sub(5).max(5);
-                                this.persist_and_sync();
-                                cx.notify();
-                            })),
-                    )
+                    .gap(px(spacing::SM))
+                    .child(Self::numeric_box(
+                        &self.inputs.postpone_hours,
+                        sizes::INPUT_TIME_W,
+                    ))
                     .child(
                         div()
-                            .min_w(px(48.0))
-                            .text_center()
                             .text_xs()
-                            .text_color(rgb(pal.text))
-                            .child(format!("{}m", self.cfg.postpone_minutes)),
+                            .text_color(rgb(pal.muted))
+                            .child(self.tr("common.hours_short")),
                     )
+                    .child(Self::numeric_box(
+                        &self.inputs.postpone_minutes,
+                        sizes::INPUT_TIME_W,
+                    ))
                     .child(
-                        Button::new("postpone-p5")
-                            .xsmall()
-                            .label("+5m")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cfg.postpone_minutes =
-                                    (this.cfg.postpone_minutes + 5).min(240);
-                                this.persist_and_sync();
-                                cx.notify();
-                            })),
+                        div()
+                            .text_xs()
+                            .text_color(rgb(pal.muted))
+                            .child(self.tr("common.minutes_short")),
                     )
                     .child(
                         Switch::new("sw-postpone")
                             .checked(is_postponed)
                             .on_click(cx.listener(|this, v: &bool, _, cx| {
                                 if *v {
+                                    let secs = (this.cfg.postpone_hours as u64) * 3600
+                                        + (this.cfg.postpone_minutes as u64) * 60;
                                     this.cfg.postponed_until_epoch =
-                                        Self::now_epoch_secs() + (this.cfg.postpone_minutes as u64) * 60;
+                                        Self::now_epoch_secs() + secs.max(60);
                                 } else {
                                     this.cfg.postponed_until_epoch = 0;
                                 }
@@ -2872,9 +4023,7 @@ impl UmbraApp {
     ) -> impl IntoElement {
         let bindings = self.hotkeys(action).to_vec();
         let hovered = self.hovered_hotkey_row == Some(action);
-        let is_recording_row = self
-            .recording_target
-            .is_some_and(|t| t.action == action);
+        let is_recording_row = self.recording_target.is_some_and(|t| t.action == action);
         let is_adding = self
             .recording_target
             .is_some_and(|t| t.action == action && t.slot_index.is_none());
@@ -2888,7 +4037,11 @@ impl UmbraApp {
         let not_set = self.tr("common.not_set");
         let label = self.tr(action.i18n_key());
 
-        let mut right_items = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
+        let mut right_items = div()
+            .flex()
+            .items_center()
+            .gap(px(spacing::SM))
+            .flex_shrink_0();
 
         if hovered && !is_recording_row {
             right_items = right_items.child(
@@ -2897,7 +4050,7 @@ impl UmbraApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(22.0))
+                    .size(px(sizes::HK_ACTION_BTN))
                     .rounded_sm()
                     .cursor_pointer()
                     .text_color(rgb(muted))
@@ -2912,7 +4065,7 @@ impl UmbraApp {
                             cx,
                         );
                     }))
-                    .child(Icon::new(IconName::Plus).size(px(13.0))),
+                    .child(Icon::new(IconName::Plus).size(px(sizes::ICON_SM))),
             );
         }
 
@@ -2920,7 +4073,7 @@ impl UmbraApp {
             right_items = right_items.child(
                 div()
                     .id(SharedString::from(format!("{row_id}-empty")))
-                    .px(px(8.0))
+                    .px(px(spacing::MD))
                     .py(px(3.0))
                     .rounded_md()
                     .text_xs()
@@ -2952,7 +4105,7 @@ impl UmbraApp {
                 right_items = right_items.child(
                     div()
                         .id(SharedString::from(format!("{row_id}-pill-{idx}")))
-                        .px(px(8.0))
+                        .px(px(spacing::MD))
                         .py(px(3.0))
                         .rounded_md()
                         .text_xs()
@@ -2977,7 +4130,7 @@ impl UmbraApp {
             if is_adding {
                 right_items = right_items.child(
                     div()
-                        .px(px(8.0))
+                        .px(px(spacing::MD))
                         .py(px(3.0))
                         .rounded_md()
                         .text_xs()
@@ -2995,7 +4148,7 @@ impl UmbraApp {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(22.0))
+                        .size(px(sizes::HK_ACTION_BTN))
                         .rounded_sm()
                         .cursor_pointer()
                         .text_color(rgb(muted))
@@ -3005,7 +4158,7 @@ impl UmbraApp {
                             this.persist_and_sync();
                             cx.notify();
                         }))
-                        .child(Icon::new(IconName::X).size(px(13.0))),
+                        .child(Icon::new(IconName::X).size(px(sizes::ICON_SM))),
                 );
             }
         }
@@ -3015,11 +4168,11 @@ impl UmbraApp {
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(12.0))
+            .gap(px(spacing::XL))
             .w_full()
             .min_w_0()
             .overflow_hidden()
-            .px(px(14.0))
+            .px(px(spacing::XXL))
             .py(px(11.0))
             .bg(rgb(if hovered { hover_bg } else { card_bg }))
             .on_hover(cx.listener(move |this, is_hovered: &bool, _, cx| {
@@ -3034,12 +4187,12 @@ impl UmbraApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(spacing::LG))
                     .min_w_0()
                     .overflow_hidden()
                     .child(
                         Icon::new(action.icon())
-                            .size(px(16.0))
+                            .size(px(sizes::ICON_LG))
                             .flex_shrink_0()
                             .text_color(rgb(muted)),
                     )
@@ -3083,7 +4236,7 @@ impl UmbraApp {
         div()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(spacing::XL))
             .w_full()
             .min_w_0()
             .child(self.setting_card(
@@ -3119,7 +4272,7 @@ impl UmbraApp {
         div()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(spacing::XL))
             .w_full()
             .min_w_0()
             .child(self.setting_card(
@@ -3130,15 +4283,16 @@ impl UmbraApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(spacing::MD))
                     .child(
                         Button::new("btn-add-script")
                             .small()
                             .primary()
                             .icon(Icon::new(IconName::Plus))
                             .label(self.tr("scripts.add"))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.cfg.scripts.push(CustomScript::default());
+                                this.rebuild_script_timeout_inputs(window, cx);
                                 this.persist_and_sync();
                                 cx.notify();
                             })),
@@ -3171,11 +4325,11 @@ impl UmbraApp {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(12.0))
+                        .gap(px(spacing::XL))
                         .w_full()
                         .min_w_0()
                         .overflow_hidden()
-                        .p(px(16.0))
+                        .p(px(spacing::XXXL))
                         .rounded_lg()
                         .bg(rgb(pal.card_bg))
                         .border_1()
@@ -3200,7 +4354,7 @@ impl UmbraApp {
                 let enabled = s.enabled;
                 let name = truncate_text_end(&s.name, 42);
                 let cmd_display = if s.command.trim().is_empty() {
-                    self.tr("scripts.no_cmd").to_string()
+                    self.tr("scripts.no_cmd")
                 } else {
                     truncate_path_left(&s.command, 46)
                 };
@@ -3209,19 +4363,19 @@ impl UmbraApp {
                 } else {
                     truncate_path_left(&s.working_directory, 42)
                 };
-                let timeout = s.timeout_secs;
                 let allowed = s.allowed_sources.clone();
                 let all_sources_active = allowed.is_empty();
                 let script_clone = s.clone();
+                let timeout_input = self.inputs.script_timeouts.get(i).cloned();
 
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
+                    .gap(px(spacing::LG))
                     .w_full()
                     .min_w_0()
                     .overflow_hidden()
-                    .p(px(12.0))
+                    .p(px(spacing::XL))
                     .rounded_lg()
                     .bg(rgb(pal.card_bg))
                     .border_1()
@@ -3231,14 +4385,14 @@ impl UmbraApp {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(12.0))
+                            .gap(px(spacing::XL))
                             .w_full()
                             .min_w_0()
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(2.0))
+                                    .gap(px(spacing::XXS))
                                     .flex_1()
                                     .min_w_0()
                                     .overflow_hidden()
@@ -3286,7 +4440,7 @@ impl UmbraApp {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(spacing::SM))
                             .child(
                                 div()
                                     .text_xs()
@@ -3348,13 +4502,13 @@ impl UmbraApp {
                             .flex_wrap()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(px(spacing::MD))
                             .child(
                                 div()
                                     .flex()
                                     .flex_wrap()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(spacing::SM))
                                     .child(
                                         Button::new(("scr-cmd", i))
                                             .xsmall()
@@ -3392,61 +4546,37 @@ impl UmbraApp {
                                             .xsmall()
                                             .icon(Icon::new(IconName::Trash))
                                             .label(self.tr("common.delete"))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 if i < this.cfg.scripts.len() {
                                                     this.cfg.scripts.remove(i);
+                                                    this.rebuild_script_timeout_inputs(window, cx);
                                                     this.persist_and_sync();
                                                 }
                                                 cx.notify();
                                             })),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(pal.muted))
-                                            .child(self.tr("scripts.timeout")),
-                                    )
-                                    .child(
-                                        Button::new(("scr-to-m", i))
-                                            .xsmall()
-                                            .label("-5")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(item) = this.cfg.scripts.get_mut(i) {
-                                                    item.timeout_secs =
-                                                        item.timeout_secs.saturating_sub(5).max(5);
-                                                }
-                                                this.persist_and_sync();
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .min_w(px(34.0))
-                                            .text_center()
-                                            .text_xs()
-                                            .text_color(rgb(pal.text))
-                                            .child(format!("{timeout}s")),
-                                    )
-                                    .child(
-                                        Button::new(("scr-to-p", i))
-                                            .xsmall()
-                                            .label("+5")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(item) = this.cfg.scripts.get_mut(i) {
-                                                    item.timeout_secs =
-                                                        (item.timeout_secs + 5).min(300);
-                                                }
-                                                this.persist_and_sync();
-                                                cx.notify();
-                                            })),
-                                    ),
-                            ),
+                            .when_some(timeout_input, |d, input_ent| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(spacing::XS))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(pal.muted))
+                                                .child(self.tr("scripts.timeout")),
+                                        )
+                                        .child(Self::numeric_box(&input_ent, sizes::INPUT_NUM_W))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(pal.muted))
+                                                .child(self.tr("common.seconds_short")),
+                                        ),
+                                )
+                            }),
                     )
             }))
     }
@@ -3477,15 +4607,108 @@ impl UmbraApp {
         };
 
         let last_source_label = if self.daemon_status.last_switch_source.trim().is_empty() {
-            self.tr("about.last_source.none").to_string()
+            self.tr("about.last_source.none")
         } else {
             truncate_text_end(self.daemon_status.last_switch_source.trim(), 32)
+        };
+
+        let (update_desc, update_btn) = match &self.update_status {
+            UpdateStatus::Idle => (
+                self.tr("about.update.idle"),
+                Button::new("btn-check-updates")
+                    .small()
+                    .icon(Icon::new(IconName::RefreshCw))
+                    .label(self.tr("about.update.check_btn"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.update_status = UpdateStatus::Checking;
+                        this.update_rx = Some(updater::spawn_check());
+                        this.poll_updater(cx);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            ),
+            UpdateStatus::Checking => (
+                self.tr("about.update.checking"),
+                Button::new("btn-checking-updates")
+                    .small()
+                    .disabled(true)
+                    .label(self.tr("about.update.checking"))
+                    .into_any_element(),
+            ),
+            UpdateStatus::UpToDate(ver) => (
+                format!("{} ({ver})", self.tr("about.update.up_to_date")),
+                Button::new("btn-recheck-updates")
+                    .small()
+                    .icon(Icon::new(IconName::RefreshCw))
+                    .label(self.tr("about.update.check_btn"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.update_status = UpdateStatus::Checking;
+                        this.update_rx = Some(updater::spawn_check());
+                        this.poll_updater(cx);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            ),
+            UpdateStatus::Available {
+                version,
+                download_url,
+                asset_name,
+            } => {
+                let ver_c = version.clone();
+                let url_c = download_url.clone();
+                (
+                    format!("{}: {version} ({asset_name})", self.tr("about.update.available")),
+                    Button::new("btn-install-update")
+                        .small()
+                        .primary()
+                        .icon(Icon::new(IconName::Download))
+                        .label(self.tr("about.update.install_btn"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.update_status = UpdateStatus::Installing(ver_c.clone());
+                            this.update_rx =
+                                Some(updater::spawn_install(ver_c.clone(), url_c.clone()));
+                            this.poll_updater(cx);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                )
+            }
+            UpdateStatus::Installing(ver) => (
+                format!("{} ({ver})", self.tr("about.update.installing")),
+                Button::new("btn-installing-update")
+                    .small()
+                    .disabled(true)
+                    .label(self.tr("about.update.installing"))
+                    .into_any_element(),
+            ),
+            UpdateStatus::Installed(ver) => (
+                format!("{} ({ver})", self.tr("about.update.installed")),
+                div()
+                    .text_xs()
+                    .text_color(rgb(pal.ok))
+                    .child(ver.clone())
+                    .into_any_element(),
+            ),
+            UpdateStatus::Error(err) => (
+                truncate_text_end(err, 72),
+                Button::new("btn-retry-update")
+                    .small()
+                    .icon(Icon::new(IconName::RefreshCw))
+                    .label(self.tr("about.update.check_btn"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.update_status = UpdateStatus::Checking;
+                        this.update_rx = Some(updater::spawn_check());
+                        this.poll_updater(cx);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            ),
         };
 
         div()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(spacing::XL))
             .w_full()
             .min_w_0()
             .child(
@@ -3493,11 +4716,11 @@ impl UmbraApp {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(12.0))
+                    .gap(px(spacing::XL))
                     .w_full()
                     .min_w_0()
                     .overflow_hidden()
-                    .p(px(16.0))
+                    .p(px(spacing::XXXL))
                     .rounded_lg()
                     .bg(rgb(pal.card_bg))
                     .border_1()
@@ -3506,11 +4729,11 @@ impl UmbraApp {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(12.0))
+                            .gap(px(spacing::XL))
                             .min_w_0()
                             .child(
                                 div()
-                                    .size(px(10.0))
+                                    .size(px(sizes::STATUS_DOT))
                                     .flex_shrink_0()
                                     .rounded_full()
                                     .bg(rgb(dot_color)),
@@ -3519,7 +4742,7 @@ impl UmbraApp {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(2.0))
+                                    .gap(px(spacing::XXS))
                                     .min_w_0()
                                     .overflow_hidden()
                                     .child(
@@ -3544,7 +4767,7 @@ impl UmbraApp {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(spacing::MD))
                             .flex_shrink_0()
                             .child(
                                 Button::new("btn-pause-resume")
@@ -3573,7 +4796,7 @@ impl UmbraApp {
                                     .label(self.tr("about.restart"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.cfg.paused = false;
-                                        ipc::send_ipc("UMBRA_QUIT");
+                                        ipc::send_ipc("OCASUM_QUIT");
                                         std::thread::sleep(Duration::from_millis(120));
                                         let _ = ipc::start_daemon();
                                         std::thread::sleep(Duration::from_millis(150));
@@ -3584,6 +4807,13 @@ impl UmbraApp {
                             ),
                     ),
             )
+            .child(self.setting_card(
+                pal,
+                IconName::Download,
+                self.tr("about.update.title"),
+                update_desc,
+                update_btn,
+            ))
             .child(self.setting_card(
                 pal,
                 IconName::Clock,
@@ -3609,19 +4839,32 @@ impl UmbraApp {
     fn render_settings(&self, pal: &UiPalette, cx: &mut Context<Self>) -> impl IntoElement {
         let lang_opts: Vec<(String, bool, Option<PathBuf>)> = LANGUAGES
             .iter()
-            .map(|(code, label)| ((*label).to_string(), self.cfg.language == *code, None))
+            .map(|(code, label)| {
+                let display = if *code == "auto" {
+                    self.tr(label)
+                } else {
+                    (*label).to_string()
+                };
+                (display, self.cfg.language == *code, None)
+            })
             .collect();
         let diag_desc = self
             .diag_notice
             .clone()
-            .unwrap_or_else(|| self.tr("set.diag.desc").to_string());
+            .unwrap_or_else(|| self.tr("set.diag.desc"));
 
         div()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(spacing::XL))
             .w_full()
             .min_w_0()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(pal.muted))
+                    .child(self.tr("set.section.general")),
+            )
             .child(self.setting_card(
                 pal,
                 IconName::Languages,
@@ -3629,13 +4872,15 @@ impl UmbraApp {
                 self.tr("set.lang.desc"),
                 Self::dropdown_select(
                     "dd-language",
-                    language_label(&self.cfg.language),
+                    language_display_label(&self.cfg.language),
                     lang_opts,
-                    160.0,
+                    170.0,
                     pal,
                     cx,
                     |this, idx, _| {
-                        this.cfg.language = LANGUAGES[idx].0.to_string();
+                        let code = LANGUAGES[idx].0.to_string();
+                        this.cfg.language = code.clone();
+                        rust_i18n::set_locale(resolve_locale(&code));
                         this.persist_and_sync();
                     },
                 ),
@@ -3666,6 +4911,13 @@ impl UmbraApp {
                         cx.notify();
                     })),
             ))
+            .child(
+                div()
+                    .pt(px(spacing::MD))
+                    .text_xs()
+                    .text_color(rgb(pal.muted))
+                    .child(self.tr("set.section.diagnostics")),
+            )
             .child(self.setting_card(
                 pal,
                 IconName::Bug,
@@ -3674,7 +4926,7 @@ impl UmbraApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(spacing::MD))
                     .child(
                         Button::new("btn-open-log")
                             .small()
@@ -3706,8 +4958,7 @@ impl UmbraApp {
                         this.daemon_status = status.clone();
                         match export_anonymized_diagnostics(&this.cfg, &status) {
                             Ok(path) => {
-                                this.diag_notice =
-                                    Some(this.tr("set.diag.exported").to_string());
+                                this.diag_notice = Some(this.tr("set.diag.exported"));
                                 ipc::open_file_location(&path);
                             }
                             Err(err) => {
@@ -3729,17 +4980,6 @@ impl UmbraApp {
             ))
             .child(self.setting_card(
                 pal,
-                IconName::ExternalLink,
-                self.tr("set.update.title"),
-                self.tr("set.update.desc"),
-                Button::new("btn-check-updates")
-                    .small()
-                    .icon(Icon::new(IconName::ExternalLink))
-                    .label(self.tr("set.update.btn"))
-                    .on_click(|_, _, _| ipc::open_url(RELEASES_URL)),
-            ))
-            .child(self.setting_card(
-                pal,
                 IconName::RotateCcw,
                 self.tr("set.reset.title"),
                 self.tr("set.reset.desc"),
@@ -3747,9 +4987,11 @@ impl UmbraApp {
                     .small()
                     .icon(Icon::new(IconName::RotateCcw))
                     .label(self.tr("set.reset.btn"))
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                         this.cfg = Config::default();
+                        rust_i18n::set_locale(resolve_locale(&this.cfg.language));
                         this.diag_notice = None;
+                        this.sync_all_inputs_from_config(window, cx);
                         this.persist_and_sync();
                         cx.notify();
                     })),
@@ -3760,17 +5002,17 @@ impl UmbraApp {
     fn render_dev_overlay(&self, pal: &UiPalette, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .absolute()
-            .right(px(16.0))
-            .bottom(px(16.0))
+            .right(px(spacing::XXXL))
+            .bottom(px(spacing::XXXL))
             .flex()
             .flex_col()
             .items_end()
-            .gap(px(8.0))
+            .gap(px(spacing::MD))
             .when(self.dev_menu_open, |d| {
                 d.child(
                     div()
-                        .w(px(240.0))
-                        .p(px(14.0))
+                        .w(px(layout::DEV_PANEL_WIDTH))
+                        .p(px(spacing::XXL))
                         .rounded_xl()
                         .bg(rgb(pal.card_bg))
                         .border_1()
@@ -3778,7 +5020,7 @@ impl UmbraApp {
                         .shadow_lg()
                         .flex()
                         .flex_col()
-                        .gap(px(6.0))
+                        .gap(px(spacing::SM))
                         .child(
                             div()
                                 .flex()
@@ -3788,10 +5030,10 @@ impl UmbraApp {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.0))
+                                        .gap(px(spacing::SM))
                                         .child(
                                             Icon::new(IconName::FlaskConical)
-                                                .size(px(14.0))
+                                                .size(px(sizes::ICON_MD))
                                                 .text_color(rgb(pal.accent)),
                                         )
                                         .child(
@@ -3821,8 +5063,8 @@ impl UmbraApp {
                     .id("dev-float-btn")
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .px(px(12.0))
+                    .gap(px(spacing::SM))
+                    .px(px(spacing::XL))
                     .py(px(7.0))
                     .rounded_full()
                     .bg(rgb(pal.card_bg))
@@ -3838,7 +5080,7 @@ impl UmbraApp {
                     }))
                     .child(
                         Icon::new(IconName::FlaskConical)
-                            .size(px(14.0))
+                            .size(px(sizes::ICON_MD))
                             .text_color(rgb(pal.accent)),
                     )
                     .child(div().text_xs().text_color(rgb(pal.text)).child("Dev")),
@@ -3846,19 +5088,21 @@ impl UmbraApp {
     }
 }
 
-impl Drop for UmbraApp {
+impl Drop for OcasumApp {
     fn drop(&mut self) {
         self.stop_recording();
     }
 }
 
-impl Render for UmbraApp {
+impl Render for OcasumApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.recording_target.is_some() && !window.is_window_active() {
             self.stop_recording();
         }
 
         let pal = UiPalette::resolve(self.mode);
+        self.sync_color_wheels(&pal, cx);
+
         let page_title = match self.page {
             NavPage::Personalization => self.tr("nav.personalization"),
             NavPage::Conditions => self.tr("nav.conditions"),
@@ -3869,7 +5113,7 @@ impl Render for UmbraApp {
             NavPage::Settings => self.tr("nav.settings"),
         };
         let header_props = HeaderProps {
-            title: page_title.to_string(),
+            title: page_title,
             text_color: rgb(pal.text).into(),
         };
         let header_el = hot_views::render_page_header(&header_props, window, cx);
@@ -3907,20 +5151,20 @@ impl Render for UmbraApp {
                             .min_w_0()
                             .h_full()
                             .overflow_y_scroll()
-                            .rounded_tl(px(12.0))
+                            .rounded_tl(px(radii::CONTENT_TL))
                             .bg(rgb(pal.body_bg))
                             .border_t_1()
                             .border_l_1()
                             .border_color(rgb(pal.border))
-                            .p(px(22.0))
+                            .p(px(layout::CONTENT_PADDING))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(16.0))
+                                    .gap(px(spacing::XXXL))
                                     .w_full()
                                     .min_w_0()
-                                    .pb(px(48.0))
+                                    .pb(px(layout::CONTENT_BOTTOM_PAD))
                                     .child(header_el)
                                     .child(content_el),
                             ),
@@ -3936,7 +5180,7 @@ impl Render for UmbraApp {
 
 fn install_crash_logger() {
     std::panic::set_hook(Box::new(|info| {
-        let msg = format!("[umbra-ui PANIC] {info}\n");
+        let msg = format!("[ocasum-ui PANIC] {info}\n");
         eprint!("{msg}");
         if let Some(dir) = config::config_path().parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -3955,7 +5199,7 @@ fn install_crash_logger() {
 fn main() {
     install_crash_logger();
     application()
-        .with_assets(UmbraAssets)
+        .with_assets(OcasumAssets)
         .run(|cx: &mut App| {
             gpui_component::init(cx);
             hot_bridge::init(cx);
@@ -3966,15 +5210,22 @@ fn main() {
             })
             .detach();
 
-            let bounds = Bounds::centered(None, size(px(940.0), px(680.0)), cx);
+            let bounds = Bounds::centered(
+                None,
+                size(px(layout::WINDOW_WIDTH), px(layout::WINDOW_HEIGHT)),
+                cx,
+            );
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(760.0), px(540.0))),
+                window_min_size: Some(size(
+                    px(layout::WINDOW_MIN_WIDTH),
+                    px(layout::WINDOW_MIN_HEIGHT),
+                )),
                 ..TitleBar::window_options()
             };
             cx.open_window(options, |window, cx| {
                 let view = cx.new(|cx| {
-                    let app = UmbraApp::new(cx);
+                    let app = OcasumApp::new(window, cx);
                     app.start_live_ticker(cx);
                     app
                 });

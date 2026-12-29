@@ -1,4 +1,5 @@
 use crate::config::{CustomScript, to_wide};
+use crate::tokens::brand;
 use std::env;
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
@@ -10,7 +11,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowW, PostMessageW, RegisterWindowMessageW,
 };
 
-const WINDOW_CLASS: &str = "UmbraDaemonWindowClass";
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -43,7 +43,7 @@ unsafe extern "system" {
 }
 
 fn daemon_hwnd() -> HWND {
-    let cls = to_wide(WINDOW_CLASS);
+    let cls = to_wide(brand::WINDOW_CLASS);
     unsafe { FindWindowW(cls.as_ptr(), null()) }
 }
 
@@ -88,16 +88,16 @@ pub fn daemon_ram_mb() -> Option<f64> {
 pub fn locate_daemon_exe() -> Option<PathBuf> {
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let sibling = dir.join("umbra-daemon.exe");
+            let sibling = dir.join(brand::DAEMON_EXE);
             if sibling.exists() {
                 return Some(sibling);
             }
             if let Some(root) = dir.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
                 let rel = root
-                    .join("umbra-daemon")
+                    .join("ocasum-daemon")
                     .join("target")
                     .join("release")
-                    .join("umbra-daemon.exe");
+                    .join(brand::DAEMON_EXE);
                 if rel.exists() {
                     return Some(rel);
                 }
@@ -106,20 +106,17 @@ pub fn locate_daemon_exe() -> Option<PathBuf> {
     }
     let installed = env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .map(|p| p.join("Programs").join("Umbra").join("umbra-daemon.exe"));
+        .map(|p| {
+            p.join("Programs")
+                .join(brand::DATA_DIR_NAME)
+                .join(brand::DAEMON_EXE)
+        });
     if let Some(p) = installed {
         if p.exists() {
             return Some(p);
         }
     }
-    let fallback = PathBuf::from(
-        r"C:\Users\tkdgi\Workspace\projects\umbra\umbra-daemon\target\release\umbra-daemon.exe",
-    );
-    if fallback.exists() {
-        Some(fallback)
-    } else {
-        None
-    }
+    None
 }
 
 pub fn start_daemon() -> bool {
@@ -148,14 +145,14 @@ pub fn send_ipc(msg_name: &str) -> bool {
 }
 
 pub fn reload_daemon_if_running() -> bool {
-    send_ipc("UMBRA_RELOAD_CONFIG")
+    send_ipc("OCASUM_RELOAD_CONFIG")
 }
 
 pub fn trigger_mode(light: bool) {
     let msg = if light {
-        "UMBRA_APPLY_LIGHT"
+        "OCASUM_APPLY_LIGHT"
     } else {
-        "UMBRA_APPLY_DARK"
+        "OCASUM_APPLY_DARK"
     };
     if !send_ipc(msg) {
         if let Some(exe) = locate_daemon_exe() {
@@ -170,6 +167,7 @@ pub fn trigger_mode(light: bool) {
 
 pub fn open_config_folder() {
     if let Some(dir) = crate::config::config_path().parent() {
+        let _ = std::fs::create_dir_all(dir);
         let _ = Command::new("explorer.exe").arg(dir).spawn();
     }
 }
@@ -182,13 +180,6 @@ pub fn open_file_location(path: &Path) {
         let _ = std::fs::create_dir_all(dir);
         let _ = Command::new("explorer.exe").arg(dir).spawn();
     }
-}
-
-pub fn open_url(url: &str) {
-    let _ = Command::new("rundll32.exe")
-        .args(["url.dll,FileProtocolHandler", url])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
 }
 
 pub fn run_script_test(script: &CustomScript, is_light: bool) {
