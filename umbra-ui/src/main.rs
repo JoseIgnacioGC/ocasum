@@ -6,15 +6,18 @@ mod cursor_preview;
 mod hot_bridge;
 mod hot_views;
 mod hotkey_recorder;
+mod i18n;
 mod ipc;
 mod palettes;
 
 use assets::UmbraAssets;
 use config::{
-    current_windows_mode, hex_to_u32, hotkey_binding_label, list_cursor_schemes, load_config,
-    modifiers_preview_label, save_config, sync_daemon_autostart, truncate_path_left,
-    truncate_text_end, AreaBehavior, Config, HotkeyBinding, ThemeMode, WallpaperMode,
-    WallpaperPosition, ACCENT_SWATCHES, POSTPONE_OPTIONS,
+    AreaBehavior, Config, CustomScript, DaemonStatus, ForceMode, HotkeyBinding, PROCESS_PRESETS,
+    SOLID_COLOR_SWATCHES, ScheduleMode, SwitchSource, TASKBAR_DELAY_OPTIONS, ThemeMode,
+    WallpaperMode, WallpaperPosition, ACCENT_SWATCHES, current_windows_mode,
+    export_anonymized_diagnostics, hex_to_u32, hotkey_binding_label, list_cursor_schemes,
+    load_config, load_daemon_status, log_path, modifiers_preview_label, save_config,
+    sync_daemon_autostart, truncate_path_left, truncate_text_end,
 };
 use cursor_preview::{cursor_arrow_preview, cursor_strip_preview};
 use gpui::{
@@ -31,12 +34,15 @@ use gpui_kit_assets::IconName;
 use gpui_platform::application;
 use hot_views::HeaderProps;
 use hotkey_recorder::{HotkeyRecorder, RecorderEvent};
-use palettes::{sync_gpui_component_theme, UiPalette};
+use i18n::{LANGUAGES, language_label, t};
+use palettes::{UiPalette, sync_gpui_component_theme};
 use rfd::FileDialog;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const RELEASES_URL: &str = "https://github.com/JoseIgnacioGC/umbra/releases";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavPage {
@@ -54,22 +60,40 @@ enum HotkeyAction {
     Toggle,
     ForceLight,
     ForceDark,
+    ResetAuto,
+    Postpone,
+    PauseToggle,
 }
 
 impl HotkeyAction {
+    const ALL: [HotkeyAction; 6] = [
+        HotkeyAction::Toggle,
+        HotkeyAction::ForceLight,
+        HotkeyAction::ForceDark,
+        HotkeyAction::ResetAuto,
+        HotkeyAction::Postpone,
+        HotkeyAction::PauseToggle,
+    ];
+
     fn row_id(self) -> &'static str {
         match self {
             HotkeyAction::Toggle => "hk-row-toggle",
             HotkeyAction::ForceLight => "hk-row-light",
             HotkeyAction::ForceDark => "hk-row-dark",
+            HotkeyAction::ResetAuto => "hk-row-reset-auto",
+            HotkeyAction::Postpone => "hk-row-postpone",
+            HotkeyAction::PauseToggle => "hk-row-pause-toggle",
         }
     }
 
-    fn label(self) -> &'static str {
+    fn i18n_key(self) -> &'static str {
         match self {
-            HotkeyAction::Toggle => "Toggle theme",
-            HotkeyAction::ForceLight => "Force Light theme",
-            HotkeyAction::ForceDark => "Force Dark theme",
+            HotkeyAction::Toggle => "hk.toggle",
+            HotkeyAction::ForceLight => "hk.force_light",
+            HotkeyAction::ForceDark => "hk.force_dark",
+            HotkeyAction::ResetAuto => "hk.reset_auto",
+            HotkeyAction::Postpone => "hk.postpone",
+            HotkeyAction::PauseToggle => "hk.pause_toggle",
         }
     }
 
@@ -78,6 +102,9 @@ impl HotkeyAction {
             HotkeyAction::Toggle => IconName::Contrast,
             HotkeyAction::ForceLight => IconName::Sun,
             HotkeyAction::ForceDark => IconName::Moon,
+            HotkeyAction::ResetAuto => IconName::RotateCcw,
+            HotkeyAction::Postpone => IconName::Timer,
+            HotkeyAction::PauseToggle => IconName::Pause,
         }
     }
 }
@@ -94,6 +121,7 @@ struct UmbraApp {
     page: NavPage,
     service_running: bool,
     service_ram_mb: Option<f64>,
+    daemon_status: DaemonStatus,
     cursor_schemes: Vec<String>,
     cursor_strip_cache: HashMap<(String, bool), PathBuf>,
     cursor_arrow_cache: HashMap<String, PathBuf>,
@@ -102,6 +130,7 @@ struct UmbraApp {
     recording_target: Option<RecordingTarget>,
     recording_modifiers: u32,
     recorder: Option<HotkeyRecorder>,
+    diag_notice: Option<String>,
     #[cfg(debug_assertions)]
     dev_menu_open: bool,
 }
@@ -119,6 +148,7 @@ impl UmbraApp {
 
         let service_running = ipc::is_daemon_running();
         let service_ram_mb = ipc::daemon_ram_mb();
+        let daemon_status = load_daemon_status();
         let cursor_schemes = list_cursor_schemes();
         let mut cursor_strip_cache = HashMap::new();
         let mut cursor_arrow_cache = HashMap::new();
@@ -141,6 +171,7 @@ impl UmbraApp {
             page: NavPage::Personalization,
             service_running,
             service_ram_mb,
+            daemon_status,
             cursor_schemes,
             cursor_strip_cache,
             cursor_arrow_cache,
@@ -149,9 +180,61 @@ impl UmbraApp {
             recording_target: None,
             recording_modifiers: 0,
             recorder: None,
+            diag_notice: None,
             #[cfg(debug_assertions)]
             dev_menu_open: false,
         }
+    }
+
+    fn start_live_ticker(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_secs(1))
+                .await;
+            let keep = this
+                .update(cx, |app, cx| {
+                    let now = Self::now_epoch_secs();
+                    match app.page {
+                        NavPage::Schedule => {
+                            if app.cfg.postponed_until_epoch > now {
+                                cx.notify();
+                            }
+                        }
+                        NavPage::About => {
+                            app.refresh_service_status();
+                            app.daemon_status = load_daemon_status();
+                            cx.notify();
+                        }
+                        NavPage::Hotkeys | NavPage::Scripts => {
+                            let next = load_daemon_status();
+                            if next.hotkey_conflicts != app.daemon_status.hotkey_conflicts
+                                || next.last_script_errors != app.daemon_status.last_script_errors
+                            {
+                                app.daemon_status = next;
+                                cx.notify();
+                            }
+                        }
+                        _ => {}
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn now_epoch_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    fn tr(&self, key: &str) -> &'static str {
+        t(&self.cfg.language, key)
     }
 
     fn refresh_service_status(&mut self) {
@@ -189,6 +272,7 @@ impl UmbraApp {
                 }
                 self.refresh_service_status();
             }
+            self.daemon_status = load_daemon_status();
         }
     }
 
@@ -205,6 +289,17 @@ impl UmbraApp {
         let total = ((*hour as i32) * 60 + (*minute as i32) + delta_min).rem_euclid(1440);
         *hour = (total / 60) as u8;
         *minute = (total % 60) as u8;
+    }
+
+    fn format_countdown(remaining_secs: u64) -> String {
+        let h = remaining_secs / 3600;
+        let m = (remaining_secs % 3600) / 60;
+        let s = remaining_secs % 60;
+        if h > 0 {
+            format!("{h}h {m:02}m {s:02}s")
+        } else {
+            format!("{m}m {s:02}s")
+        }
     }
 
     fn pick_wallpaper(&mut self, light: bool) {
@@ -224,11 +319,82 @@ impl UmbraApp {
         }
     }
 
+    fn pick_blocked_process(&mut self) {
+        let picked = FileDialog::new()
+            .add_filter("Executables", &["exe"])
+            .pick_file();
+        if let Some(path) = picked {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                self.add_blocked_process(name);
+            }
+        }
+    }
+
+    fn add_blocked_process(&mut self, name: &str) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let exists = self
+            .cfg
+            .process_block_list
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(trimmed));
+        if !exists {
+            self.cfg.process_block_list.push(trimmed.to_string());
+            self.persist_and_sync();
+        }
+    }
+
+    fn toggle_blocked_process(&mut self, name: &str) {
+        if let Some(pos) = self
+            .cfg
+            .process_block_list
+            .iter()
+            .position(|p| p.eq_ignore_ascii_case(name))
+        {
+            self.cfg.process_block_list.remove(pos);
+            self.persist_and_sync();
+        } else {
+            self.add_blocked_process(name);
+        }
+    }
+
+    fn pick_script_command(&mut self, idx: usize) {
+        let picked = FileDialog::new().pick_file();
+        if let Some(path) = picked {
+            let s = path.to_string_lossy().to_string();
+            if let Some(script) = self.cfg.scripts.get_mut(idx) {
+                if let Some(stem) = path.file_stem().and_then(|n| n.to_str()) {
+                    if script.name == "Custom Script" || script.name.trim().is_empty() {
+                        script.name = stem.to_string();
+                    }
+                }
+                script.command = s;
+                self.persist_and_sync();
+            }
+        }
+    }
+
+    fn pick_script_folder(&mut self, idx: usize) {
+        let picked = FileDialog::new().pick_folder();
+        if let Some(path) = picked {
+            let s = path.to_string_lossy().to_string();
+            if let Some(script) = self.cfg.scripts.get_mut(idx) {
+                script.working_directory = s;
+                self.persist_and_sync();
+            }
+        }
+    }
+
     fn hotkeys_mut(&mut self, action: HotkeyAction) -> &mut Vec<HotkeyBinding> {
         match action {
             HotkeyAction::Toggle => &mut self.cfg.toggle_hotkeys,
             HotkeyAction::ForceLight => &mut self.cfg.force_light_hotkeys,
             HotkeyAction::ForceDark => &mut self.cfg.force_dark_hotkeys,
+            HotkeyAction::ResetAuto => &mut self.cfg.reset_auto_hotkeys,
+            HotkeyAction::Postpone => &mut self.cfg.postpone_hotkeys,
+            HotkeyAction::PauseToggle => &mut self.cfg.pause_toggle_hotkeys,
         }
     }
 
@@ -237,6 +403,9 @@ impl UmbraApp {
             HotkeyAction::Toggle => &self.cfg.toggle_hotkeys,
             HotkeyAction::ForceLight => &self.cfg.force_light_hotkeys,
             HotkeyAction::ForceDark => &self.cfg.force_dark_hotkeys,
+            HotkeyAction::ResetAuto => &self.cfg.reset_auto_hotkeys,
+            HotkeyAction::Postpone => &self.cfg.postpone_hotkeys,
+            HotkeyAction::PauseToggle => &self.cfg.pause_toggle_hotkeys,
         }
     }
 
@@ -635,6 +804,8 @@ impl UmbraApp {
             .items_center()
             .gap(px(10.0))
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .px(px(10.0))
             .py(px(8.0))
             .rounded_md()
@@ -645,6 +816,7 @@ impl UmbraApp {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.stop_recording();
                 this.page = page;
+                this.daemon_status = load_daemon_status();
                 if page == NavPage::About {
                     this.refresh_service_status();
                 }
@@ -653,9 +825,17 @@ impl UmbraApp {
             .child(
                 Icon::new(icon)
                     .size(px(16.0))
+                    .flex_shrink_0()
                     .text_color(rgb(if active { pal.accent } else { pal.muted })),
             )
-            .child(div().text_sm().child(label))
+            .child(
+                div()
+                    .text_sm()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(truncate_text_end(label, 22)),
+            )
     }
 
     fn render_sidebar(&self, pal: &UiPalette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -678,7 +858,7 @@ impl UmbraApp {
                         "nav-personalization",
                         NavPage::Personalization,
                         IconName::Palette,
-                        "Personalization",
+                        self.tr("nav.personalization"),
                         pal,
                         cx,
                     ))
@@ -686,7 +866,7 @@ impl UmbraApp {
                         "nav-conditions",
                         NavPage::Conditions,
                         IconName::SlidersHorizontal,
-                        "Conditions",
+                        self.tr("nav.conditions"),
                         pal,
                         cx,
                     ))
@@ -694,7 +874,7 @@ impl UmbraApp {
                         "nav-schedule",
                         NavPage::Schedule,
                         IconName::Clock,
-                        "Schedule",
+                        self.tr("nav.schedule"),
                         pal,
                         cx,
                     ))
@@ -702,7 +882,7 @@ impl UmbraApp {
                         "nav-hotkeys",
                         NavPage::Hotkeys,
                         IconName::Keyboard,
-                        "Hotkeys",
+                        self.tr("nav.hotkeys"),
                         pal,
                         cx,
                     ))
@@ -710,7 +890,7 @@ impl UmbraApp {
                         "nav-scripts",
                         NavPage::Scripts,
                         IconName::FileCode,
-                        "Scripts",
+                        self.tr("nav.scripts"),
                         pal,
                         cx,
                     )),
@@ -727,7 +907,7 @@ impl UmbraApp {
                         "nav-about",
                         NavPage::About,
                         IconName::Info,
-                        "About",
+                        self.tr("nav.about"),
                         pal,
                         cx,
                     ))
@@ -735,7 +915,7 @@ impl UmbraApp {
                         "nav-settings",
                         NavPage::Settings,
                         IconName::Settings,
-                        "Settings",
+                        self.tr("nav.settings"),
                         pal,
                         cx,
                     )),
@@ -757,6 +937,7 @@ impl UmbraApp {
             .gap(px(12.0))
             .w_full()
             .min_w_0()
+            .overflow_hidden()
             .p(px(14.0))
             .rounded_lg()
             .bg(rgb(pal.card_bg))
@@ -803,6 +984,58 @@ impl UmbraApp {
             .child(div().flex_shrink_0().child(right))
     }
 
+    fn render_banner(
+        &self,
+        pal: &UiPalette,
+        tone: u32,
+        title: String,
+        items: &[String],
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .p(px(12.0))
+            .rounded_lg()
+            .bg(rgb(pal.surface_alt))
+            .border_1()
+            .border_color(rgb(tone))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .min_w_0()
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .size(px(15.0))
+                            .flex_shrink_0()
+                            .text_color(rgb(tone)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(tone))
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(title),
+                    ),
+            )
+            .children(items.iter().map(|line| {
+                div()
+                    .text_xs()
+                    .text_color(rgb(pal.text))
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(truncate_text_end(line, 92))
+            }))
+    }
+
     fn render_wallpaper_preview_card(
         &self,
         light: bool,
@@ -814,24 +1047,31 @@ impl UmbraApp {
         } else {
             &self.cfg.dark_wallpaper_slot
         };
-        let label = if light { "Light Mode" } else { "Dark Mode" };
+        let label = if light {
+            self.tr("pers.wp.light_mode")
+        } else {
+            self.tr("pers.wp.dark_mode")
+        };
         let mockup_bg = if light { 0xF4F4F6 } else { 0x16181E };
         let mockup_line = if light { 0xCBD5E1 } else { 0x334155 };
         let path_exists = !slot.path.is_empty() && PathBuf::from(&slot.path).exists();
-        let solid_u32 = hex_to_u32(&slot.solid_color);
-        let display_path = if slot.path.is_empty() {
-            String::from("No path selected")
+        let solid_hex = slot.solid_color.clone();
+        let solid_u32 = hex_to_u32(&solid_hex);
+        let display_path = if slot.mode == WallpaperMode::SolidColor {
+            format!("{}: {}", self.tr("pers.wp.solid_color"), solid_hex)
+        } else if slot.path.is_empty() {
+            self.tr("pers.wp.no_path").to_string()
         } else {
             truncate_path_left(&slot.path, 38)
         };
 
         let mode_opts: Vec<(String, bool, Option<PathBuf>)> = WallpaperMode::ALL
             .iter()
-            .map(|m| (m.label().to_string(), *m == slot.mode, None))
+            .map(|m| (self.tr(m.i18n_key()).to_string(), *m == slot.mode, None))
             .collect();
         let pos_opts: Vec<(String, bool, Option<PathBuf>)> = WallpaperPosition::ALL
             .iter()
-            .map(|p| (p.label().to_string(), *p == slot.position, None))
+            .map(|p| (self.tr(p.i18n_key()).to_string(), *p == slot.position, None))
             .collect();
 
         let browse_id = if light {
@@ -845,6 +1085,15 @@ impl UmbraApp {
             "wp-mode-dark"
         };
         let pos_id = if light { "wp-pos-light" } else { "wp-pos-dark" };
+        let cycle_id = if light {
+            "wp-solid-cycle-light"
+        } else {
+            "wp-solid-cycle-dark"
+        };
+
+        let is_solid = slot.mode == WallpaperMode::SolidColor;
+        let is_picture = slot.mode == WallpaperMode::Picture;
+        let is_spotlight = slot.mode == WallpaperMode::Spotlight;
 
         div()
             .flex_1()
@@ -880,14 +1129,14 @@ impl UmbraApp {
                     .border_1()
                     .border_color(rgb(pal.border))
                     .bg(rgb(solid_u32))
-                    .when(slot.mode == WallpaperMode::Picture && path_exists, |d| {
+                    .when(is_picture && path_exists, |d| {
                         d.child(
                             img(PathBuf::from(&slot.path))
                                 .size_full()
                                 .object_fit(ObjectFit::Cover),
                         )
                     })
-                    .when(slot.mode == WallpaperMode::Spotlight, |d| {
+                    .when(is_spotlight, |d| {
                         d.child(
                             div()
                                 .size_full()
@@ -896,7 +1145,7 @@ impl UmbraApp {
                                 .justify_center()
                                 .text_xs()
                                 .text_color(rgb(pal.muted))
-                                .child("Windows Spotlight"),
+                                .child(self.tr("pers.wp.spotlight")),
                         )
                     })
                     .child(
@@ -962,6 +1211,60 @@ impl UmbraApp {
                     .text_color(rgb(pal.muted))
                     .child(display_path),
             )
+            .when(is_solid, |d| {
+                let text_c = pal.text;
+                let border_c = pal.border;
+                let current_hex = solid_hex.clone();
+                d.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .children(SOLID_COLOR_SWATCHES.iter().enumerate().map(|(i, hex)| {
+                            let hex_s = (*hex).to_string();
+                            let selected = current_hex.eq_ignore_ascii_case(hex);
+                            let id_prefix = if light { "solid-l" } else { "solid-d" };
+                            div()
+                                .id((id_prefix, i))
+                                .size(px(20.0))
+                                .rounded_sm()
+                                .bg(rgb(hex_to_u32(hex)))
+                                .border_2()
+                                .border_color(rgb(if selected { text_c } else { border_c }))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if light {
+                                        this.cfg.light_wallpaper_slot.solid_color = hex_s.clone();
+                                    } else {
+                                        this.cfg.dark_wallpaper_slot.solid_color = hex_s.clone();
+                                    }
+                                    this.persist_and_sync();
+                                    cx.notify();
+                                }))
+                        }))
+                        .child(
+                            Button::new(cycle_id)
+                                .xsmall()
+                                .icon(Icon::new(IconName::RefreshCw))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let slot = if light {
+                                        &mut this.cfg.light_wallpaper_slot
+                                    } else {
+                                        &mut this.cfg.dark_wallpaper_slot
+                                    };
+                                    let cur = SOLID_COLOR_SWATCHES
+                                        .iter()
+                                        .position(|h| h.eq_ignore_ascii_case(&slot.solid_color))
+                                        .unwrap_or(0);
+                                    let next = (cur + 1) % SOLID_COLOR_SWATCHES.len();
+                                    slot.solid_color = SOLID_COLOR_SWATCHES[next].to_string();
+                                    this.persist_and_sync();
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -973,7 +1276,7 @@ impl UmbraApp {
                             .small()
                             .primary()
                             .icon(Icon::new(IconName::FolderOpen))
-                            .label("Browse")
+                            .label(self.tr("common.browse"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.pick_wallpaper(light);
                                 cx.notify();
@@ -981,7 +1284,7 @@ impl UmbraApp {
                     )
                     .child(Self::dropdown_select(
                         mode_id,
-                        slot.mode.label(),
+                        self.tr(slot.mode.i18n_key()),
                         mode_opts,
                         150.0,
                         pal,
@@ -998,7 +1301,7 @@ impl UmbraApp {
                     ))
                     .child(Self::dropdown_select(
                         pos_id,
-                        slot.position.label(),
+                        self.tr(slot.position.i18n_key()),
                         pos_opts,
                         140.0,
                         pal,
@@ -1028,9 +1331,9 @@ impl UmbraApp {
             &self.cfg.dark_cursor_scheme
         };
         let label = if light {
-            "Light Cursors"
+            self.tr("pers.cur.light")
         } else {
-            "Dark Cursors"
+            self.tr("pers.cur.dark")
         };
         let preview_bg = if light { 0xF3F2EE } else { 0x16181E };
         let preview_path = self
@@ -1046,7 +1349,7 @@ impl UmbraApp {
             })
             .collect();
         let trigger_label = if selected.is_empty() {
-            String::from("Select scheme")
+            self.tr("pers.cur.select").to_string()
         } else {
             truncate_text_end(selected, 30)
         };
@@ -1124,19 +1427,52 @@ impl UmbraApp {
     }
 
     fn render_personalization(&self, pal: &UiPalette, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_hex = if self.accent_edit_dark {
+        let edit_dark = self.accent_edit_dark;
+        let active_hex = if edit_dark {
             &self.cfg.dark_accent_hex
         } else {
             &self.cfg.light_accent_hex
         };
+        let active_auto_accent = if edit_dark {
+            self.cfg.dark_auto_accent
+        } else {
+            self.cfg.light_auto_accent
+        };
         let win_mode_opts: Vec<(String, bool, Option<PathBuf>)> = AreaBehavior::ALL
             .iter()
-            .map(|b| (b.label().to_string(), *b == self.cfg.windows_mode, None))
+            .map(|b| (self.tr(b.i18n_key()).to_string(), *b == self.cfg.windows_mode, None))
             .collect();
         let app_mode_opts: Vec<(String, bool, Option<PathBuf>)> = AreaBehavior::ALL
             .iter()
-            .map(|b| (b.label().to_string(), *b == self.cfg.apps_mode, None))
+            .map(|b| (self.tr(b.i18n_key()).to_string(), *b == self.cfg.apps_mode, None))
             .collect();
+
+        let dark_only_label = self.tr("common.dark_only");
+        let light_only_label = self.tr("common.light_only");
+        let titlebar_scope_opts = vec![
+            (
+                dark_only_label.to_string(),
+                self.cfg.accent_titlebar_dark_only,
+                None,
+            ),
+            (
+                light_only_label.to_string(),
+                !self.cfg.accent_titlebar_dark_only,
+                None,
+            ),
+        ];
+        let taskbar_scope_opts = vec![
+            (
+                dark_only_label.to_string(),
+                self.cfg.accent_taskbar_dark_only,
+                None,
+            ),
+            (
+                light_only_label.to_string(),
+                !self.cfg.accent_taskbar_dark_only,
+                None,
+            ),
+        ];
 
         div()
             .flex()
@@ -1147,8 +1483,8 @@ impl UmbraApp {
             .child(self.setting_card(
                 pal,
                 IconName::Image,
-                "Switch desktop background",
-                "Independent Light and Dark wallpapers, fit modes, and previews",
+                self.tr("pers.wp.title"),
+                self.tr("pers.wp.desc"),
                 Switch::new("sw-wallpaper")
                     .checked(self.cfg.switch_wallpaper)
                     .on_click(cx.listener(|this, v: &bool, _, cx| {
@@ -1169,8 +1505,8 @@ impl UmbraApp {
             .child(self.setting_card(
                 pal,
                 IconName::MousePointer,
-                "Mouse pointers",
-                "Switch Windows cursor schemes automatically",
+                self.tr("pers.cur.title"),
+                self.tr("pers.cur.desc"),
                 Switch::new("sw-cursors")
                     .checked(self.cfg.switch_cursors)
                     .on_click(cx.listener(|this, v: &bool, _, cx| {
@@ -1217,7 +1553,7 @@ impl UmbraApp {
                                         div()
                                             .text_sm()
                                             .text_color(rgb(pal.text))
-                                            .child("Windows accent color"),
+                                            .child(self.tr("pers.accent.title")),
                                     ),
                             )
                             .child(
@@ -1238,7 +1574,8 @@ impl UmbraApp {
                             .child(
                                 Button::new("accent-tab-light")
                                     .small()
-                                    .label("Light Accent")
+                                    .when(!edit_dark, |b| b.primary())
+                                    .label(self.tr("pers.accent.light_tab"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.accent_edit_dark = false;
                                         cx.notify();
@@ -1247,7 +1584,8 @@ impl UmbraApp {
                             .child(
                                 Button::new("accent-tab-dark")
                                     .small()
-                                    .label("Dark Accent")
+                                    .when(edit_dark, |b| b.primary())
+                                    .label(self.tr("pers.accent.dark_tab"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.accent_edit_dark = true;
                                         cx.notify();
@@ -1258,7 +1596,54 @@ impl UmbraApp {
                                     .text_xs()
                                     .text_color(rgb(pal.muted))
                                     .ml(px(6.0))
-                                    .child(format!("Selected: {}", active_hex)),
+                                    .child(format!("{}: {}", self.tr("pers.accent.selected"), active_hex)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .py(px(6.0))
+                            .px(px(10.0))
+                            .rounded_md()
+                            .bg(rgb(pal.surface_alt))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(pal.text))
+                                            .child(if edit_dark {
+                                                self.tr("pers.accent.auto_dark")
+                                            } else {
+                                                self.tr("pers.accent.auto_light")
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(pal.muted))
+                                            .child(self.tr("pers.accent.auto_desc")),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("sw-auto-accent")
+                                    .checked(active_auto_accent)
+                                    .on_click(cx.listener(move |this, v: &bool, _, cx| {
+                                        if edit_dark {
+                                            this.cfg.dark_auto_accent = *v;
+                                        } else {
+                                            this.cfg.light_auto_accent = *v;
+                                        }
+                                        this.persist_and_sync();
+                                        cx.notify();
+                                    })),
                             ),
                     )
                     .child(
@@ -1280,8 +1665,10 @@ impl UmbraApp {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if this.accent_edit_dark {
                                             this.cfg.dark_accent_hex = hex_s.clone();
+                                            this.cfg.dark_auto_accent = false;
                                         } else {
                                             this.cfg.light_accent_hex = hex_s.clone();
+                                            this.cfg.light_auto_accent = false;
                                         }
                                         this.persist_and_sync();
                                         cx.notify();
@@ -1298,16 +1685,16 @@ impl UmbraApp {
                         div()
                             .text_xs()
                             .text_color(rgb(pal.muted))
-                            .child("SYSTEM AREAS"),
+                            .child(self.tr("pers.section.areas")),
                     )
                     .child(self.setting_card(
                         pal,
                         IconName::Monitor,
-                        "Windows mode",
-                        "Taskbar, Start menu, and shell surfaces",
+                        self.tr("pers.win_mode.title"),
+                        self.tr("pers.win_mode.desc"),
                         Self::dropdown_select(
                             "dd-win-mode",
-                            self.cfg.windows_mode.label(),
+                            self.tr(self.cfg.windows_mode.i18n_key()),
                             win_mode_opts,
                             170.0,
                             pal,
@@ -1321,11 +1708,11 @@ impl UmbraApp {
                     .child(self.setting_card(
                         pal,
                         IconName::Layers,
-                        "App mode",
-                        "Default theme for Windows applications",
+                        self.tr("pers.app_mode.title"),
+                        self.tr("pers.app_mode.desc"),
                         Self::dropdown_select(
                             "dd-app-mode",
-                            self.cfg.apps_mode.label(),
+                            self.tr(self.cfg.apps_mode.i18n_key()),
                             app_mode_opts,
                             170.0,
                             pal,
@@ -1339,25 +1726,146 @@ impl UmbraApp {
                     .child(self.setting_card(
                         pal,
                         IconName::PanelTop,
-                        "Accent color for title bars and window borders",
-                        "Apply system accent color to window chrome",
-                        Switch::new("sw-title-accent")
-                            .checked(self.cfg.accent_titlebar)
+                        self.tr("pers.title_accent.title"),
+                        self.tr("pers.title_accent.desc"),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(Self::dropdown_select(
+                                "dd-title-accent-scope",
+                                if self.cfg.accent_titlebar_dark_only {
+                                    dark_only_label
+                                } else {
+                                    light_only_label
+                                },
+                                titlebar_scope_opts,
+                                130.0,
+                                pal,
+                                cx,
+                                |this, idx, _| {
+                                    this.cfg.accent_titlebar_dark_only = idx == 0;
+                                    this.persist_and_sync();
+                                },
+                            ))
+                            .child(
+                                Switch::new("sw-title-accent")
+                                    .checked(self.cfg.accent_titlebar)
+                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                        this.cfg.accent_titlebar = *v;
+                                        this.persist_and_sync();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ))
+                    .child(self.setting_card(
+                        pal,
+                        IconName::PanelBottom,
+                        self.tr("pers.taskbar_accent.title"),
+                        self.tr("pers.taskbar_accent.desc"),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(Self::dropdown_select(
+                                "dd-taskbar-accent-scope",
+                                if self.cfg.accent_taskbar_dark_only {
+                                    dark_only_label
+                                } else {
+                                    light_only_label
+                                },
+                                taskbar_scope_opts,
+                                130.0,
+                                pal,
+                                cx,
+                                |this, idx, _| {
+                                    this.cfg.accent_taskbar_dark_only = idx == 0;
+                                    this.persist_and_sync();
+                                },
+                            ))
+                            .child(
+                                Switch::new("sw-taskbar-accent")
+                                    .checked(self.cfg.accent_taskbar)
+                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                        this.cfg.accent_taskbar = *v;
+                                        this.persist_and_sync();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ))
+                    .child(self.setting_card(
+                        pal,
+                        IconName::Timer,
+                        self.tr("pers.taskbar_delay.title"),
+                        self.tr("pers.taskbar_delay.desc"),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                Button::new("tb-delay-minus")
+                                    .xsmall()
+                                    .label("-")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let pos = TASKBAR_DELAY_OPTIONS
+                                            .iter()
+                                            .position(|&v| v == this.cfg.taskbar_switch_delay_ms)
+                                            .unwrap_or(0);
+                                        let next = pos.saturating_sub(1);
+                                        this.cfg.taskbar_switch_delay_ms =
+                                            TASKBAR_DELAY_OPTIONS[next];
+                                        this.persist_and_sync();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .min_w(px(56.0))
+                                    .text_center()
+                                    .text_xs()
+                                    .text_color(rgb(pal.text))
+                                    .child(format!("{} ms", self.cfg.taskbar_switch_delay_ms)),
+                            )
+                            .child(
+                                Button::new("tb-delay-plus")
+                                    .xsmall()
+                                    .label("+")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let pos = TASKBAR_DELAY_OPTIONS
+                                            .iter()
+                                            .position(|&v| v == this.cfg.taskbar_switch_delay_ms)
+                                            .unwrap_or(0);
+                                        let next =
+                                            (pos + 1).min(TASKBAR_DELAY_OPTIONS.len() - 1);
+                                        this.cfg.taskbar_switch_delay_ms =
+                                            TASKBAR_DELAY_OPTIONS[next];
+                                        this.persist_and_sync();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ))
+                    .child(self.setting_card(
+                        pal,
+                        IconName::Keyboard,
+                        self.tr("pers.touch_kb.title"),
+                        self.tr("pers.touch_kb.desc"),
+                        Switch::new("sw-touch-kb")
+                            .checked(self.cfg.switch_touch_keyboard)
                             .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                this.cfg.accent_titlebar = *v;
+                                this.cfg.switch_touch_keyboard = *v;
                                 this.persist_and_sync();
                                 cx.notify();
                             })),
                     ))
                     .child(self.setting_card(
                         pal,
-                        IconName::PanelBottom,
-                        "Accent color for the taskbar",
-                        "Apply accent color to taskbar during dark mode",
-                        Switch::new("sw-taskbar-accent")
-                            .checked(self.cfg.accent_taskbar)
+                        IconName::Lock,
+                        self.tr("pers.lockscreen.title"),
+                        self.tr("pers.lockscreen.desc"),
+                        Switch::new("sw-lockscreen")
+                            .checked(self.cfg.switch_lockscreen)
                             .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                this.cfg.accent_taskbar = *v;
+                                this.cfg.switch_lockscreen = *v;
                                 this.persist_and_sync();
                                 cx.notify();
                             })),
@@ -1365,8 +1873,8 @@ impl UmbraApp {
                     .child(self.setting_card(
                         pal,
                         IconName::Contrast,
-                        "Enable grayscale color filter during dark mode",
-                        "Activates Windows accessibility grayscale filter at night",
+                        self.tr("pers.color_filter.title"),
+                        self.tr("pers.color_filter.desc"),
                         Switch::new("sw-color-filter")
                             .checked(self.cfg.dark_color_filter)
                             .on_click(cx.listener(|this, v: &bool, _, cx| {
@@ -1383,11 +1891,13 @@ impl UmbraApp {
             .flex()
             .flex_col()
             .gap(px(10.0))
+            .w_full()
+            .min_w_0()
             .child(self.setting_card(
                 pal,
                 IconName::Gamepad2,
-                "Don't switch while playing games",
-                "Detects Direct3D fullscreen and active gaming sessions",
+                self.tr("cond.games.title"),
+                self.tr("cond.games.desc"),
                 Checkbox::new("chk-games")
                     .checked(self.cfg.skip_on_games)
                     .on_click(cx.listener(|this, v: &bool, _, cx| {
@@ -1399,8 +1909,8 @@ impl UmbraApp {
             .child(self.setting_card(
                 pal,
                 IconName::Monitor,
-                "Don't switch while certain apps are running",
-                "Checks running processes against process_block_list in config.toml",
+                self.tr("cond.procs.title"),
+                self.tr("cond.procs.desc"),
                 Checkbox::new("chk-procs")
                     .checked(self.cfg.skip_on_processes)
                     .on_click(cx.listener(|this, v: &bool, _, cx| {
@@ -1409,11 +1919,160 @@ impl UmbraApp {
                         cx.notify();
                     })),
             ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .p(px(14.0))
+                    .rounded_lg()
+                    .bg(rgb(pal.card_bg))
+                    .border_1()
+                    .border_color(rgb(pal.border))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(pal.muted))
+                                    .child(self.tr("cond.procs.presets")),
+                            )
+                            .child(
+                                Button::new("btn-add-proc-exe")
+                                    .xsmall()
+                                    .primary()
+                                    .icon(Icon::new(IconName::Plus))
+                                    .label(self.tr("cond.procs.add_exe"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pick_blocked_process();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .children(PROCESS_PRESETS.iter().enumerate().map(|(i, exe)| {
+                                let active = self
+                                    .cfg
+                                    .process_block_list
+                                    .iter()
+                                    .any(|p| p.eq_ignore_ascii_case(exe));
+                                let exe_s = (*exe).to_string();
+                                div()
+                                    .id(("proc-preset", i))
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded_md()
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .bg(rgb(if active {
+                                        pal.accent
+                                    } else {
+                                        pal.surface_alt
+                                    }))
+                                    .border_1()
+                                    .border_color(rgb(if active {
+                                        pal.accent
+                                    } else {
+                                        pal.border
+                                    }))
+                                    .text_color(rgb(if active {
+                                        pal.accent_fg
+                                    } else {
+                                        pal.text
+                                    }))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_blocked_process(&exe_s);
+                                        cx.notify();
+                                    }))
+                                    .child(*exe)
+                            })),
+                    )
+                    .when(self.cfg.process_block_list.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(pal.muted))
+                                .child(self.tr("cond.procs.empty")),
+                        )
+                    })
+                    .when(!self.cfg.process_block_list.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .w_full()
+                                .min_w_0()
+                                .children(self.cfg.process_block_list.iter().enumerate().map(
+                                    |(i, proc_name)| {
+                                        let name = truncate_text_end(proc_name, 46);
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .w_full()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .px(px(10.0))
+                                            .py(px(6.0))
+                                            .rounded_md()
+                                            .bg(rgb(pal.surface_alt))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(pal.text))
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .child(name),
+                                            )
+                                            .child(
+                                                Button::new(("proc-rm", i))
+                                                    .xsmall()
+                                                    .icon(Icon::new(IconName::X))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if i < this.cfg.process_block_list.len() {
+                                                            this.cfg.process_block_list.remove(i);
+                                                            this.persist_and_sync();
+                                                        }
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                    },
+                                )),
+                        )
+                    }),
+            )
+            .child(self.setting_card(
+                pal,
+                IconName::Shield,
+                self.tr("cond.rdp.title"),
+                self.tr("cond.rdp.desc"),
+                Checkbox::new("chk-rdp")
+                    .checked(self.cfg.pause_on_rdp)
+                    .on_click(cx.listener(|this, v: &bool, _, cx| {
+                        this.cfg.pause_on_rdp = *v;
+                        this.persist_and_sync();
+                        cx.notify();
+                    })),
+            ))
             .child(self.setting_card(
                 pal,
                 IconName::Moon,
-                "Don't switch themes unless the system is idle",
-                "Waits until no keyboard or mouse input is detected",
+                self.tr("cond.idle.title"),
+                self.tr("cond.idle.desc"),
                 div()
                     .flex()
                     .items_center()
@@ -1459,21 +2118,55 @@ impl UmbraApp {
             .child(self.setting_card(
                 pal,
                 IconName::Bell,
-                "Notify before automatically switching themes",
-                "Show grace period warning before scheduled transition",
-                Checkbox::new("chk-notify")
-                    .checked(self.cfg.notify_before_switch)
-                    .on_click(cx.listener(|this, v: &bool, _, cx| {
-                        this.cfg.notify_before_switch = *v;
-                        this.persist_and_sync();
-                        cx.notify();
-                    })),
+                self.tr("cond.notify.title"),
+                self.tr("cond.notify.desc"),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        Button::new("grace-minus")
+                            .xsmall()
+                            .label("-")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cfg.notify_grace_min =
+                                    this.cfg.notify_grace_min.saturating_sub(1).max(1);
+                                this.persist_and_sync();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(pal.text))
+                            .child(format!("{}m", self.cfg.notify_grace_min)),
+                    )
+                    .child(
+                        Button::new("grace-plus")
+                            .xsmall()
+                            .label("+")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cfg.notify_grace_min =
+                                    (this.cfg.notify_grace_min + 1).min(60);
+                                this.persist_and_sync();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("chk-notify")
+                            .checked(self.cfg.notify_before_switch)
+                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                this.cfg.notify_before_switch = *v;
+                                this.persist_and_sync();
+                                cx.notify();
+                            })),
+                    ),
             ))
             .child(self.setting_card(
                 pal,
                 IconName::Zap,
-                "Switch to dark mode when Energy Saver is enabled",
-                "Overrides light schedule while Windows Energy Saver is active",
+                self.tr("cond.saver.title"),
+                self.tr("cond.saver.desc"),
                 Checkbox::new("chk-saver")
                     .checked(self.cfg.dark_on_energy_saver)
                     .on_click(cx.listener(|this, v: &bool, _, cx| {
@@ -1487,13 +2180,13 @@ impl UmbraApp {
                     .pt(px(8.0))
                     .text_xs()
                     .text_color(rgb(pal.muted))
-                    .child("BATTERY POWERED DEVICES"),
+                    .child(self.tr("cond.section.battery")),
             )
             .child(self.setting_card(
                 pal,
                 IconName::Battery,
-                "Switch to dark mode when device is unplugged",
-                "Automatically switches to Dark mode on battery power",
+                self.tr("cond.battery.title"),
+                self.tr("cond.battery.desc"),
                 Checkbox::new("chk-battery")
                     .checked(self.cfg.dark_on_battery)
                     .on_click(cx.listener(|this, v: &bool, _, cx| {
@@ -1504,28 +2197,213 @@ impl UmbraApp {
             ))
     }
 
+    fn render_time_stepper(
+        &self,
+        prefix: &'static str,
+        icon: IconName,
+        label: &'static str,
+        value: String,
+        light: bool,
+        pal: &UiPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(Icon::new(icon).size(px(15.0)).text_color(rgb(pal.accent)))
+                    .child(div().text_sm().text_color(rgb(pal.text)).child(label)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        Button::new(SharedString::from(format!("{prefix}-mh")))
+                            .xsmall()
+                            .label("-1h")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if light {
+                                    Self::step_time(
+                                        &mut this.cfg.light_hour,
+                                        &mut this.cfg.light_minute,
+                                        -60,
+                                    );
+                                } else {
+                                    Self::step_time(
+                                        &mut this.cfg.dark_hour,
+                                        &mut this.cfg.dark_minute,
+                                        -60,
+                                    );
+                                }
+                                this.persist_and_sync();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("{prefix}-m15")))
+                            .xsmall()
+                            .label("-15m")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if light {
+                                    Self::step_time(
+                                        &mut this.cfg.light_hour,
+                                        &mut this.cfg.light_minute,
+                                        -15,
+                                    );
+                                } else {
+                                    Self::step_time(
+                                        &mut this.cfg.dark_hour,
+                                        &mut this.cfg.dark_minute,
+                                        -15,
+                                    );
+                                }
+                                this.persist_and_sync();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("{prefix}-m1")))
+                            .xsmall()
+                            .label("-1m")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if light {
+                                    Self::step_time(
+                                        &mut this.cfg.light_hour,
+                                        &mut this.cfg.light_minute,
+                                        -1,
+                                    );
+                                } else {
+                                    Self::step_time(
+                                        &mut this.cfg.dark_hour,
+                                        &mut this.cfg.dark_minute,
+                                        -1,
+                                    );
+                                }
+                                this.persist_and_sync();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(52.0))
+                            .text_center()
+                            .text_sm()
+                            .text_color(rgb(pal.text))
+                            .child(value),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("{prefix}-p1")))
+                            .xsmall()
+                            .label("+1m")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if light {
+                                    Self::step_time(
+                                        &mut this.cfg.light_hour,
+                                        &mut this.cfg.light_minute,
+                                        1,
+                                    );
+                                } else {
+                                    Self::step_time(
+                                        &mut this.cfg.dark_hour,
+                                        &mut this.cfg.dark_minute,
+                                        1,
+                                    );
+                                }
+                                this.persist_and_sync();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("{prefix}-p15")))
+                            .xsmall()
+                            .label("+15m")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if light {
+                                    Self::step_time(
+                                        &mut this.cfg.light_hour,
+                                        &mut this.cfg.light_minute,
+                                        15,
+                                    );
+                                } else {
+                                    Self::step_time(
+                                        &mut this.cfg.dark_hour,
+                                        &mut this.cfg.dark_minute,
+                                        15,
+                                    );
+                                }
+                                this.persist_and_sync();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("{prefix}-ph")))
+                            .xsmall()
+                            .label("+1h")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if light {
+                                    Self::step_time(
+                                        &mut this.cfg.light_hour,
+                                        &mut this.cfg.light_minute,
+                                        60,
+                                    );
+                                } else {
+                                    Self::step_time(
+                                        &mut this.cfg.dark_hour,
+                                        &mut this.cfg.dark_minute,
+                                        60,
+                                    );
+                                }
+                                this.persist_and_sync();
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
     fn render_schedule(&self, pal: &UiPalette, cx: &mut Context<Self>) -> impl IntoElement {
         let light_str = format!("{:02}:{:02}", self.cfg.light_hour, self.cfg.light_minute);
         let dark_str = format!("{:02}:{:02}", self.cfg.dark_hour, self.cfg.dark_minute);
-        let now_s = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now_s = Self::now_epoch_secs();
         let is_postponed = self.cfg.postponed_until_epoch > now_s;
-        let postpone_opts: Vec<(String, bool, Option<PathBuf>)> = POSTPONE_OPTIONS
+        let postpone_subtitle = if is_postponed {
+            let rem = self.cfg.postponed_until_epoch - now_s;
+            format!(
+                "{} — {} {}",
+                self.tr("sched.postpone.active"),
+                Self::format_countdown(rem),
+                self.tr("common.remaining")
+            )
+        } else {
+            self.tr("sched.postpone.inactive").to_string()
+        };
+        let force_opts: Vec<(String, bool, Option<PathBuf>)> = ForceMode::ALL
             .iter()
-            .map(|m| (format!("{m} min"), *m == self.cfg.postpone_minutes, None))
+            .map(|f| (self.tr(f.i18n_key()).to_string(), *f == self.cfg.force_mode, None))
             .collect();
+        let show_coords = self.cfg.schedule_mode == ScheduleMode::Coordinates;
 
         div()
             .flex()
             .flex_col()
             .gap(px(12.0))
+            .w_full()
+            .min_w_0()
             .child(self.setting_card(
                 pal,
                 IconName::Clock,
-                "Automatically switch themes",
-                "Run scheduled transitions in the background service",
+                self.tr("sched.auto.title"),
+                self.tr("sched.auto.desc"),
                 Switch::new("sw-auto-switch")
                     .checked(self.cfg.schedule_enabled)
                     .on_click(cx.listener(|this, v: &bool, _, cx| {
@@ -1534,11 +2412,31 @@ impl UmbraApp {
                         cx.notify();
                     })),
             ))
+            .child(self.setting_card(
+                pal,
+                IconName::SlidersHorizontal,
+                self.tr("sched.force.title"),
+                self.tr("sched.force.desc"),
+                Self::dropdown_select(
+                    "dd-force-mode",
+                    self.tr(self.cfg.force_mode.i18n_key()),
+                    force_opts,
+                    160.0,
+                    pal,
+                    cx,
+                    |this, idx, _| {
+                        this.cfg.force_mode = ForceMode::ALL[idx];
+                        this.persist_and_sync();
+                    },
+                ),
+            ))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
+                    .w_full()
+                    .min_w_0()
                     .p(px(14.0))
                     .rounded_lg()
                     .bg(rgb(pal.card_bg))
@@ -1548,10 +2446,10 @@ impl UmbraApp {
                         div()
                             .text_xs()
                             .text_color(rgb(pal.muted))
-                            .child("SWITCH MODE"),
+                            .child(self.tr("sched.section.mode")),
                     )
                     .children(
-                        config::ScheduleMode::ALL
+                        ScheduleMode::ALL
                             .into_iter()
                             .enumerate()
                             .map(|(i, m)| {
@@ -1601,139 +2499,361 @@ impl UmbraApp {
                                         div()
                                             .text_sm()
                                             .text_color(rgb(pal.text))
-                                            .child(m.label()),
+                                            .child(self.tr(m.i18n_key())),
                                     )
                             }),
                     )
                     .child(
                         div()
                             .flex()
-                            .items_center()
-                            .justify_between()
+                            .flex_col()
+                            .gap(px(8.0))
                             .pt(px(10.0))
                             .mt(px(4.0))
                             .border_t_1()
                             .border_color(rgb(pal.border))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        Icon::new(IconName::Sun)
-                                            .size(px(15.0))
-                                            .text_color(rgb(pal.accent)),
-                                    )
-                                    .child(div().text_sm().child("Light"))
-                                    .child(
-                                        Button::new("t-light-m")
-                                            .xsmall()
-                                            .label("-15m")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                Self::step_time(
-                                                    &mut this.cfg.light_hour,
-                                                    &mut this.cfg.light_minute,
-                                                    -15,
-                                                );
-                                                this.persist_and_sync();
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(div().text_sm().child(light_str))
-                                    .child(
-                                        Button::new("t-light-p")
-                                            .xsmall()
-                                            .label("+15m")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                Self::step_time(
-                                                    &mut this.cfg.light_hour,
-                                                    &mut this.cfg.light_minute,
-                                                    15,
-                                                );
-                                                this.persist_and_sync();
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        Icon::new(IconName::Moon)
-                                            .size(px(15.0))
-                                            .text_color(rgb(pal.accent)),
-                                    )
-                                    .child(div().text_sm().child("Dark"))
-                                    .child(
-                                        Button::new("t-dark-m")
-                                            .xsmall()
-                                            .label("-15m")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                Self::step_time(
-                                                    &mut this.cfg.dark_hour,
-                                                    &mut this.cfg.dark_minute,
-                                                    -15,
-                                                );
-                                                this.persist_and_sync();
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(div().text_sm().child(dark_str))
-                                    .child(
-                                        Button::new("t-dark-p")
-                                            .xsmall()
-                                            .label("+15m")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                Self::step_time(
-                                                    &mut this.cfg.dark_hour,
-                                                    &mut this.cfg.dark_minute,
-                                                    15,
-                                                );
-                                                this.persist_and_sync();
-                                                cx.notify();
-                                            })),
-                                    ),
-                            ),
+                            .child(self.render_time_stepper(
+                                "t-light",
+                                IconName::Sun,
+                                self.tr("common.light"),
+                                light_str,
+                                true,
+                                pal,
+                                cx,
+                            ))
+                            .child(self.render_time_stepper(
+                                "t-dark",
+                                IconName::Moon,
+                                self.tr("common.dark"),
+                                dark_str,
+                                false,
+                                pal,
+                                cx,
+                            )),
                     ),
             )
+            .when(show_coords, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .w_full()
+                        .min_w_0()
+                        .p(px(14.0))
+                        .rounded_lg()
+                        .bg(rgb(pal.card_bg))
+                        .border_1()
+                        .border_color(rgb(pal.border))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    Icon::new(IconName::MapPin)
+                                        .size(px(15.0))
+                                        .text_color(rgb(pal.accent)),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(rgb(pal.text))
+                                        .child(self.tr("sched.coords.title")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(pal.muted))
+                                        .child(self.tr("sched.coords.lat")),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            Button::new("lat-m1")
+                                                .xsmall()
+                                                .label("-1")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cfg.latitude =
+                                                        (this.cfg.latitude - 1.0).clamp(-90.0, 90.0);
+                                                    this.persist_and_sync();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("lat-m01")
+                                                .xsmall()
+                                                .label("-0.1")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cfg.latitude =
+                                                        (this.cfg.latitude - 0.1).clamp(-90.0, 90.0);
+                                                    this.persist_and_sync();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w(px(64.0))
+                                                .text_center()
+                                                .text_xs()
+                                                .text_color(rgb(pal.text))
+                                                .child(format!("{:.2}°", self.cfg.latitude)),
+                                        )
+                                        .child(
+                                            Button::new("lat-p01")
+                                                .xsmall()
+                                                .label("+0.1")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cfg.latitude =
+                                                        (this.cfg.latitude + 0.1).clamp(-90.0, 90.0);
+                                                    this.persist_and_sync();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("lat-p1")
+                                                .xsmall()
+                                                .label("+1")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cfg.latitude =
+                                                        (this.cfg.latitude + 1.0).clamp(-90.0, 90.0);
+                                                    this.persist_and_sync();
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(pal.muted))
+                                        .child(self.tr("sched.coords.lon")),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            Button::new("lon-m1")
+                                                .xsmall()
+                                                .label("-1")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cfg.longitude = (this.cfg.longitude - 1.0)
+                                                        .clamp(-180.0, 180.0);
+                                                    this.persist_and_sync();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("lon-m01")
+                                                .xsmall()
+                                                .label("-0.1")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cfg.longitude = (this.cfg.longitude - 0.1)
+                                                        .clamp(-180.0, 180.0);
+                                                    this.persist_and_sync();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w(px(64.0))
+                                                .text_center()
+                                                .text_xs()
+                                                .text_color(rgb(pal.text))
+                                                .child(format!("{:.2}°", self.cfg.longitude)),
+                                        )
+                                        .child(
+                                            Button::new("lon-p01")
+                                                .xsmall()
+                                                .label("+0.1")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cfg.longitude = (this.cfg.longitude + 0.1)
+                                                        .clamp(-180.0, 180.0);
+                                                    this.persist_and_sync();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("lon-p1")
+                                                .xsmall()
+                                                .label("+1")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cfg.longitude = (this.cfg.longitude + 1.0)
+                                                        .clamp(-180.0, 180.0);
+                                                    this.persist_and_sync();
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(pal.muted))
+                                        .child(self.tr("sched.coords.sunrise_off")),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            Button::new("sr-off-m")
+                                                .xsmall()
+                                                .label("-5m")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cfg.sunrise_offset_min =
+                                                        (this.cfg.sunrise_offset_min - 5)
+                                                            .clamp(-180, 180);
+                                                    this.persist_and_sync();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w(px(64.0))
+                                                .text_center()
+                                                .text_xs()
+                                                .text_color(rgb(pal.text))
+                                                .child(format!("{:+}m", self.cfg.sunrise_offset_min)),
+                                        )
+                                        .child(
+                                            Button::new("sr-off-p")
+                                                .xsmall()
+                                                .label("+5m")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cfg.sunrise_offset_min =
+                                                        (this.cfg.sunrise_offset_min + 5)
+                                                            .clamp(-180, 180);
+                                                    this.persist_and_sync();
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(pal.muted))
+                                        .child(self.tr("sched.coords.sunset_off")),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            Button::new("ss-off-m")
+                                                .xsmall()
+                                                .label("-5m")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cfg.sunset_offset_min =
+                                                        (this.cfg.sunset_offset_min - 5)
+                                                            .clamp(-180, 180);
+                                                    this.persist_and_sync();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w(px(64.0))
+                                                .text_center()
+                                                .text_xs()
+                                                .text_color(rgb(pal.text))
+                                                .child(format!("{:+}m", self.cfg.sunset_offset_min)),
+                                        )
+                                        .child(
+                                            Button::new("ss-off-p")
+                                                .xsmall()
+                                                .label("+5m")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cfg.sunset_offset_min =
+                                                        (this.cfg.sunset_offset_min + 5)
+                                                            .clamp(-180, 180);
+                                                    this.persist_and_sync();
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        ),
+                )
+            })
             .child(self.setting_card(
                 pal,
                 IconName::Pause,
-                "Postpone control",
-                if is_postponed {
-                    "Delay is currently active"
-                } else {
-                    "Temporarily delay the next scheduled switch"
-                },
+                self.tr("sched.postpone.title"),
+                postpone_subtitle,
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(Self::dropdown_select(
-                        "dd-postpone-dur",
-                        format!("{} min", self.cfg.postpone_minutes),
-                        postpone_opts,
-                        130.0,
-                        pal,
-                        cx,
-                        |this, idx, _| {
-                            this.cfg.postpone_minutes = POSTPONE_OPTIONS[idx];
-                            this.persist_and_sync();
-                        },
-                    ))
+                    .gap(px(6.0))
+                    .child(
+                        Button::new("postpone-m5")
+                            .xsmall()
+                            .label("-5m")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cfg.postpone_minutes =
+                                    this.cfg.postpone_minutes.saturating_sub(5).max(5);
+                                this.persist_and_sync();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(48.0))
+                            .text_center()
+                            .text_xs()
+                            .text_color(rgb(pal.text))
+                            .child(format!("{}m", self.cfg.postpone_minutes)),
+                    )
+                    .child(
+                        Button::new("postpone-p5")
+                            .xsmall()
+                            .label("+5m")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cfg.postpone_minutes =
+                                    (this.cfg.postpone_minutes + 5).min(240);
+                                this.persist_and_sync();
+                                cx.notify();
+                            })),
+                    )
                     .child(
                         Switch::new("sw-postpone")
                             .checked(is_postponed)
                             .on_click(cx.listener(|this, v: &bool, _, cx| {
                                 if *v {
-                                    let now = SystemTime::now()
-                                        .duration_since(UNIX_EPOCH)
-                                        .map(|d| d.as_secs())
-                                        .unwrap_or(0);
                                     this.cfg.postponed_until_epoch =
-                                        now + (this.cfg.postpone_minutes as u64) * 60;
+                                        Self::now_epoch_secs() + (this.cfg.postpone_minutes as u64) * 60;
                                 } else {
                                     this.cfg.postponed_until_epoch = 0;
                                 }
@@ -1765,6 +2885,8 @@ impl UmbraApp {
         let border = pal.border;
         let card_bg = pal.card_bg;
         let row_id = action.row_id();
+        let not_set = self.tr("common.not_set");
+        let label = self.tr(action.i18n_key());
 
         let mut right_items = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
 
@@ -1815,7 +2937,7 @@ impl UmbraApp {
                             cx,
                         );
                     }))
-                    .child("Not set"),
+                    .child(not_set),
             );
         } else {
             for (idx, binding) in bindings.iter().enumerate() {
@@ -1895,6 +3017,8 @@ impl UmbraApp {
             .justify_between()
             .gap(px(12.0))
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .px(px(14.0))
             .py(px(11.0))
             .bg(rgb(if hovered { hover_bg } else { card_bg }))
@@ -1911,28 +3035,62 @@ impl UmbraApp {
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    .child(Icon::new(action.icon()).size(px(16.0)).text_color(rgb(muted)))
-                    .child(div().text_sm().text_color(rgb(text_color)).child(action.label())),
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(
+                        Icon::new(action.icon())
+                            .size(px(16.0))
+                            .flex_shrink_0()
+                            .text_color(rgb(muted)),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(text_color))
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(label),
+                    ),
             )
             .child(right_items)
     }
 
     fn render_hotkeys(&self, pal: &UiPalette, cx: &mut Context<Self>) -> impl IntoElement {
         let hint = if self.recording_target.is_some() {
-            "Recording shortcut — press Esc to cancel, Backspace to clear. Windows key is captured safely."
+            self.tr("hk.hint.recording")
         } else {
-            "Hover a row to add (+) or clear (×) shortcuts. Click a shortcut to record a new key combination."
+            self.tr("hk.hint.idle")
         };
+
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .rounded_lg()
+            .overflow_hidden()
+            .border_1()
+            .border_color(rgb(pal.border))
+            .bg(rgb(pal.card_bg));
+
+        for (i, action) in HotkeyAction::ALL.into_iter().enumerate() {
+            if i > 0 {
+                list = list.child(div().w_full().h(px(1.0)).bg(rgb(pal.border)));
+            }
+            list = list.child(self.render_hotkey_row(action, pal, cx));
+        }
 
         div()
             .flex()
             .flex_col()
             .gap(px(12.0))
+            .w_full()
+            .min_w_0()
             .child(self.setting_card(
                 pal,
                 IconName::Keyboard,
-                "Enable global hotkeys",
-                "Disabled by default until you assign shortcuts",
+                self.tr("hk.enable.title"),
+                self.tr("hk.enable.desc"),
                 Switch::new("sw-hotkeys")
                     .checked(self.cfg.hotkey_enabled)
                     .on_click(cx.listener(|this, v: &bool, _, cx| {
@@ -1941,22 +3099,19 @@ impl UmbraApp {
                         cx.notify();
                     })),
             ))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .rounded_lg()
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(rgb(pal.border))
-                    .bg(rgb(pal.card_bg))
-                    .child(self.render_hotkey_row(HotkeyAction::Toggle, pal, cx))
-                    .child(div().w_full().h(px(1.0)).bg(rgb(pal.border)))
-                    .child(self.render_hotkey_row(HotkeyAction::ForceLight, pal, cx))
-                    .child(div().w_full().h(px(1.0)).bg(rgb(pal.border)))
-                    .child(self.render_hotkey_row(HotkeyAction::ForceDark, pal, cx)),
-            )
+            .when(!self.daemon_status.hotkey_conflicts.is_empty(), |d| {
+                d.child(self.render_banner(
+                    pal,
+                    pal.warn,
+                    format!(
+                        "{} ({})",
+                        self.tr("hk.conflict.title"),
+                        self.daemon_status.hotkey_conflicts.len()
+                    ),
+                    &self.daemon_status.hotkey_conflicts,
+                ))
+            })
+            .child(list)
             .child(div().text_xs().text_color(rgb(pal.muted)).child(hint))
     }
 
@@ -1965,25 +3120,61 @@ impl UmbraApp {
             .flex()
             .flex_col()
             .gap(px(12.0))
+            .w_full()
+            .min_w_0()
             .child(self.setting_card(
                 pal,
                 IconName::Terminal,
-                "Run custom scripts on theme switch",
-                "Executes user commands silently on Light/Dark transitions",
-                Switch::new("sw-scripts")
-                    .checked(self.cfg.scripts_enabled)
-                    .on_click(cx.listener(|this, v: &bool, _, cx| {
-                        this.cfg.scripts_enabled = *v;
-                        this.persist_and_sync();
-                        cx.notify();
-                    })),
+                self.tr("scripts.enable.title"),
+                self.tr("scripts.enable.desc"),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        Button::new("btn-add-script")
+                            .small()
+                            .primary()
+                            .icon(Icon::new(IconName::Plus))
+                            .label(self.tr("scripts.add"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cfg.scripts.push(CustomScript::default());
+                                this.persist_and_sync();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Switch::new("sw-scripts")
+                            .checked(self.cfg.scripts_enabled)
+                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                this.cfg.scripts_enabled = *v;
+                                this.persist_and_sync();
+                                cx.notify();
+                            })),
+                    ),
             ))
+            .when(!self.daemon_status.last_script_errors.is_empty(), |d| {
+                d.child(self.render_banner(
+                    pal,
+                    pal.danger,
+                    format!(
+                        "{} ({})",
+                        self.tr("scripts.errors.title"),
+                        self.daemon_status.last_script_errors.len()
+                    ),
+                    &self.daemon_status.last_script_errors,
+                ))
+            })
             .when(self.cfg.scripts.is_empty(), |d| {
                 d.child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap(px(12.0))
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
                         .p(px(16.0))
                         .rounded_lg()
                         .bg(rgb(pal.card_bg))
@@ -1993,12 +3184,14 @@ impl UmbraApp {
                             div()
                                 .text_xs()
                                 .text_color(rgb(pal.muted))
-                                .child("No scripts configured. Add [[scripts]] entries in config.toml."),
+                                .min_w_0()
+                                .overflow_hidden()
+                                .child(self.tr("scripts.empty")),
                         )
                         .child(
                             Button::new("btn-scripts-cfg")
                                 .small()
-                                .label("Open Folder")
+                                .label(self.tr("common.open_folder"))
                                 .on_click(|_, _, _| ipc::open_config_folder()),
                         ),
                 )
@@ -2006,19 +3199,28 @@ impl UmbraApp {
             .children(self.cfg.scripts.iter().enumerate().map(|(i, s)| {
                 let enabled = s.enabled;
                 let name = truncate_text_end(&s.name, 42);
-                let dir_display = truncate_path_left(&s.working_directory, 42);
-                let desc = if s.working_directory.is_empty() {
-                    s.command.clone()
+                let cmd_display = if s.command.trim().is_empty() {
+                    self.tr("scripts.no_cmd").to_string()
                 } else {
-                    format!("{} ({})", s.command, dir_display)
+                    truncate_path_left(&s.command, 46)
                 };
+                let dir_display = if s.working_directory.trim().is_empty() {
+                    String::new()
+                } else {
+                    truncate_path_left(&s.working_directory, 42)
+                };
+                let timeout = s.timeout_secs;
+                let allowed = s.allowed_sources.clone();
+                let all_sources_active = allowed.is_empty();
+                let script_clone = s.clone();
+
                 div()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
+                    .flex_col()
+                    .gap(px(10.0))
                     .w_full()
                     .min_w_0()
+                    .overflow_hidden()
                     .p(px(12.0))
                     .rounded_lg()
                     .bg(rgb(pal.card_bg))
@@ -2027,65 +3229,274 @@ impl UmbraApp {
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .flex_1()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .w_full()
                             .min_w_0()
-                            .overflow_hidden()
                             .child(
                                 div()
-                                    .text_sm()
-                                    .text_color(rgb(pal.text))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .flex_1()
+                                    .min_w_0()
                                     .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .child(name),
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(rgb(pal.text))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(name),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(pal.muted))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(cmd_display),
+                                    )
+                                    .when(!dir_display.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(pal.muted))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .child(dir_display),
+                                        )
+                                    }),
                             )
+                            .child(
+                                Switch::new(("sw-script-item", i))
+                                    .checked(enabled)
+                                    .on_click(cx.listener(move |this, v: &bool, _, cx| {
+                                        if let Some(item) = this.cfg.scripts.get_mut(i) {
+                                            item.enabled = *v;
+                                        }
+                                        this.persist_and_sync();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(rgb(pal.muted))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .child(desc),
-                            ),
+                                    .child(self.tr("scripts.sources")),
+                            )
+                            .children(SwitchSource::ALL.into_iter().enumerate().map(|(si, src)| {
+                                let is_on = allowed.contains(&src);
+                                div()
+                                    .id(SharedString::from(format!("scr-src-{i}-{si}")))
+                                    .px(px(7.0))
+                                    .py(px(3.0))
+                                    .rounded_md()
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .bg(rgb(if is_on {
+                                        pal.accent
+                                    } else {
+                                        pal.surface_alt
+                                    }))
+                                    .border_1()
+                                    .border_color(rgb(if is_on {
+                                        pal.accent
+                                    } else {
+                                        pal.border
+                                    }))
+                                    .text_color(rgb(if is_on {
+                                        pal.accent_fg
+                                    } else {
+                                        pal.text
+                                    }))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(item) = this.cfg.scripts.get_mut(i) {
+                                            if let Some(pos) =
+                                                item.allowed_sources.iter().position(|x| *x == src)
+                                            {
+                                                item.allowed_sources.remove(pos);
+                                            } else {
+                                                item.allowed_sources.push(src);
+                                            }
+                                        }
+                                        this.persist_and_sync();
+                                        cx.notify();
+                                    }))
+                                    .child(self.tr(src.i18n_key()))
+                            }))
+                            .when(all_sources_active, |d| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(pal.muted))
+                                        .child(format!("({})", self.tr("scripts.sources.all"))),
+                                )
+                            }),
                     )
                     .child(
-                        Switch::new(("sw-script-item", i))
-                            .checked(enabled)
-                            .on_click(cx.listener(move |this, v: &bool, _, cx| {
-                                if let Some(item) = this.cfg.scripts.get_mut(i) {
-                                    item.enabled = *v;
-                                }
-                                this.persist_and_sync();
-                                cx.notify();
-                            })),
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        Button::new(("scr-cmd", i))
+                                            .xsmall()
+                                            .icon(Icon::new(IconName::FileCode))
+                                            .label(self.tr("scripts.pick_cmd"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.pick_script_command(i);
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("scr-dir", i))
+                                            .xsmall()
+                                            .icon(Icon::new(IconName::FolderOpen))
+                                            .label(self.tr("scripts.pick_dir"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.pick_script_folder(i);
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("scr-test", i))
+                                            .xsmall()
+                                            .icon(Icon::new(IconName::Play))
+                                            .label(self.tr("scripts.test_run"))
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                ipc::run_script_test(
+                                                    &script_clone,
+                                                    this.mode == ThemeMode::Light,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("scr-del", i))
+                                            .xsmall()
+                                            .icon(Icon::new(IconName::Trash))
+                                            .label(self.tr("common.delete"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if i < this.cfg.scripts.len() {
+                                                    this.cfg.scripts.remove(i);
+                                                    this.persist_and_sync();
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(pal.muted))
+                                            .child(self.tr("scripts.timeout")),
+                                    )
+                                    .child(
+                                        Button::new(("scr-to-m", i))
+                                            .xsmall()
+                                            .label("-5")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(item) = this.cfg.scripts.get_mut(i) {
+                                                    item.timeout_secs =
+                                                        item.timeout_secs.saturating_sub(5).max(5);
+                                                }
+                                                this.persist_and_sync();
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w(px(34.0))
+                                            .text_center()
+                                            .text_xs()
+                                            .text_color(rgb(pal.text))
+                                            .child(format!("{timeout}s")),
+                                    )
+                                    .child(
+                                        Button::new(("scr-to-p", i))
+                                            .xsmall()
+                                            .label("+5")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(item) = this.cfg.scripts.get_mut(i) {
+                                                    item.timeout_secs =
+                                                        (item.timeout_secs + 5).min(300);
+                                                }
+                                                this.persist_and_sync();
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
                     )
             }))
     }
 
     fn render_about(&self, pal: &UiPalette, cx: &mut Context<Self>) -> impl IntoElement {
         let (dot_color, status_label) = if self.cfg.paused {
-            (pal.warn, "Background Service Paused")
+            (pal.warn, self.tr("about.status.paused"))
         } else if self.service_running {
-            (pal.ok, "Background Service Active")
+            (pal.ok, self.tr("about.status.active"))
         } else {
-            (pal.danger, "Background Service Stopped")
+            (pal.danger, self.tr("about.status.stopped"))
         };
 
         let ram_text = match (self.service_running, self.service_ram_mb) {
-            (true, Some(mb)) => format!("Estimated memory usage: ~{mb:.1} MB RAM"),
-            _ => String::from("Estimated memory usage: 0.0 MB RAM"),
+            (true, Some(mb)) => format!("{} ~{mb:.1} MB RAM", self.tr("about.ram_prefix")),
+            _ => format!("{} 0.0 MB RAM", self.tr("about.ram_prefix")),
+        };
+
+        let version_label = if self.daemon_status.version.trim().is_empty() {
+            format!("v{}", env!("CARGO_PKG_VERSION"))
+        } else {
+            let v = self.daemon_status.version.trim();
+            if v.starts_with('v') {
+                v.to_string()
+            } else {
+                format!("v{v}")
+            }
+        };
+
+        let last_source_label = if self.daemon_status.last_switch_source.trim().is_empty() {
+            self.tr("about.last_source.none").to_string()
+        } else {
+            truncate_text_end(self.daemon_status.last_switch_source.trim(), 32)
         };
 
         div()
             .flex()
             .flex_col()
             .gap(px(12.0))
+            .w_full()
+            .min_w_0()
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(12.0))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .p(px(16.0))
                     .rounded_lg()
                     .bg(rgb(pal.card_bg))
@@ -2096,22 +3507,35 @@ impl UmbraApp {
                             .flex()
                             .items_center()
                             .gap(px(12.0))
-                            .child(div().size(px(10.0)).rounded_full().bg(rgb(dot_color)))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .size(px(10.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(rgb(dot_color)),
+                            )
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.0))
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .child(
                                         div()
                                             .text_sm()
                                             .text_color(rgb(pal.text))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
                                             .child(status_label),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(rgb(pal.muted))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
                                             .child(ram_text),
                                     ),
                             ),
@@ -2121,6 +3545,7 @@ impl UmbraApp {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
+                            .flex_shrink_0()
                             .child(
                                 Button::new("btn-pause-resume")
                                     .small()
@@ -2130,7 +3555,11 @@ impl UmbraApp {
                                     } else {
                                         IconName::Pause
                                     }))
-                                    .label(if self.cfg.paused { "Resume" } else { "Pause" })
+                                    .label(if self.cfg.paused {
+                                        self.tr("about.resume")
+                                    } else {
+                                        self.tr("about.pause")
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.cfg.paused = !this.cfg.paused;
                                         this.persist_and_sync();
@@ -2141,7 +3570,7 @@ impl UmbraApp {
                                 Button::new("btn-restart-service")
                                     .small()
                                     .icon(Icon::new(IconName::RefreshCw))
-                                    .label("Restart")
+                                    .label(self.tr("about.restart"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.cfg.paused = false;
                                         ipc::send_ipc("UMBRA_QUIT");
@@ -2157,23 +3586,65 @@ impl UmbraApp {
             )
             .child(self.setting_card(
                 pal,
+                IconName::Clock,
+                self.tr("about.last_source.title"),
+                self.tr("about.last_source.desc"),
+                div()
+                    .text_xs()
+                    .text_color(rgb(pal.text))
+                    .child(last_source_label),
+            ))
+            .child(self.setting_card(
+                pal,
                 IconName::Info,
-                "Architecture & Stack",
-                "Rust + GPUI 0.3 + GPUI Component + Win32 Background Service",
-                div().text_xs().text_color(rgb(pal.muted)).child("v0.4.0"),
+                self.tr("about.arch.title"),
+                self.tr("about.arch.desc"),
+                div()
+                    .text_xs()
+                    .text_color(rgb(pal.muted))
+                    .child(version_label),
             ))
     }
 
     fn render_settings(&self, pal: &UiPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang_opts: Vec<(String, bool, Option<PathBuf>)> = LANGUAGES
+            .iter()
+            .map(|(code, label)| ((*label).to_string(), self.cfg.language == *code, None))
+            .collect();
+        let diag_desc = self
+            .diag_notice
+            .clone()
+            .unwrap_or_else(|| self.tr("set.diag.desc").to_string());
+
         div()
             .flex()
             .flex_col()
             .gap(px(12.0))
+            .w_full()
+            .min_w_0()
+            .child(self.setting_card(
+                pal,
+                IconName::Languages,
+                self.tr("set.lang.title"),
+                self.tr("set.lang.desc"),
+                Self::dropdown_select(
+                    "dd-language",
+                    language_label(&self.cfg.language),
+                    lang_opts,
+                    160.0,
+                    pal,
+                    cx,
+                    |this, idx, _| {
+                        this.cfg.language = LANGUAGES[idx].0.to_string();
+                        this.persist_and_sync();
+                    },
+                ),
+            ))
             .child(self.setting_card(
                 pal,
                 IconName::Play,
-                "Start background service with Windows",
-                "Launches automatically when you sign in to Windows",
+                self.tr("set.autostart.title"),
+                self.tr("set.autostart.desc"),
                 Switch::new("sw-autostart")
                     .checked(self.cfg.autostart)
                     .on_click(cx.listener(|this, v: &bool, _, cx| {
@@ -2185,8 +3656,8 @@ impl UmbraApp {
             .child(self.setting_card(
                 pal,
                 IconName::Layers,
-                "Show taskbar tray icon",
-                "Optional background indicator (disabled by default)",
+                self.tr("set.tray.title"),
+                self.tr("set.tray.desc"),
                 Switch::new("sw-tray")
                     .checked(self.cfg.show_tray_icon)
                     .on_click(cx.listener(|this, v: &bool, _, cx| {
@@ -2197,13 +3668,91 @@ impl UmbraApp {
             ))
             .child(self.setting_card(
                 pal,
+                IconName::Bug,
+                self.tr("set.log.title"),
+                self.tr("set.log.desc"),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        Button::new("btn-open-log")
+                            .small()
+                            .icon(Icon::new(IconName::FileText))
+                            .label(self.tr("set.log.open"))
+                            .on_click(|_, _, _| ipc::open_file_location(&log_path())),
+                    )
+                    .child(
+                        Switch::new("sw-logging")
+                            .checked(self.cfg.logging_enabled)
+                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                this.cfg.logging_enabled = *v;
+                                this.persist_and_sync();
+                                cx.notify();
+                            })),
+                    ),
+            ))
+            .child(self.setting_card(
+                pal,
+                IconName::Download,
+                self.tr("set.diag.title"),
+                diag_desc,
+                Button::new("btn-export-diag")
+                    .small()
+                    .icon(Icon::new(IconName::Download))
+                    .label(self.tr("set.diag.export"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let status = load_daemon_status();
+                        this.daemon_status = status.clone();
+                        match export_anonymized_diagnostics(&this.cfg, &status) {
+                            Ok(path) => {
+                                this.diag_notice =
+                                    Some(this.tr("set.diag.exported").to_string());
+                                ipc::open_file_location(&path);
+                            }
+                            Err(err) => {
+                                this.diag_notice = Some(truncate_text_end(&err, 64));
+                            }
+                        }
+                        cx.notify();
+                    })),
+            ))
+            .child(self.setting_card(
+                pal,
                 IconName::FolderOpen,
-                "Configuration file",
-                "Stored in %APPDATA%\\Umbra\\config.toml",
+                self.tr("set.cfg.title"),
+                self.tr("set.cfg.desc"),
                 Button::new("btn-open-cfg")
                     .small()
-                    .label("Open Folder")
+                    .label(self.tr("common.open_folder"))
                     .on_click(|_, _, _| ipc::open_config_folder()),
+            ))
+            .child(self.setting_card(
+                pal,
+                IconName::ExternalLink,
+                self.tr("set.update.title"),
+                self.tr("set.update.desc"),
+                Button::new("btn-check-updates")
+                    .small()
+                    .icon(Icon::new(IconName::ExternalLink))
+                    .label(self.tr("set.update.btn"))
+                    .on_click(|_, _, _| ipc::open_url(RELEASES_URL)),
+            ))
+            .child(self.setting_card(
+                pal,
+                IconName::RotateCcw,
+                self.tr("set.reset.title"),
+                self.tr("set.reset.desc"),
+                Button::new("btn-reset-cfg")
+                    .small()
+                    .icon(Icon::new(IconName::RotateCcw))
+                    .label(self.tr("set.reset.btn"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.cfg = Config::default();
+                        this.diag_notice = None;
+                        this.persist_and_sync();
+                        cx.notify();
+                    })),
             ))
     }
 
@@ -2311,13 +3860,13 @@ impl Render for UmbraApp {
 
         let pal = UiPalette::resolve(self.mode);
         let page_title = match self.page {
-            NavPage::Personalization => "Personalization",
-            NavPage::Conditions => "Conditions",
-            NavPage::Schedule => "Schedule",
-            NavPage::Hotkeys => "Hotkeys",
-            NavPage::Scripts => "Scripts",
-            NavPage::About => "About",
-            NavPage::Settings => "Settings",
+            NavPage::Personalization => self.tr("nav.personalization"),
+            NavPage::Conditions => self.tr("nav.conditions"),
+            NavPage::Schedule => self.tr("nav.schedule"),
+            NavPage::Hotkeys => self.tr("nav.hotkeys"),
+            NavPage::Scripts => self.tr("nav.scripts"),
+            NavPage::About => self.tr("nav.about"),
+            NavPage::Settings => self.tr("nav.settings"),
         };
         let header_props = HeaderProps {
             title: page_title.to_string(),
@@ -2424,7 +3973,11 @@ fn main() {
                 ..TitleBar::window_options()
             };
             cx.open_window(options, |window, cx| {
-                let view = cx.new(|cx| UmbraApp::new(cx));
+                let view = cx.new(|cx| {
+                    let app = UmbraApp::new(cx);
+                    app.start_live_ticker(cx);
+                    app
+                });
                 cx.new(|cx| Root::new(view, window, cx))
             })
             .detach_and_log_err(cx);
