@@ -1,0 +1,174 @@
+use crate::config::to_wide;
+use std::env;
+use std::ffi::c_void;
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::Command;
+use std::ptr::null;
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, PostMessageW, RegisterWindowMessageW,
+};
+
+const WINDOW_CLASS: &str = "UmbraDaemonWindowClass";
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+#[repr(C)]
+struct ProcessMemoryCountersEx {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+    private_usage: usize,
+}
+
+unsafe extern "system" {
+    fn GetWindowThreadProcessId(hwnd: HWND, lpdw_process_id: *mut u32) -> u32;
+    fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> *mut c_void;
+    fn CloseHandle(h_object: *mut c_void) -> i32;
+    fn K32GetProcessMemoryInfo(
+        process: *mut c_void,
+        ppsmem_counters: *mut ProcessMemoryCountersEx,
+        cb: u32,
+    ) -> i32;
+}
+
+fn daemon_hwnd() -> HWND {
+    let cls = to_wide(WINDOW_CLASS);
+    unsafe { FindWindowW(cls.as_ptr(), null()) }
+}
+
+pub fn is_daemon_running() -> bool {
+    !daemon_hwnd().is_null()
+}
+
+pub fn daemon_ram_mb() -> Option<f64> {
+    let hwnd = daemon_hwnd();
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    if pid == 0 {
+        return None;
+    }
+    let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if proc_handle.is_null() {
+        return None;
+    }
+    let mut counters: ProcessMemoryCountersEx = unsafe { std::mem::zeroed() };
+    counters.cb = std::mem::size_of::<ProcessMemoryCountersEx>() as u32;
+    let ok = unsafe { K32GetProcessMemoryInfo(proc_handle, &mut counters, counters.cb) };
+    unsafe {
+        CloseHandle(proc_handle);
+    }
+    if ok != 0 {
+        let bytes = if counters.private_usage > 0 {
+            counters.private_usage
+        } else {
+            counters.working_set_size
+        };
+        Some(bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        None
+    }
+}
+
+pub fn locate_daemon_exe() -> Option<PathBuf> {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("umbra-daemon.exe");
+            if sibling.exists() {
+                return Some(sibling);
+            }
+            if let Some(root) = dir.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+                let rel = root
+                    .join("umbra-daemon")
+                    .join("target")
+                    .join("release")
+                    .join("umbra-daemon.exe");
+                if rel.exists() {
+                    return Some(rel);
+                }
+            }
+        }
+    }
+    let installed = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|p| p.join("Programs").join("Umbra").join("umbra-daemon.exe"));
+    if let Some(p) = installed {
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let fallback = PathBuf::from(
+        r"C:\Users\tkdgi\Workspace\projects\umbra\umbra-daemon\target\release\umbra-daemon.exe",
+    );
+    if fallback.exists() {
+        Some(fallback)
+    } else {
+        None
+    }
+}
+
+pub fn start_daemon() -> bool {
+    if is_daemon_running() {
+        return true;
+    }
+    if let Some(exe) = locate_daemon_exe() {
+        return Command::new(exe)
+            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+            .spawn()
+            .is_ok();
+    }
+    false
+}
+
+pub fn send_ipc(msg_name: &str) -> bool {
+    let hwnd = daemon_hwnd();
+    if hwnd.is_null() {
+        return false;
+    }
+    let msg = unsafe { RegisterWindowMessageW(to_wide(msg_name).as_ptr()) };
+    if msg == 0 {
+        return false;
+    }
+    unsafe { PostMessageW(hwnd, msg, 0, 0) != 0 }
+}
+
+pub fn reload_daemon_if_running() -> bool {
+    send_ipc("UMBRA_RELOAD_CONFIG")
+}
+
+pub fn trigger_mode(light: bool) {
+    let msg = if light {
+        "UMBRA_APPLY_LIGHT"
+    } else {
+        "UMBRA_APPLY_DARK"
+    };
+    if !send_ipc(msg) {
+        if let Some(exe) = locate_daemon_exe() {
+            let arg = if light { "--light" } else { "--dark" };
+            let _ = Command::new(exe)
+                .arg(arg)
+                .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+                .spawn();
+        }
+    }
+}
+
+pub fn open_config_folder() {
+    if let Some(dir) = crate::config::config_path().parent() {
+        let _ = Command::new("explorer.exe").arg(dir).spawn();
+    }
+}

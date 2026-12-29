@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="ring3" x1="10%" y1="10%" x2="90%" y2="90%">
+      <stop offset="0%" stop-color="#FFF0A8"/>
+      <stop offset="45%" stop-color="#FFB627"/>
+      <stop offset="100%" stop-color="#D96808"/>
+    </linearGradient>
+    <linearGradient id="core3" x1="18%" y1="18%" x2="86%" y2="88%">
+      <stop offset="0%" stop-color="#252E58"/>
+      <stop offset="55%" stop-color="#131830"/>
+      <stop offset="100%" stop-color="#080A14"/>
+    </linearGradient>
+    <filter id="drop3" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="6" stdDeviation="7" flood-color="#000000" flood-opacity="0.25"/>
+    </filter>
+    <filter id="coreShadow3" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="-4" dy="-4" stdDeviation="5" flood-color="#04060E" flood-opacity="0.38"/>
+    </filter>
+  </defs>
+  <g filter="url(#drop3)">
+    <circle cx="128" cy="128" r="102" fill="url(#ring3)"/>
+    <circle cx="138" cy="138" r="82" fill="url(#core3)" filter="url(#coreShadow3)"/>
+    <circle cx="138" cy="138" r="76" fill="none" stroke="#3B4780" stroke-opacity="0.28" stroke-width="2"/>
+  </g>
+</svg>

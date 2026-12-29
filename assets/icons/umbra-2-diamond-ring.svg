@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="corona2" x1="12%" y1="12%" x2="88%" y2="88%">
+      <stop offset="0%" stop-color="#FFF2B2"/>
+      <stop offset="45%" stop-color="#FFB830"/>
+      <stop offset="100%" stop-color="#E06D06"/>
+    </linearGradient>
+    <linearGradient id="umbra2" x1="20%" y1="15%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#242C54"/>
+      <stop offset="55%" stop-color="#13172D"/>
+      <stop offset="100%" stop-color="#090B16"/>
+    </linearGradient>
+    <radialGradient id="flare2" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="45%" stop-color="#FFE082"/>
+      <stop offset="100%" stop-color="#FFB830" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="drop2" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="6" stdDeviation="7" flood-color="#000000" flood-opacity="0.26"/>
+    </filter>
+  </defs>
+  <g filter="url(#drop2)">
+    <circle cx="128" cy="128" r="96" fill="url(#corona2)"/>
+    <circle cx="136" cy="136" r="82" fill="url(#umbra2)"/>
+    <circle cx="68" cy="68" r="34" fill="url(#flare2)"/>
+    <path d="M 68 28 Q 71 65 108 68 Q 71 71 68 108 Q 65 71 28 68 Q 65 65 68 28 Z" fill="#FFFDF5"/>
+  </g>
+</svg>

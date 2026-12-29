@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="day" x1="15%" y1="12%" x2="85%" y2="88%">
+      <stop offset="0%" stop-color="#FFE08A"/>
+      <stop offset="50%" stop-color="#F97316"/>
+      <stop offset="100%" stop-color="#C2410C"/>
+    </linearGradient>
+    <linearGradient id="night" x1="25%" y1="15%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#2A2A32"/>
+      <stop offset="55%" stop-color="#16161B"/>
+      <stop offset="100%" stop-color="#09090C"/>
+    </linearGradient>
+    <filter id="drop" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="6" stdDeviation="7" flood-color="#000000" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+  <g filter="url(#drop)">
+    <circle cx="116" cy="116" r="92" fill="url(#day)"/>
+    <circle cx="144" cy="144" r="84" fill="url(#night)"/>
+  </g>
+</svg>

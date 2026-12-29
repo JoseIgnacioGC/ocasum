@@ -1,0 +1,14 @@
+- Do not write readme files unless explicitly requested.
+- Do not write comments unless explicitly requested.
+- When adding dependencies to any project, NEVER modify configuration files (consider them read-only) such as: `Cargo.toml`, `package.json`, `go.mod`, `pom.xml`, etc. Instead, suggest the respective terminal command to always include the most current version of the dependency (e.g., `cargo add <crate>`, `pnpm add <pkg>`).
+- In languages like python and typescript with optional typing, always prefer generating new code with standard strict typing notations, unless explicitly requested or the existing codebase does not use strict typing. Forbid `any` / `Any`: use `unknown` / `object` narrowed with type guards or schema validation (e.g., Zod, Pydantic), explicit unions/records (`Record<string, unknown>`, `dict[str, object]`), or generics (`<T>`, `TypeVar`) instead.
+- Commit messages must follow the Conventional Commits specification and be concise, single-line only without extended body descriptions, unless requested otherwise.
+- Use better and modern tools like pnpm (instead of npm), uv (instead of pip), `rg`, `fd`, and `just` when they do not conflict with existing setup.
+- Sparkle-style icons (`Sparkles`, star clusters, magic wands, or similar AI-cliché glyphs) are prohibited in UIs and assets; always pick coherent semantic alternatives that accurately represent the feature or state.
+- All Umbra UI text, labels, and identifiers must be in English.
+- Refer to `umbra-daemon` in UI copy as "Background Service" (never "daemon") and show its status only in the About view.
+- Do not add section subtitles underneath page headers or bottom tray-status footers.
+- Keep `hot-ui` compatibility in `umbra-ui/src/hot_views.rs`: pass `gpui::Hsla` props directly and never call `rgb()` inside `#[hot_ui::hot_ui]` functions.
+- Truncate user-supplied long paths from the left so the filename and extension remain visible, and guard cards with `min_w_0` and `overflow_hidden`.
+- Prefer `just` recipes at the repository root (`just ui`, `just build`, `just deploy`, `just start`, `just stop`) for development and deployment.
+- Design tokens (colors, spacing, radii, typography, iconography, and brand mark geometry) are defined in `DESIGN_TOKENS.md` at the repository root (`C:\Users\tkdgi\Workspace\projects\umbra\DESIGN_TOKENS.md`) and implemented in `umbra-ui/src/palettes.rs`. Keep both synchronized when changing visual styles.

@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="day4" x1="12%" y1="12%" x2="88%" y2="88%">
+      <stop offset="0%" stop-color="#FFF2B2"/>
+      <stop offset="50%" stop-color="#FFB830"/>
+      <stop offset="100%" stop-color="#E06D06"/>
+    </linearGradient>
+    <linearGradient id="penumbra4" x1="15%" y1="15%" x2="88%" y2="88%">
+      <stop offset="0%" stop-color="#5B4D8A"/>
+      <stop offset="55%" stop-color="#313466"/>
+      <stop offset="100%" stop-color="#1E2348"/>
+    </linearGradient>
+    <linearGradient id="umbra4" x1="20%" y1="15%" x2="88%" y2="90%">
+      <stop offset="0%" stop-color="#1B2244"/>
+      <stop offset="60%" stop-color="#0F1328"/>
+      <stop offset="100%" stop-color="#070912"/>
+    </linearGradient>
+    <clipPath id="outer4">
+      <circle cx="128" cy="128" r="102"/>
+    </clipPath>
+    <filter id="drop4" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="6" stdDeviation="7" flood-color="#000000" flood-opacity="0.25"/>
+    </filter>
+    <filter id="layerShadow4" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="-4" dy="-3" stdDeviation="5" flood-color="#050712" flood-opacity="0.34"/>
+    </filter>
+  </defs>
+  <g filter="url(#drop4)">
+    <g clip-path="url(#outer4)">
+      <circle cx="128" cy="128" r="102" fill="url(#day4)"/>
+      <circle cx="156" cy="152" r="98" fill="url(#penumbra4)" filter="url(#layerShadow4)"/>
+      <circle cx="182" cy="176" r="88" fill="url(#umbra4)" filter="url(#layerShadow4)"/>
+    </g>
+  </g>
+</svg>
