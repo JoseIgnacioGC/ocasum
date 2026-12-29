@@ -25,7 +25,7 @@ use config::{
 };
 use cursor_preview::{cursor_arrow_preview, cursor_strip_preview};
 use gpui::{
-    App, Bounds, Context, ElementId, Entity, MouseDownEvent, MouseMoveEvent, ObjectFit,
+    App, Bounds, Context, ElementId, Entity, Focusable, MouseDownEvent, MouseMoveEvent, ObjectFit,
     SharedString, Subscription, Window, WindowBounds, WindowControlArea, WindowOptions, div, img,
     linear_color_stop, linear_gradient, prelude::*, px, rgb, size,
 };
@@ -327,6 +327,28 @@ struct NumericInputs {
     script_timeouts: Vec<Entity<InputState>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditField {
+    LightHour,
+    LightMinute,
+    DarkHour,
+    DarkMinute,
+    PostponeHours,
+    PostponeMinutes,
+    IdleMin,
+    NotifyGraceMin,
+    TaskbarDelayMs,
+    GpuThreshold,
+    GpuSampleSecs,
+    AlsLux,
+    AcResumeDelay,
+    SunriseOffset,
+    SunsetOffset,
+    Latitude,
+    Longitude,
+    ScriptTimeout(usize),
+}
+
 struct OcasumApp {
     cfg: Config,
     mode: ThemeMode,
@@ -345,6 +367,7 @@ struct OcasumApp {
     diag_notice: Option<String>,
     update_status: UpdateStatus,
     update_rx: Option<Receiver<UpdateEvent>>,
+    editing_field: Option<EditField>,
     inputs: NumericInputs,
     _input_subs: Vec<Subscription>,
     _script_subs: Vec<Subscription>,
@@ -432,6 +455,7 @@ fn bind_u32_field(
                 setter(&mut this.cfg, val);
                 this.persist_and_sync();
             }
+            this.editing_field = None;
             cx.notify();
         }
         InputEvent::Focus => {}
@@ -473,6 +497,7 @@ fn bind_i32_field(
                 setter(&mut this.cfg, val);
                 this.persist_and_sync();
             }
+            this.editing_field = None;
             cx.notify();
         }
         InputEvent::Focus => {}
@@ -514,6 +539,7 @@ fn bind_f64_field(
             }
             setter(&mut this.cfg, val);
             this.persist_and_sync();
+            this.editing_field = None;
             cx.notify();
         }
         InputEvent::Focus => {}
@@ -839,6 +865,7 @@ impl OcasumApp {
             diag_notice: None,
             update_status: UpdateStatus::Idle,
             update_rx: None,
+            editing_field: None,
             inputs,
             _input_subs: input_subs,
             _script_subs: Vec::new(),
@@ -894,6 +921,7 @@ impl OcasumApp {
                                 this.persist_and_sync();
                             }
                         }
+                        this.editing_field = None;
                         cx.notify();
                     }
                     InputEvent::Focus => {}
@@ -2072,11 +2100,57 @@ impl OcasumApp {
             }))
     }
 
-    fn numeric_box(state: &Entity<InputState>, width: f32) -> impl IntoElement {
-        div()
-            .w(px(width))
-            .flex_shrink_0()
-            .child(Input::new(state).small())
+    fn step_time(hour: &mut u8, minute: &mut u8, delta_min: i32) {
+        let total = ((*hour as i32) * 60 + (*minute as i32) + delta_min).rem_euclid(1440);
+        *hour = (total / 60) as u8;
+        *minute = (total % 60) as u8;
+    }
+
+    fn step_postpone(hours: &mut u32, minutes: &mut u32, delta_min: i32) {
+        let cur = (*hours as i32) * 60 + (*minutes as i32);
+        let next = (cur + delta_min).clamp(1, 23 * 60 + 59);
+        *hours = (next / 60) as u32;
+        *minutes = (next % 60) as u32;
+    }
+
+    fn clickable_numeric(
+        &self,
+        id: impl Into<ElementId>,
+        field: EditField,
+        display: String,
+        state: &Entity<InputState>,
+        width: f32,
+        pal: &UiPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        if self.editing_field == Some(field) {
+            div()
+                .w(px(width))
+                .flex_shrink_0()
+                .child(Input::new(state).small())
+                .into_any_element()
+        } else {
+            let state_click = state.clone();
+            let hover_bg = pal.surface_alt;
+            let text_c = pal.text;
+            div()
+                .id(id)
+                .px(px(spacing::XS))
+                .py(px(spacing::XXS))
+                .rounded(px(radii::SM))
+                .cursor_text()
+                .text_sm()
+                .text_color(rgb(text_c))
+                .hover(move |s| s.bg(rgb(hover_bg)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.editing_field = Some(field);
+                    let fh = state_click.read(cx).focus_handle(cx);
+                    window.focus(&fh, cx);
+                    cx.notify();
+                }))
+                .child(display)
+                .into_any_element()
+        }
     }
 
     fn render_wallpaper_panel(
@@ -3228,15 +3302,48 @@ impl OcasumApp {
                             .flex()
                             .items_center()
                             .gap(px(spacing::SM))
-                            .child(Self::numeric_box(
+                            .child(
+                                Button::new("taskbar-delay-m")
+                                    .xsmall()
+                                    .label("-100ms")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.cfg.taskbar_switch_delay_ms =
+                                            this.cfg.taskbar_switch_delay_ms.saturating_sub(100);
+                                        let v = this.cfg.taskbar_switch_delay_ms.to_string();
+                                        this.inputs
+                                            .taskbar_delay_ms
+                                            .update(cx, |s, cx| s.set_value(v, window, cx));
+                                        this.persist_and_sync();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(self.clickable_numeric(
+                                "edit-taskbar-delay",
+                                EditField::TaskbarDelayMs,
+                                format!(
+                                    "{}{}",
+                                    self.cfg.taskbar_switch_delay_ms,
+                                    self.tr("common.ms_short")
+                                ),
                                 &self.inputs.taskbar_delay_ms,
                                 sizes::INPUT_DELAY_W,
+                                pal,
+                                cx,
                             ))
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(pal.muted))
-                                    .child(self.tr("common.ms_short")),
+                                Button::new("taskbar-delay-p")
+                                    .xsmall()
+                                    .label("+100ms")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.cfg.taskbar_switch_delay_ms =
+                                            (this.cfg.taskbar_switch_delay_ms + 100).min(10_000);
+                                        let v = this.cfg.taskbar_switch_delay_ms.to_string();
+                                        this.inputs
+                                            .taskbar_delay_ms
+                                            .update(cx, |s, cx| s.set_value(v, window, cx));
+                                        this.persist_and_sync();
+                                        cx.notify();
+                                    })),
                             ),
                     ))
                     .child(self.setting_card(
@@ -3388,11 +3495,53 @@ impl OcasumApp {
                                                 .text_color(rgb(pal.muted))
                                                 .child(self.tr("cond.gpu.threshold")),
                                         )
-                                        .child(Self::numeric_box(
+                                        .child(
+                                            Button::new("gpu-thr-m")
+                                                .xsmall()
+                                                .label("-5%")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.cfg.gpu_threshold_percent = this
+                                                        .cfg
+                                                        .gpu_threshold_percent
+                                                        .saturating_sub(5)
+                                                        .max(1);
+                                                    let v =
+                                                        this.cfg.gpu_threshold_percent.to_string();
+                                                    this.inputs.gpu_threshold_percent.update(
+                                                        cx,
+                                                        |s, cx| s.set_value(v, window, cx),
+                                                    );
+                                                    this.persist_and_sync();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(self.clickable_numeric(
+                                            "edit-gpu-thr",
+                                            EditField::GpuThreshold,
+                                            format!("{}%", self.cfg.gpu_threshold_percent),
                                             &self.inputs.gpu_threshold_percent,
                                             sizes::INPUT_NUM_W,
+                                            pal,
+                                            cx,
                                         ))
-                                        .child(div().text_xs().text_color(rgb(pal.muted)).child("%")),
+                                        .child(
+                                            Button::new("gpu-thr-p")
+                                                .xsmall()
+                                                .label("+5%")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.cfg.gpu_threshold_percent =
+                                                        (this.cfg.gpu_threshold_percent + 5)
+                                                            .min(100);
+                                                    let v =
+                                                        this.cfg.gpu_threshold_percent.to_string();
+                                                    this.inputs.gpu_threshold_percent.update(
+                                                        cx,
+                                                        |s, cx| s.set_value(v, window, cx),
+                                                    );
+                                                    this.persist_and_sync();
+                                                    cx.notify();
+                                                })),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -3405,15 +3554,55 @@ impl OcasumApp {
                                                 .text_color(rgb(pal.muted))
                                                 .child(self.tr("cond.gpu.sample")),
                                         )
-                                        .child(Self::numeric_box(
+                                        .child(
+                                            Button::new("gpu-smp-m")
+                                                .xsmall()
+                                                .label("-1s")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.cfg.gpu_sample_secs = this
+                                                        .cfg
+                                                        .gpu_sample_secs
+                                                        .saturating_sub(1)
+                                                        .max(1);
+                                                    let v = this.cfg.gpu_sample_secs.to_string();
+                                                    this.inputs
+                                                        .gpu_sample_secs
+                                                        .update(cx, |s, cx| {
+                                                            s.set_value(v, window, cx)
+                                                        });
+                                                    this.persist_and_sync();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(self.clickable_numeric(
+                                            "edit-gpu-smp",
+                                            EditField::GpuSampleSecs,
+                                            format!(
+                                                "{}{}",
+                                                self.cfg.gpu_sample_secs,
+                                                self.tr("common.seconds_short")
+                                            ),
                                             &self.inputs.gpu_sample_secs,
                                             sizes::INPUT_NUM_W,
+                                            pal,
+                                            cx,
                                         ))
                                         .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(rgb(pal.muted))
-                                                .child(self.tr("common.seconds_short")),
+                                            Button::new("gpu-smp-p")
+                                                .xsmall()
+                                                .label("+1s")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.cfg.gpu_sample_secs =
+                                                        (this.cfg.gpu_sample_secs + 1).min(60);
+                                                    let v = this.cfg.gpu_sample_secs.to_string();
+                                                    this.inputs
+                                                        .gpu_sample_secs
+                                                        .update(cx, |s, cx| {
+                                                            s.set_value(v, window, cx)
+                                                        });
+                                                    this.persist_and_sync();
+                                                    cx.notify();
+                                                })),
                                         ),
                                 ),
                         )
@@ -3589,15 +3778,48 @@ impl OcasumApp {
                     .flex()
                     .items_center()
                     .gap(px(spacing::SM))
-                    .child(Self::numeric_box(
+                    .child(
+                        Button::new("idle-minus")
+                            .xsmall()
+                            .label("-1m")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cfg.idle_threshold_min =
+                                    this.cfg.idle_threshold_min.saturating_sub(1).max(1);
+                                let v = this.cfg.idle_threshold_min.to_string();
+                                this.inputs
+                                    .idle_threshold_min
+                                    .update(cx, |s, cx| s.set_value(v, window, cx));
+                                this.persist_and_sync();
+                                cx.notify();
+                            })),
+                    )
+                    .child(self.clickable_numeric(
+                        "edit-idle-min",
+                        EditField::IdleMin,
+                        format!(
+                            "{}{}",
+                            self.cfg.idle_threshold_min,
+                            self.tr("common.minutes_short")
+                        ),
                         &self.inputs.idle_threshold_min,
                         sizes::INPUT_NUM_W,
+                        pal,
+                        cx,
                     ))
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(pal.muted))
-                            .child(self.tr("common.minutes_short")),
+                        Button::new("idle-plus")
+                            .xsmall()
+                            .label("+1m")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cfg.idle_threshold_min =
+                                    (this.cfg.idle_threshold_min + 1).min(120);
+                                let v = this.cfg.idle_threshold_min.to_string();
+                                this.inputs
+                                    .idle_threshold_min
+                                    .update(cx, |s, cx| s.set_value(v, window, cx));
+                                this.persist_and_sync();
+                                cx.notify();
+                            })),
                     )
                     .child(
                         Checkbox::new("chk-idle")
@@ -3618,15 +3840,47 @@ impl OcasumApp {
                     .flex()
                     .items_center()
                     .gap(px(spacing::SM))
-                    .child(Self::numeric_box(
+                    .child(
+                        Button::new("notify-minus")
+                            .xsmall()
+                            .label("-1m")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cfg.notify_grace_min =
+                                    this.cfg.notify_grace_min.saturating_sub(1).max(1);
+                                let v = this.cfg.notify_grace_min.to_string();
+                                this.inputs
+                                    .notify_grace_min
+                                    .update(cx, |s, cx| s.set_value(v, window, cx));
+                                this.persist_and_sync();
+                                cx.notify();
+                            })),
+                    )
+                    .child(self.clickable_numeric(
+                        "edit-notify-min",
+                        EditField::NotifyGraceMin,
+                        format!(
+                            "{}{}",
+                            self.cfg.notify_grace_min,
+                            self.tr("common.minutes_short")
+                        ),
                         &self.inputs.notify_grace_min,
                         sizes::INPUT_NUM_W,
+                        pal,
+                        cx,
                     ))
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(pal.muted))
-                            .child(self.tr("common.minutes_short")),
+                        Button::new("notify-plus")
+                            .xsmall()
+                            .label("+1m")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cfg.notify_grace_min = (this.cfg.notify_grace_min + 1).min(60);
+                                let v = this.cfg.notify_grace_min.to_string();
+                                this.inputs
+                                    .notify_grace_min
+                                    .update(cx, |s, cx| s.set_value(v, window, cx));
+                                this.persist_and_sync();
+                                cx.notify();
+                            })),
                     )
                     .child(
                         Checkbox::new("chk-notify")
@@ -3680,54 +3934,201 @@ impl OcasumApp {
                     .flex()
                     .items_center()
                     .gap(px(spacing::SM))
-                    .child(Self::numeric_box(
+                    .child(
+                        Button::new("ac-delay-m")
+                            .xsmall()
+                            .label("-5s")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cfg.ac_resume_delay_secs =
+                                    this.cfg.ac_resume_delay_secs.saturating_sub(5);
+                                let v = this.cfg.ac_resume_delay_secs.to_string();
+                                this.inputs
+                                    .ac_resume_delay_secs
+                                    .update(cx, |s, cx| s.set_value(v, window, cx));
+                                this.persist_and_sync();
+                                cx.notify();
+                            })),
+                    )
+                    .child(self.clickable_numeric(
+                        "edit-ac-delay",
+                        EditField::AcResumeDelay,
+                        format!(
+                            "{}{}",
+                            self.cfg.ac_resume_delay_secs,
+                            self.tr("common.seconds_short")
+                        ),
                         &self.inputs.ac_resume_delay_secs,
                         sizes::INPUT_NUM_W,
+                        pal,
+                        cx,
                     ))
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(pal.muted))
-                            .child(self.tr("common.seconds_short")),
+                        Button::new("ac-delay-p")
+                            .xsmall()
+                            .label("+5s")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cfg.ac_resume_delay_secs =
+                                    (this.cfg.ac_resume_delay_secs + 5).min(300);
+                                let v = this.cfg.ac_resume_delay_secs.to_string();
+                                this.inputs
+                                    .ac_resume_delay_secs
+                                    .update(cx, |s, cx| s.set_value(v, window, cx));
+                                this.persist_and_sync();
+                                cx.notify();
+                            })),
                     ),
             ))
     }
 
-    fn render_time_pair_row(
+    fn render_time_pair_slot(
         &self,
-        icon: IconName,
-        label: String,
-        hour_input: &Entity<InputState>,
-        minute_input: &Entity<InputState>,
+        light: bool,
         pal: &UiPalette,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let (icon, label, hour, minute, h_field, m_field, h_in, m_in, btn_m, btn_p, id_h, id_m) =
+            if light {
+                (
+                    IconName::Sun,
+                    self.tr("common.light"),
+                    self.cfg.light_hour,
+                    self.cfg.light_minute,
+                    EditField::LightHour,
+                    EditField::LightMinute,
+                    &self.inputs.light_hour,
+                    &self.inputs.light_minute,
+                    "t-light-m",
+                    "t-light-p",
+                    "edit-light-h",
+                    "edit-light-m",
+                )
+            } else {
+                (
+                    IconName::Moon,
+                    self.tr("common.dark"),
+                    self.cfg.dark_hour,
+                    self.cfg.dark_minute,
+                    EditField::DarkHour,
+                    EditField::DarkMinute,
+                    &self.inputs.dark_hour,
+                    &self.inputs.dark_minute,
+                    "t-dark-m",
+                    "t-dark-p",
+                    "edit-dark-h",
+                    "edit-dark-m",
+                )
+            };
+
         div()
             .flex()
             .items_center()
-            .justify_between()
             .gap(px(spacing::MD))
-            .w_full()
-            .min_w_0()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(spacing::MD))
-                    .child(
-                        Icon::new(icon)
-                            .size(px(sizes::ICON_BASE))
-                            .text_color(rgb(pal.accent)),
-                    )
-                    .child(div().text_sm().text_color(rgb(pal.text)).child(label)),
+                Icon::new(icon)
+                    .size(px(sizes::ICON_BASE))
+                    .text_color(rgb(pal.accent)),
+            )
+            .child(div().text_sm().text_color(rgb(pal.text)).child(label))
+            .child(
+                Button::new(btn_m)
+                    .xsmall()
+                    .label("-15m")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if light {
+                            Self::step_time(
+                                &mut this.cfg.light_hour,
+                                &mut this.cfg.light_minute,
+                                -15,
+                            );
+                            let hh = format!("{:02}", this.cfg.light_hour);
+                            let mm = format!("{:02}", this.cfg.light_minute);
+                            this.inputs
+                                .light_hour
+                                .update(cx, |s, cx| s.set_value(hh, window, cx));
+                            this.inputs
+                                .light_minute
+                                .update(cx, |s, cx| s.set_value(mm, window, cx));
+                        } else {
+                            Self::step_time(
+                                &mut this.cfg.dark_hour,
+                                &mut this.cfg.dark_minute,
+                                -15,
+                            );
+                            let hh = format!("{:02}", this.cfg.dark_hour);
+                            let mm = format!("{:02}", this.cfg.dark_minute);
+                            this.inputs
+                                .dark_hour
+                                .update(cx, |s, cx| s.set_value(hh, window, cx));
+                            this.inputs
+                                .dark_minute
+                                .update(cx, |s, cx| s.set_value(mm, window, cx));
+                        }
+                        this.persist_and_sync();
+                        cx.notify();
+                    })),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(spacing::SM))
-                    .child(Self::numeric_box(hour_input, sizes::INPUT_TIME_W))
+                    .gap(px(spacing::XXS))
+                    .child(self.clickable_numeric(
+                        id_h,
+                        h_field,
+                        format!("{hour:02}"),
+                        h_in,
+                        sizes::INPUT_TIME_W,
+                        pal,
+                        cx,
+                    ))
                     .child(div().text_sm().text_color(rgb(pal.muted)).child(":"))
-                    .child(Self::numeric_box(minute_input, sizes::INPUT_TIME_W)),
+                    .child(self.clickable_numeric(
+                        id_m,
+                        m_field,
+                        format!("{minute:02}"),
+                        m_in,
+                        sizes::INPUT_TIME_W,
+                        pal,
+                        cx,
+                    )),
+            )
+            .child(
+                Button::new(btn_p)
+                    .xsmall()
+                    .label("+15m")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if light {
+                            Self::step_time(
+                                &mut this.cfg.light_hour,
+                                &mut this.cfg.light_minute,
+                                15,
+                            );
+                            let hh = format!("{:02}", this.cfg.light_hour);
+                            let mm = format!("{:02}", this.cfg.light_minute);
+                            this.inputs
+                                .light_hour
+                                .update(cx, |s, cx| s.set_value(hh, window, cx));
+                            this.inputs
+                                .light_minute
+                                .update(cx, |s, cx| s.set_value(mm, window, cx));
+                        } else {
+                            Self::step_time(
+                                &mut this.cfg.dark_hour,
+                                &mut this.cfg.dark_minute,
+                                15,
+                            );
+                            let hh = format!("{:02}", this.cfg.dark_hour);
+                            let mm = format!("{:02}", this.cfg.dark_minute);
+                            this.inputs
+                                .dark_hour
+                                .update(cx, |s, cx| s.set_value(hh, window, cx));
+                            this.inputs
+                                .dark_minute
+                                .update(cx, |s, cx| s.set_value(mm, window, cx));
+                        }
+                        this.persist_and_sync();
+                        cx.notify();
+                    })),
             )
     }
 
@@ -3860,26 +4261,16 @@ impl OcasumApp {
                     .child(
                         div()
                             .flex()
-                            .flex_col()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
                             .gap(px(spacing::MD))
                             .pt(px(spacing::LG))
                             .mt(px(spacing::XS))
                             .border_t_1()
                             .border_color(rgb(pal.border))
-                            .child(self.render_time_pair_row(
-                                IconName::Sun,
-                                self.tr("common.light"),
-                                &self.inputs.light_hour,
-                                &self.inputs.light_minute,
-                                pal,
-                            ))
-                            .child(self.render_time_pair_row(
-                                IconName::Moon,
-                                self.tr("common.dark"),
-                                &self.inputs.dark_hour,
-                                &self.inputs.dark_minute,
-                                pal,
-                            )),
+                            .child(self.render_time_pair_slot(true, pal, cx))
+                            .child(self.render_time_pair_slot(false, pal, cx)),
                     ),
             )
             .when(show_coords, |d| {
@@ -3928,12 +4319,50 @@ impl OcasumApp {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(spacing::XS))
-                                        .child(Self::numeric_box(
+                                        .gap(px(spacing::SM))
+                                        .child(
+                                            Button::new("lat-m")
+                                                .xsmall()
+                                                .label("-0.5°")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.cfg.latitude =
+                                                        (this.cfg.latitude - 0.5).clamp(-90.0, 90.0);
+                                                    let v = format!("{:.2}", this.cfg.latitude);
+                                                    this.inputs
+                                                        .latitude
+                                                        .update(cx, |s, cx| {
+                                                            s.set_value(v, window, cx)
+                                                        });
+                                                    this.persist_and_sync();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(self.clickable_numeric(
+                                            "edit-lat",
+                                            EditField::Latitude,
+                                            format!("{:.2}°", self.cfg.latitude),
                                             &self.inputs.latitude,
                                             sizes::INPUT_COORD_W,
+                                            pal,
+                                            cx,
                                         ))
-                                        .child(div().text_xs().text_color(rgb(pal.muted)).child("°")),
+                                        .child(
+                                            Button::new("lat-p")
+                                                .xsmall()
+                                                .label("+0.5°")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.cfg.latitude =
+                                                        (this.cfg.latitude + 0.5).clamp(-90.0, 90.0);
+                                                    let v = format!("{:.2}", this.cfg.latitude);
+                                                    this.inputs
+                                                        .latitude
+                                                        .update(cx, |s, cx| {
+                                                            s.set_value(v, window, cx)
+                                                        });
+                                                    this.persist_and_sync();
+                                                    cx.notify();
+                                                })),
+                                        ),
                                 ),
                         )
                         .child(
@@ -3952,12 +4381,50 @@ impl OcasumApp {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(spacing::XS))
-                                        .child(Self::numeric_box(
+                                        .gap(px(spacing::SM))
+                                        .child(
+                                            Button::new("lon-m")
+                                                .xsmall()
+                                                .label("-0.5°")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.cfg.longitude = (this.cfg.longitude - 0.5)
+                                                        .clamp(-180.0, 180.0);
+                                                    let v = format!("{:.2}", this.cfg.longitude);
+                                                    this.inputs
+                                                        .longitude
+                                                        .update(cx, |s, cx| {
+                                                            s.set_value(v, window, cx)
+                                                        });
+                                                    this.persist_and_sync();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(self.clickable_numeric(
+                                            "edit-lon",
+                                            EditField::Longitude,
+                                            format!("{:.2}°", self.cfg.longitude),
                                             &self.inputs.longitude,
                                             sizes::INPUT_COORD_W,
+                                            pal,
+                                            cx,
                                         ))
-                                        .child(div().text_xs().text_color(rgb(pal.muted)).child("°")),
+                                        .child(
+                                            Button::new("lon-p")
+                                                .xsmall()
+                                                .label("+0.5°")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.cfg.longitude = (this.cfg.longitude + 0.5)
+                                                        .clamp(-180.0, 180.0);
+                                                    let v = format!("{:.2}", this.cfg.longitude);
+                                                    this.inputs
+                                                        .longitude
+                                                        .update(cx, |s, cx| {
+                                                            s.set_value(v, window, cx)
+                                                        });
+                                                    this.persist_and_sync();
+                                                    cx.notify();
+                                                })),
+                                        ),
                                 ),
                         )
                         .child(
@@ -3976,16 +4443,53 @@ impl OcasumApp {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(spacing::XS))
-                                        .child(Self::numeric_box(
+                                        .gap(px(spacing::SM))
+                                        .child(
+                                            Button::new("rise-off-m")
+                                                .xsmall()
+                                                .label("-5m")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.cfg.sunrise_offset_min =
+                                                        (this.cfg.sunrise_offset_min - 5)
+                                                            .clamp(-120, 120);
+                                                    let v = this.cfg.sunrise_offset_min.to_string();
+                                                    this.inputs.sunrise_offset_min.update(
+                                                        cx,
+                                                        |s, cx| s.set_value(v, window, cx),
+                                                    );
+                                                    this.persist_and_sync();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(self.clickable_numeric(
+                                            "edit-rise-off",
+                                            EditField::SunriseOffset,
+                                            format!(
+                                                "{}{}",
+                                                self.cfg.sunrise_offset_min,
+                                                self.tr("common.minutes_short")
+                                            ),
                                             &self.inputs.sunrise_offset_min,
                                             sizes::INPUT_NUM_W,
+                                            pal,
+                                            cx,
                                         ))
                                         .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(rgb(pal.muted))
-                                                .child(self.tr("common.minutes_short")),
+                                            Button::new("rise-off-p")
+                                                .xsmall()
+                                                .label("+5m")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.cfg.sunrise_offset_min =
+                                                        (this.cfg.sunrise_offset_min + 5)
+                                                            .clamp(-120, 120);
+                                                    let v = this.cfg.sunrise_offset_min.to_string();
+                                                    this.inputs.sunrise_offset_min.update(
+                                                        cx,
+                                                        |s, cx| s.set_value(v, window, cx),
+                                                    );
+                                                    this.persist_and_sync();
+                                                    cx.notify();
+                                                })),
                                         ),
                                 ),
                         )
@@ -4005,16 +4509,53 @@ impl OcasumApp {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(spacing::XS))
-                                        .child(Self::numeric_box(
+                                        .gap(px(spacing::SM))
+                                        .child(
+                                            Button::new("set-off-m")
+                                                .xsmall()
+                                                .label("-5m")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.cfg.sunset_offset_min =
+                                                        (this.cfg.sunset_offset_min - 5)
+                                                            .clamp(-120, 120);
+                                                    let v = this.cfg.sunset_offset_min.to_string();
+                                                    this.inputs.sunset_offset_min.update(
+                                                        cx,
+                                                        |s, cx| s.set_value(v, window, cx),
+                                                    );
+                                                    this.persist_and_sync();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(self.clickable_numeric(
+                                            "edit-set-off",
+                                            EditField::SunsetOffset,
+                                            format!(
+                                                "{}{}",
+                                                self.cfg.sunset_offset_min,
+                                                self.tr("common.minutes_short")
+                                            ),
                                             &self.inputs.sunset_offset_min,
                                             sizes::INPUT_NUM_W,
+                                            pal,
+                                            cx,
                                         ))
                                         .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(rgb(pal.muted))
-                                                .child(self.tr("common.minutes_short")),
+                                            Button::new("set-off-p")
+                                                .xsmall()
+                                                .label("+5m")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.cfg.sunset_offset_min =
+                                                        (this.cfg.sunset_offset_min + 5)
+                                                            .clamp(-120, 120);
+                                                    let v = this.cfg.sunset_offset_min.to_string();
+                                                    this.inputs.sunset_offset_min.update(
+                                                        cx,
+                                                        |s, cx| s.set_value(v, window, cx),
+                                                    );
+                                                    this.persist_and_sync();
+                                                    cx.notify();
+                                                })),
                                         ),
                                 ),
                         ),
@@ -4030,15 +4571,48 @@ impl OcasumApp {
                         .flex()
                         .items_center()
                         .gap(px(spacing::SM))
-                        .child(Self::numeric_box(
+                        .child(
+                            Button::new("als-lux-m")
+                                .xsmall()
+                                .label("-25")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.cfg.als_lux_threshold =
+                                        this.cfg.als_lux_threshold.saturating_sub(25).max(1);
+                                    let v = this.cfg.als_lux_threshold.to_string();
+                                    this.inputs
+                                        .als_lux_threshold
+                                        .update(cx, |s, cx| s.set_value(v, window, cx));
+                                    this.persist_and_sync();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(self.clickable_numeric(
+                            "edit-als-lux",
+                            EditField::AlsLux,
+                            format!(
+                                "{} {}",
+                                self.cfg.als_lux_threshold,
+                                self.tr("sched.als.lux")
+                            ),
                             &self.inputs.als_lux_threshold,
                             sizes::INPUT_NUM_W,
+                            pal,
+                            cx,
                         ))
                         .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(pal.muted))
-                                .child(self.tr("sched.als.lux")),
+                            Button::new("als-lux-p")
+                                .xsmall()
+                                .label("+25")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.cfg.als_lux_threshold =
+                                        (this.cfg.als_lux_threshold + 25).min(2000);
+                                    let v = this.cfg.als_lux_threshold.to_string();
+                                    this.inputs
+                                        .als_lux_threshold
+                                        .update(cx, |s, cx| s.set_value(v, window, cx));
+                                    this.persist_and_sync();
+                                    cx.notify();
+                                })),
                         ),
                 ))
             })
@@ -4051,25 +4625,81 @@ impl OcasumApp {
                     .flex()
                     .items_center()
                     .gap(px(spacing::SM))
-                    .child(Self::numeric_box(
-                        &self.inputs.postpone_hours,
-                        sizes::INPUT_TIME_W,
-                    ))
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(pal.muted))
-                            .child(self.tr("common.hours_short")),
+                        Button::new("postpone-m")
+                            .xsmall()
+                            .label("-15m")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                Self::step_postpone(
+                                    &mut this.cfg.postpone_hours,
+                                    &mut this.cfg.postpone_minutes,
+                                    -15,
+                                );
+                                let h = this.cfg.postpone_hours.to_string();
+                                let m = this.cfg.postpone_minutes.to_string();
+                                this.inputs
+                                    .postpone_hours
+                                    .update(cx, |s, cx| s.set_value(h, window, cx));
+                                this.inputs
+                                    .postpone_minutes
+                                    .update(cx, |s, cx| s.set_value(m, window, cx));
+                                this.persist_and_sync();
+                                cx.notify();
+                            })),
                     )
-                    .child(Self::numeric_box(
-                        &self.inputs.postpone_minutes,
-                        sizes::INPUT_TIME_W,
-                    ))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(rgb(pal.muted))
-                            .child(self.tr("common.minutes_short")),
+                            .flex()
+                            .items_center()
+                            .gap(px(spacing::XXS))
+                            .child(self.clickable_numeric(
+                                "edit-postpone-h",
+                                EditField::PostponeHours,
+                                format!(
+                                    "{}{}",
+                                    self.cfg.postpone_hours,
+                                    self.tr("common.hours_short")
+                                ),
+                                &self.inputs.postpone_hours,
+                                sizes::INPUT_TIME_W,
+                                pal,
+                                cx,
+                            ))
+                            .child(self.clickable_numeric(
+                                "edit-postpone-m",
+                                EditField::PostponeMinutes,
+                                format!(
+                                    "{:02}{}",
+                                    self.cfg.postpone_minutes,
+                                    self.tr("common.minutes_short")
+                                ),
+                                &self.inputs.postpone_minutes,
+                                sizes::INPUT_TIME_W,
+                                pal,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        Button::new("postpone-p")
+                            .xsmall()
+                            .label("+15m")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                Self::step_postpone(
+                                    &mut this.cfg.postpone_hours,
+                                    &mut this.cfg.postpone_minutes,
+                                    15,
+                                );
+                                let h = this.cfg.postpone_hours.to_string();
+                                let m = this.cfg.postpone_minutes.to_string();
+                                this.inputs
+                                    .postpone_hours
+                                    .update(cx, |s, cx| s.set_value(h, window, cx));
+                                this.inputs
+                                    .postpone_minutes
+                                    .update(cx, |s, cx| s.set_value(m, window, cx));
+                                this.persist_and_sync();
+                                cx.notify();
+                            })),
                     )
                     .child(
                         Switch::new("sw-postpone")
@@ -4630,23 +5260,74 @@ impl OcasumApp {
                                     ),
                             )
                             .when_some(timeout_input, |d, input_ent| {
+                                let timeout_secs = s.timeout_secs;
                                 d.child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(spacing::XS))
+                                        .gap(px(spacing::SM))
                                         .child(
                                             div()
                                                 .text_xs()
                                                 .text_color(rgb(pal.muted))
                                                 .child(self.tr("scripts.timeout")),
                                         )
-                                        .child(Self::numeric_box(&input_ent, sizes::INPUT_NUM_W))
                                         .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(rgb(pal.muted))
-                                                .child(self.tr("common.seconds_short")),
+                                            Button::new(("script-to-m", i))
+                                                .xsmall()
+                                                .label("-5s")
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    if let Some(item) = this.cfg.scripts.get_mut(i) {
+                                                        item.timeout_secs = item
+                                                            .timeout_secs
+                                                            .saturating_sub(5)
+                                                            .max(1);
+                                                        let v = item.timeout_secs.to_string();
+                                                        if let Some(ent) =
+                                                            this.inputs.script_timeouts.get(i)
+                                                        {
+                                                            ent.update(cx, |st, cx| {
+                                                                st.set_value(v, window, cx)
+                                                            });
+                                                        }
+                                                        this.persist_and_sync();
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        )
+                                        .child(self.clickable_numeric(
+                                            ("edit-script-to", i),
+                                            EditField::ScriptTimeout(i),
+                                            format!(
+                                                "{}{}",
+                                                timeout_secs,
+                                                self.tr("common.seconds_short")
+                                            ),
+                                            &input_ent,
+                                            sizes::INPUT_NUM_W,
+                                            pal,
+                                            cx,
+                                        ))
+                                        .child(
+                                            Button::new(("script-to-p", i))
+                                                .xsmall()
+                                                .label("+5s")
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    if let Some(item) = this.cfg.scripts.get_mut(i) {
+                                                        item.timeout_secs =
+                                                            (item.timeout_secs + 5).min(600);
+                                                        let v = item.timeout_secs.to_string();
+                                                        if let Some(ent) =
+                                                            this.inputs.script_timeouts.get(i)
+                                                        {
+                                                            ent.update(cx, |st, cx| {
+                                                                st.set_value(v, window, cx)
+                                                            });
+                                                        }
+                                                        this.persist_and_sync();
+                                                        cx.notify();
+                                                    }
+                                                })),
                                         ),
                                 )
                             }),
