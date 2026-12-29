@@ -1,7 +1,7 @@
-use crate::config::ThemeMode;
 use crate::tokens::colors;
 use gpui::{App, Hsla, rgb};
 use gpui_component::Theme;
+use ocasum_core::config::ThemeMode;
 
 #[derive(Debug, Clone, Copy)]
 pub struct UiPalette {

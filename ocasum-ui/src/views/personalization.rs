@@ -1,0 +1,1270 @@
+use crate::app::{EditField, OcasumApp};
+use crate::palettes::UiPalette;
+use crate::tokens::{colors, layout, radii, sizes, spacing, swatches};
+use gpui::{Context, ObjectFit, div, img, prelude::*, px, rgb};
+use gpui_component::Icon;
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::switch::Switch;
+use gpui_component::Sizable as _;
+use gpui_kit_assets::IconName;
+use ocasum_core::config::{
+    AreaBehavior, WallpaperMode, WallpaperPosition, hex_to_u32, truncate_path_left,
+    truncate_text_end,
+};
+use std::path::PathBuf;
+
+impl OcasumApp {
+    fn render_wallpaper_panel(
+        &self,
+        light: bool,
+        pal: &UiPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let slot = if light {
+            &self.cfg.light_wallpaper_slot
+        } else {
+            &self.cfg.dark_wallpaper_slot
+        };
+        let label = if light {
+            self.tr("pers.wp.light_mode")
+        } else {
+            self.tr("pers.wp.dark_mode")
+        };
+        let mockup_bg = if light {
+            colors::MOCKUP_BG_LIGHT
+        } else {
+            colors::MOCKUP_BG_DARK
+        };
+        let mockup_line = if light {
+            colors::MOCKUP_LINE_LIGHT
+        } else {
+            colors::MOCKUP_LINE_DARK
+        };
+        let path_exists = !slot.path.is_empty() && PathBuf::from(&slot.path).exists();
+        let solid_hex = slot.solid_color.clone();
+        let solid_u32 = hex_to_u32(&solid_hex);
+        let display_path = if slot.mode == WallpaperMode::SolidColor {
+            format!("{}: {}", self.tr("pers.wp.solid_color"), solid_hex)
+        } else if slot.path.is_empty() {
+            self.tr("pers.wp.no_path")
+        } else {
+            truncate_path_left(&slot.path, 38)
+        };
+
+        let mode_opts: Vec<(String, bool, Option<PathBuf>)> = WallpaperMode::ALL
+            .iter()
+            .map(|m| (self.tr(m.i18n_key()), *m == slot.mode, None))
+            .collect();
+        let pos_opts: Vec<(String, bool, Option<PathBuf>)> = WallpaperPosition::ALL
+            .iter()
+            .map(|p| (self.tr(p.i18n_key()), *p == slot.position, None))
+            .collect();
+
+        let browse_id = if light {
+            "wp-browse-light"
+        } else {
+            "wp-browse-dark"
+        };
+        let mode_id = if light {
+            "wp-mode-light"
+        } else {
+            "wp-mode-dark"
+        };
+        let pos_id = if light { "wp-pos-light" } else { "wp-pos-dark" };
+        let picker_id = if light {
+            "wp-wheel-light"
+        } else {
+            "wp-wheel-dark"
+        };
+        let wheel = if light {
+            self.solid_wheel_light.clone()
+        } else {
+            self.solid_wheel_dark.clone()
+        };
+
+        let is_solid = slot.mode == WallpaperMode::SolidColor;
+        let is_picture = slot.mode == WallpaperMode::Picture;
+        let is_spotlight = slot.mode == WallpaperMode::Spotlight;
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap(px(spacing::LG))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(spacing::SM))
+                    .child(
+                        Icon::new(if light { IconName::Sun } else { IconName::Moon })
+                            .size(px(sizes::ICON_MD))
+                            .text_color(rgb(pal.accent)),
+                    )
+                    .child(div().text_sm().text_color(rgb(pal.text)).child(label)),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(layout::WALLPAPER_PREVIEW_HEIGHT))
+                    .rounded_md()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(rgb(pal.border))
+                    .bg(rgb(solid_u32))
+                    .when(is_picture && path_exists, |d| {
+                        d.child(
+                            img(PathBuf::from(&slot.path))
+                                .size_full()
+                                .object_fit(ObjectFit::Cover),
+                        )
+                    })
+                    .when(is_spotlight, |d| {
+                        d.child(
+                            div()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .text_color(rgb(pal.muted))
+                                .child(self.tr("pers.wp.spotlight")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(spacing::LG))
+                            .bottom(px(spacing::LG))
+                            .w(px(layout::MOCKUP_WIDTH))
+                            .h(px(layout::MOCKUP_HEIGHT))
+                            .p(px(spacing::SM))
+                            .rounded_md()
+                            .bg(rgb(mockup_bg))
+                            .border_1()
+                            .border_color(rgb(pal.border))
+                            .flex()
+                            .flex_col()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(spacing::XS))
+                                    .child(
+                                        div()
+                                            .h(px(3.0))
+                                            .w(px(44.0))
+                                            .rounded_full()
+                                            .bg(rgb(mockup_line)),
+                                    )
+                                    .child(
+                                        div()
+                                            .h(px(3.0))
+                                            .w(px(56.0))
+                                            .rounded_full()
+                                            .bg(rgb(mockup_line)),
+                                    )
+                                    .child(
+                                        div()
+                                            .h(px(3.0))
+                                            .w(px(36.0))
+                                            .rounded_full()
+                                            .bg(rgb(mockup_line)),
+                                    ),
+                            )
+                            .child(
+                                div().flex().justify_end().child(
+                                    div()
+                                        .h(px(6.0))
+                                        .w(px(18.0))
+                                        .rounded_sm()
+                                        .bg(rgb(pal.accent)),
+                                ),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .text_color(rgb(pal.muted))
+                    .child(display_path),
+            )
+            .when(is_solid, |d| {
+                let text_c = pal.text;
+                let border_c = pal.border;
+                let current_hex = solid_hex.clone();
+                d.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(spacing::SM))
+                        .children(swatches::SOLID_COLOR.iter().enumerate().map(|(i, hex)| {
+                            let hex_s = (*hex).to_string();
+                            let selected = current_hex.eq_ignore_ascii_case(hex);
+                            let id_prefix = if light { "solid-l" } else { "solid-d" };
+                            div()
+                                .id((id_prefix, i))
+                                .size(px(sizes::SWATCH_SM))
+                                .rounded(px(radii::SM))
+                                .bg(rgb(hex_to_u32(hex)))
+                                .border_2()
+                                .border_color(rgb(if selected { text_c } else { border_c }))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if light {
+                                        this.cfg.light_wallpaper_slot.solid_color = hex_s.clone();
+                                    } else {
+                                        this.cfg.dark_wallpaper_slot.solid_color = hex_s.clone();
+                                    }
+                                    this.persist_and_sync();
+                                    cx.notify();
+                                }))
+                        }))
+                        .child(Self::render_wheel_popover(
+                            picker_id,
+                            self.tr("pers.wp.pick_color"),
+                            &solid_hex,
+                            wheel,
+                            pal,
+                        )),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(spacing::SM))
+                    .child(
+                        Button::new(browse_id)
+                            .small()
+                            .primary()
+                            .icon(Icon::new(IconName::FolderOpen))
+                            .label(self.tr("common.browse"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.pick_wallpaper(light, cx);
+                            })),
+                    )
+                    .child(Self::dropdown_select(
+                        mode_id,
+                        self.tr(slot.mode.i18n_key()),
+                        mode_opts,
+                        150.0,
+                        pal,
+                        cx,
+                        move |this, idx, _| {
+                            let val = WallpaperMode::ALL[idx];
+                            if light {
+                                this.cfg.light_wallpaper_slot.mode = val;
+                            } else {
+                                this.cfg.dark_wallpaper_slot.mode = val;
+                            }
+                            this.persist_and_sync();
+                        },
+                    ))
+                    .child(Self::dropdown_select(
+                        pos_id,
+                        self.tr(slot.position.i18n_key()),
+                        pos_opts,
+                        140.0,
+                        pal,
+                        cx,
+                        move |this, idx, _| {
+                            let val = WallpaperPosition::ALL[idx];
+                            if light {
+                                this.cfg.light_wallpaper_slot.position = val;
+                            } else {
+                                this.cfg.dark_wallpaper_slot.position = val;
+                            }
+                            this.persist_and_sync();
+                        },
+                    )),
+            )
+    }
+
+    fn render_cursor_panel(
+        &self,
+        light: bool,
+        pal: &UiPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let selected = if light {
+            &self.cfg.light_cursor_scheme
+        } else {
+            &self.cfg.dark_cursor_scheme
+        };
+        let label = if light {
+            self.tr("pers.cur.light")
+        } else {
+            self.tr("pers.cur.dark")
+        };
+        let preview_bg = if light {
+            colors::CURSOR_BG_LIGHT_HEX
+        } else {
+            colors::CURSOR_BG_DARK_HEX
+        };
+        let preview_path = self
+            .cursor_strip_cache
+            .get(&(selected.clone(), light))
+            .cloned();
+        let options: Vec<(String, bool, Option<PathBuf>)> = self
+            .cursor_schemes
+            .iter()
+            .map(|s| {
+                let arrow = self.cursor_arrow_cache.get(s).cloned();
+                (s.clone(), s == selected, arrow)
+            })
+            .collect();
+        let trigger_label = if selected.is_empty() {
+            self.tr("pers.cur.select")
+        } else {
+            truncate_text_end(selected, 30)
+        };
+        let drop_id = if light {
+            "cur-drop-light"
+        } else {
+            "cur-drop-dark"
+        };
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap(px(spacing::LG))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(spacing::SM))
+                    .child(
+                        Icon::new(if light { IconName::Sun } else { IconName::Moon })
+                            .size(px(sizes::ICON_MD))
+                            .text_color(rgb(pal.accent)),
+                    )
+                    .child(div().text_sm().text_color(rgb(pal.text)).child(label)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w_full()
+                    .h(px(layout::CURSOR_PREVIEW_HEIGHT))
+                    .rounded_md()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(rgb(pal.border))
+                    .bg(rgb(preview_bg))
+                    .when_some(preview_path, |d, p| {
+                        d.child(
+                            img(p)
+                                .h(px(layout::CURSOR_STRIP_HEIGHT))
+                                .object_fit(ObjectFit::Contain),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(Self::dropdown_select(
+                        drop_id,
+                        trigger_label,
+                        options,
+                        240.0,
+                        pal,
+                        cx,
+                        move |this, idx, _| {
+                            if let Some(name) = this.cursor_schemes.get(idx).cloned() {
+                                this.refresh_cursor_preview(&name, light);
+                                if light {
+                                    this.cfg.light_cursor_scheme = name;
+                                } else {
+                                    this.cfg.dark_cursor_scheme = name;
+                                }
+                                this.persist_and_sync();
+                            }
+                        },
+                    )),
+            )
+    }
+
+    pub(crate) fn render_personalization(
+        &self,
+        pal: &UiPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let edit_dark = self.accent_edit_dark;
+        let active_hex = if edit_dark {
+            &self.cfg.dark_accent_hex
+        } else {
+            &self.cfg.light_accent_hex
+        };
+        let active_auto_accent = if edit_dark {
+            self.cfg.dark_auto_accent
+        } else {
+            self.cfg.light_auto_accent
+        };
+        let active_accent_wheel = if edit_dark {
+            self.accent_wheel_dark.clone()
+        } else {
+            self.accent_wheel_light.clone()
+        };
+        let win_mode_opts: Vec<(String, bool, Option<PathBuf>)> = AreaBehavior::ALL
+            .iter()
+            .map(|b| (self.tr(b.i18n_key()), *b == self.cfg.windows_mode, None))
+            .collect();
+        let app_mode_opts: Vec<(String, bool, Option<PathBuf>)> = AreaBehavior::ALL
+            .iter()
+            .map(|b| (self.tr(b.i18n_key()), *b == self.cfg.apps_mode, None))
+            .collect();
+
+        let dark_only_label = self.tr("common.dark_only");
+        let light_only_label = self.tr("common.light_only");
+        let titlebar_scope_opts = vec![
+            (
+                dark_only_label.clone(),
+                self.cfg.accent_titlebar_dark_only,
+                None,
+            ),
+            (
+                light_only_label.clone(),
+                !self.cfg.accent_titlebar_dark_only,
+                None,
+            ),
+        ];
+        let taskbar_scope_opts = vec![
+            (
+                dark_only_label.clone(),
+                self.cfg.accent_taskbar_dark_only,
+                None,
+            ),
+            (
+                light_only_label.clone(),
+                !self.cfg.accent_taskbar_dark_only,
+                None,
+            ),
+        ];
+        let light_theme_label = if self.cfg.light_theme_path.is_empty() {
+            self.tr("pers.wp.no_path")
+        } else {
+            truncate_path_left(&self.cfg.light_theme_path, 34)
+        };
+        let dark_theme_label = if self.cfg.dark_theme_path.is_empty() {
+            self.tr("pers.wp.no_path")
+        } else {
+            truncate_path_left(&self.cfg.dark_theme_path, 34)
+        };
+        let wp_dim = if self.cfg.switch_wallpaper {
+            1.0
+        } else {
+            layout::DIMMED_OPACITY
+        };
+        let cur_dim = if self.cfg.switch_cursors {
+            1.0
+        } else {
+            layout::DIMMED_OPACITY
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(spacing::XXL))
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(spacing::XL))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .p(px(spacing::XXL))
+                    .rounded_lg()
+                    .bg(rgb(pal.card_bg))
+                    .border_1()
+                    .border_color(rgb(pal.border))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(spacing::XL))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(spacing::XL))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        Icon::new(IconName::Image)
+                                            .size(px(sizes::ICON_XL))
+                                            .text_color(rgb(pal.muted))
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(spacing::XXS))
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(rgb(pal.text))
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .child(self.tr("pers.wp.title")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(pal.muted))
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .child(self.tr("pers.wp.desc")),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("sw-wallpaper")
+                                    .checked(self.cfg.switch_wallpaper)
+                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                        this.cfg.switch_wallpaper = *v;
+                                        this.persist_and_sync();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(spacing::XL))
+                            .w_full()
+                            .min_w_0()
+                            .opacity(wp_dim)
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(spacing::XXXL))
+                                    .w_full()
+                                    .min_w_0()
+                                    .child(self.render_wallpaper_panel(true, pal, cx))
+                                    .child(self.render_wallpaper_panel(false, pal, cx)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(spacing::MD))
+                                    .pt(px(spacing::LG))
+                                    .border_t_1()
+                                    .border_color(rgb(pal.border))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(spacing::MD))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(pal.text))
+                                                    .child(self.tr("pers.wp.use_theme_files")),
+                                            )
+                                            .child(
+                                                Switch::new("sw-theme-files")
+                                                    .checked(self.cfg.use_theme_files)
+                                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                                        this.cfg.use_theme_files = *v;
+                                                        this.persist_and_sync();
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
+                                    .when(self.cfg.use_theme_files, |d| {
+                                        d.child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap(px(spacing::XL))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(spacing::MD))
+                                                        .child(
+                                                            div()
+                                                                .min_w_0()
+                                                                .overflow_hidden()
+                                                                .whitespace_nowrap()
+                                                                .text_xs()
+                                                                .text_color(rgb(pal.muted))
+                                                                .child(format!(
+                                                                    "{}: {}",
+                                                                    self.tr("pers.wp.theme_light"),
+                                                                    light_theme_label
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            Button::new("btn-theme-light")
+                                                                .xsmall()
+                                                                .label(self.tr("common.browse"))
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.pick_theme_file(
+                                                                            true, cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(spacing::MD))
+                                                        .child(
+                                                            div()
+                                                                .min_w_0()
+                                                                .overflow_hidden()
+                                                                .whitespace_nowrap()
+                                                                .text_xs()
+                                                                .text_color(rgb(pal.muted))
+                                                                .child(format!(
+                                                                    "{}: {}",
+                                                                    self.tr("pers.wp.theme_dark"),
+                                                                    dark_theme_label
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            Button::new("btn-theme-dark")
+                                                                .xsmall()
+                                                                .label(self.tr("common.browse"))
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.pick_theme_file(
+                                                                            false, cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        ),
+                                                ),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(spacing::MD))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(pal.text))
+                                                    .child(self.tr("pers.wp.per_monitor")),
+                                            )
+                                            .child(
+                                                Switch::new("sw-per-monitor")
+                                                    .checked(self.cfg.per_monitor_wallpapers)
+                                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                                        this.cfg.per_monitor_wallpapers = *v;
+                                                        this.persist_and_sync();
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
+                                    .when(self.cfg.per_monitor_wallpapers, |d| {
+                                        if self.daemon_status.detected_monitors.is_empty() {
+                                            d.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(pal.muted))
+                                                    .child(self.tr("pers.wp.per_monitor_empty")),
+                                            )
+                                        } else {
+                                            d.children(
+                                                self.daemon_status
+                                                    .detected_monitors
+                                                    .iter()
+                                                    .enumerate()
+                                                    .map(|(mi, (mon_id, mon_label))| {
+                                                        let slot = self
+                                                            .cfg
+                                                            .monitor_wallpapers
+                                                            .iter()
+                                                            .find(|m| m.monitor_id == *mon_id);
+                                                        let l_lbl = slot
+                                                            .filter(|s| !s.light_path.is_empty())
+                                                            .map(|s| {
+                                                                truncate_path_left(
+                                                                    &s.light_path,
+                                                                    22,
+                                                                )
+                                                            })
+                                                            .unwrap_or_else(|| {
+                                                                self.tr("common.not_set")
+                                                            });
+                                                        let d_lbl = slot
+                                                            .filter(|s| !s.dark_path.is_empty())
+                                                            .map(|s| {
+                                                                truncate_path_left(&s.dark_path, 22)
+                                                            })
+                                                            .unwrap_or_else(|| {
+                                                                self.tr("common.not_set")
+                                                            });
+                                                        let id_l = mon_id.clone();
+                                                        let lbl_l = mon_label.clone();
+                                                        let id_d = mon_id.clone();
+                                                        let lbl_d = mon_label.clone();
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap(px(spacing::MD))
+                                                            .min_w_0()
+                                                            .py(px(spacing::XS))
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(rgb(pal.text))
+                                                                    .min_w_0()
+                                                                    .overflow_hidden()
+                                                                    .whitespace_nowrap()
+                                                                    .child(truncate_text_end(
+                                                                        mon_label, 28,
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(spacing::SM))
+                                                                    .flex_shrink_0()
+                                                                    .child(
+                                                                        Button::new((
+                                                                            "mon-wp-l", mi,
+                                                                        ))
+                                                                        .xsmall()
+                                                                        .label(format!(
+                                                                            "{}: {l_lbl}",
+                                                                            self.tr("common.light")
+                                                                        ))
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                this.pick_monitor_wallpaper(
+                                                                                    id_l.clone(),
+                                                                                    lbl_l.clone(),
+                                                                                    true,
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        )),
+                                                                    )
+                                                                    .child(
+                                                                        Button::new((
+                                                                            "mon-wp-d", mi,
+                                                                        ))
+                                                                        .xsmall()
+                                                                        .label(format!(
+                                                                            "{}: {d_lbl}",
+                                                                            self.tr("common.dark")
+                                                                        ))
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                this.pick_monitor_wallpaper(
+                                                                                    id_d.clone(),
+                                                                                    lbl_d.clone(),
+                                                                                    false,
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        )),
+                                                                    ),
+                                                            )
+                                                    }),
+                                            )
+                                        }
+                                    }),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(spacing::XL))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .p(px(spacing::XXL))
+                    .rounded_lg()
+                    .bg(rgb(pal.card_bg))
+                    .border_1()
+                    .border_color(rgb(pal.border))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(spacing::XL))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(spacing::XL))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        Icon::new(IconName::MousePointer)
+                                            .size(px(sizes::ICON_XL))
+                                            .text_color(rgb(pal.muted))
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(spacing::XXS))
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(rgb(pal.text))
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .child(self.tr("pers.cur.title")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(pal.muted))
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .child(self.tr("pers.cur.desc")),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("sw-cursors")
+                                    .checked(self.cfg.switch_cursors)
+                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                        this.cfg.switch_cursors = *v;
+                                        this.persist_and_sync();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(spacing::XXXL))
+                            .w_full()
+                            .min_w_0()
+                            .opacity(cur_dim)
+                            .child(self.render_cursor_panel(true, pal, cx))
+                            .child(self.render_cursor_panel(false, pal, cx)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(spacing::LG))
+                    .p(px(spacing::XXL))
+                    .rounded_lg()
+                    .bg(rgb(pal.card_bg))
+                    .border_1()
+                    .border_color(rgb(pal.border))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(spacing::LG))
+                                    .child(
+                                        Icon::new(IconName::Palette)
+                                            .size(px(sizes::ICON_XL))
+                                            .text_color(rgb(pal.muted)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(rgb(pal.text))
+                                            .child(self.tr("pers.accent.title")),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("sw-accent")
+                                    .checked(self.cfg.switch_accent_color)
+                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                        this.cfg.switch_accent_color = *v;
+                                        this.persist_and_sync();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(spacing::SM))
+                            .child(
+                                Button::new("accent-tab-light")
+                                    .small()
+                                    .when(!edit_dark, |b| b.primary())
+                                    .label(self.tr("pers.accent.light_tab"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.accent_edit_dark = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("accent-tab-dark")
+                                    .small()
+                                    .when(edit_dark, |b| b.primary())
+                                    .label(self.tr("pers.accent.dark_tab"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.accent_edit_dark = true;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(pal.muted))
+                                    .ml(px(spacing::SM))
+                                    .child(format!(
+                                        "{}: {}",
+                                        self.tr("pers.accent.selected"),
+                                        active_hex
+                                    )),
+                            )
+                            .child(Self::render_wheel_popover(
+                                if edit_dark {
+                                    "accent-wheel-pop-d"
+                                } else {
+                                    "accent-wheel-pop-l"
+                                },
+                                self.tr("pers.accent.picker"),
+                                active_hex,
+                                active_accent_wheel,
+                                pal,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(spacing::LG))
+                            .py(px(spacing::SM))
+                            .px(px(spacing::LG))
+                            .rounded_md()
+                            .bg(rgb(pal.surface_alt))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(pal.text))
+                                            .child(if edit_dark {
+                                                self.tr("pers.accent.auto_dark")
+                                            } else {
+                                                self.tr("pers.accent.auto_light")
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(pal.muted))
+                                            .child(self.tr("pers.accent.auto_desc")),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("sw-auto-accent")
+                                    .checked(active_auto_accent)
+                                    .on_click(cx.listener(move |this, v: &bool, _, cx| {
+                                        if edit_dark {
+                                            this.cfg.dark_auto_accent = *v;
+                                        } else {
+                                            this.cfg.light_auto_accent = *v;
+                                        }
+                                        this.persist_and_sync();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(spacing::MD))
+                            .children(swatches::ACCENT.iter().enumerate().map(|(idx, hex)| {
+                                let hex_s = (*hex).to_string();
+                                let selected = active_hex.eq_ignore_ascii_case(hex);
+                                div()
+                                    .id(("swatch", idx))
+                                    .size(px(sizes::SWATCH_MD))
+                                    .rounded_md()
+                                    .bg(rgb(hex_to_u32(hex)))
+                                    .border_2()
+                                    .border_color(rgb(if selected { pal.text } else { pal.border }))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.accent_edit_dark {
+                                            this.cfg.dark_accent_hex = hex_s.clone();
+                                            this.cfg.dark_auto_accent = false;
+                                        } else {
+                                            this.cfg.light_accent_hex = hex_s.clone();
+                                            this.cfg.light_auto_accent = false;
+                                        }
+                                        this.persist_and_sync();
+                                        cx.notify();
+                                    }))
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(spacing::MD))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(pal.muted))
+                            .child(self.tr("pers.section.areas")),
+                    )
+                    .child(self.setting_card(
+                        pal,
+                        IconName::Monitor,
+                        self.tr("pers.win_mode.title"),
+                        self.tr("pers.win_mode.desc"),
+                        Self::dropdown_select(
+                            "dd-win-mode",
+                            self.tr(self.cfg.windows_mode.i18n_key()),
+                            win_mode_opts,
+                            170.0,
+                            pal,
+                            cx,
+                            |this, idx, _| {
+                                this.cfg.windows_mode = AreaBehavior::ALL[idx];
+                                this.persist_and_sync();
+                            },
+                        ),
+                    ))
+                    .child(self.setting_card(
+                        pal,
+                        IconName::Layers,
+                        self.tr("pers.app_mode.title"),
+                        self.tr("pers.app_mode.desc"),
+                        Self::dropdown_select(
+                            "dd-app-mode",
+                            self.tr(self.cfg.apps_mode.i18n_key()),
+                            app_mode_opts,
+                            170.0,
+                            pal,
+                            cx,
+                            |this, idx, _| {
+                                this.cfg.apps_mode = AreaBehavior::ALL[idx];
+                                this.persist_and_sync();
+                            },
+                        ),
+                    ))
+                    .child(self.setting_card(
+                        pal,
+                        IconName::PanelTop,
+                        self.tr("pers.title_accent.title"),
+                        self.tr("pers.title_accent.desc"),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(spacing::MD))
+                            .child(Self::dropdown_select(
+                                "dd-title-accent-scope",
+                                if self.cfg.accent_titlebar_dark_only {
+                                    dark_only_label.clone()
+                                } else {
+                                    light_only_label.clone()
+                                },
+                                titlebar_scope_opts,
+                                130.0,
+                                pal,
+                                cx,
+                                |this, idx, _| {
+                                    this.cfg.accent_titlebar_dark_only = idx == 0;
+                                    this.persist_and_sync();
+                                },
+                            ))
+                            .child(
+                                Switch::new("sw-title-accent")
+                                    .checked(self.cfg.accent_titlebar)
+                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                        this.cfg.accent_titlebar = *v;
+                                        this.persist_and_sync();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ))
+                    .child(self.setting_card(
+                        pal,
+                        IconName::PanelBottom,
+                        self.tr("pers.taskbar_accent.title"),
+                        self.tr("pers.taskbar_accent.desc"),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(spacing::MD))
+                            .child(Self::dropdown_select(
+                                "dd-taskbar-accent-scope",
+                                if self.cfg.accent_taskbar_dark_only {
+                                    dark_only_label
+                                } else {
+                                    light_only_label
+                                },
+                                taskbar_scope_opts,
+                                130.0,
+                                pal,
+                                cx,
+                                |this, idx, _| {
+                                    this.cfg.accent_taskbar_dark_only = idx == 0;
+                                    this.persist_and_sync();
+                                },
+                            ))
+                            .child(
+                                Switch::new("sw-taskbar-accent")
+                                    .checked(self.cfg.accent_taskbar)
+                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                        this.cfg.accent_taskbar = *v;
+                                        this.persist_and_sync();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ))
+                    .child(self.setting_card(
+                        pal,
+                        IconName::Timer,
+                        self.tr("pers.taskbar_delay.title"),
+                        self.tr("pers.taskbar_delay.desc"),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(spacing::SM))
+                            .child(
+                                Button::new("taskbar-delay-m")
+                                    .xsmall()
+                                    .label("-100ms")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.cfg.taskbar_switch_delay_ms =
+                                            this.cfg.taskbar_switch_delay_ms.saturating_sub(100);
+                                        let v = this.cfg.taskbar_switch_delay_ms.to_string();
+                                        this.inputs
+                                            .taskbar_delay_ms
+                                            .update(cx, |s, cx| s.set_value(v, window, cx));
+                                        this.persist_and_sync();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(self.clickable_numeric(
+                                "edit-taskbar-delay",
+                                EditField::TaskbarDelayMs,
+                                format!(
+                                    "{}{}",
+                                    self.cfg.taskbar_switch_delay_ms,
+                                    self.tr("common.ms_short")
+                                ),
+                                &self.inputs.taskbar_delay_ms,
+                                sizes::INPUT_DELAY_W,
+                                cx,
+                            ))
+                            .child(
+                                Button::new("taskbar-delay-p")
+                                    .xsmall()
+                                    .label("+100ms")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.cfg.taskbar_switch_delay_ms =
+                                            (this.cfg.taskbar_switch_delay_ms + 100).min(10_000);
+                                        let v = this.cfg.taskbar_switch_delay_ms.to_string();
+                                        this.inputs
+                                            .taskbar_delay_ms
+                                            .update(cx, |s, cx| s.set_value(v, window, cx));
+                                        this.persist_and_sync();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ))
+                    .child(self.setting_card(
+                        pal,
+                        IconName::Keyboard,
+                        self.tr("pers.touch_kb.title"),
+                        self.tr("pers.touch_kb.desc"),
+                        Switch::new("sw-touch-kb")
+                            .checked(self.cfg.switch_touch_keyboard)
+                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                this.cfg.switch_touch_keyboard = *v;
+                                this.persist_and_sync();
+                                cx.notify();
+                            })),
+                    ))
+                    .child(self.setting_card(
+                        pal,
+                        IconName::Lock,
+                        self.tr("pers.lockscreen.title"),
+                        self.tr("pers.lockscreen.desc"),
+                        Switch::new("sw-lockscreen")
+                            .checked(self.cfg.switch_lockscreen)
+                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                this.cfg.switch_lockscreen = *v;
+                                this.persist_and_sync();
+                                cx.notify();
+                            })),
+                    ))
+                    .child(self.setting_card(
+                        pal,
+                        IconName::Contrast,
+                        self.tr("pers.color_filter.title"),
+                        self.tr("pers.color_filter.desc"),
+                        Switch::new("sw-color-filter")
+                            .checked(self.cfg.dark_color_filter)
+                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                this.cfg.dark_color_filter = *v;
+                                this.persist_and_sync();
+                                cx.notify();
+                            })),
+                    )),
+            )
+    }
+}

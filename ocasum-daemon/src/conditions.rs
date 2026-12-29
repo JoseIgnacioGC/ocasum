@@ -1,5 +1,5 @@
-use crate::config::{Config, to_wide};
-use crate::logger;
+use ocasum_core::config::Config;
+use ocasum_core::win32::to_wide;
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -185,7 +185,7 @@ pub fn ensure_gpu_sampler(enabled: bool, sample_secs: u32) {
                     }
                     None => {
                         if GPU_ENABLED.load(Ordering::Relaxed) && !logged_err {
-                            logger::log("pdh gpu utilization query unavailable");
+                            tracing::warn!("pdh gpu utilization query unavailable");
                             logged_err = true;
                         }
                         GPU_UTIL_PERCENT.store(0, Ordering::Relaxed);
@@ -277,10 +277,7 @@ pub fn power_forces_dark(cfg: &Config) -> bool {
     false
 }
 
-pub fn should_block_auto_switch(cfg: &Config) -> bool {
-    if cfg.paused || is_postponed(cfg) {
-        return true;
-    }
+pub fn should_block_for_runtime_conditions(cfg: &Config) -> bool {
     if cfg.pause_on_rdp && is_remote_session() {
         return true;
     }

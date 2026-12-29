@@ -1,65 +1,65 @@
 #![windows_subsystem = "windows"]
 
+mod cli;
 mod conditions;
-mod config;
-mod logger;
+mod hotkeys;
+mod scripts;
+mod sensors;
 mod theme;
+mod tray;
+mod wallpaper;
 
-use config::{
-    Config, ForceMode, HotkeyBinding, ScheduleMode, SwitchSource, ThemeMode, load_config,
-    load_status, save_config, sync_autostart, sync_watchdog_task, to_wide, update_status,
+use anyhow::{Context, Result};
+use clap::Parser;
+use cli::DaemonCli;
+use ocasum_core::config::{
+    Config, ForceMode, ScheduleMode, SwitchSource, ThemeMode, WINDOW_CLASS, config_path,
+    load_config, load_daemon_status, logs_dir, save_config, status_path, update_daemon_status,
 };
+use ocasum_core::logger::{self, LogSettings};
+use ocasum_core::solar;
+use ocasum_core::telemetry;
+use ocasum_core::win32::{has_hkcu_run_entry, sync_daemon_autostart, sync_watchdog_task, to_wide};
+use serde::Serialize;
 use std::cell::RefCell;
 use std::env;
+use std::fs;
 use std::io::{self, Write};
-use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::thread;
+use std::time::Instant;
 use tauri_winrt_notification::{Duration as ToastDuration, Toast};
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-};
+use tracing_subscriber::filter::LevelFilter;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
-};
-use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
-};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    EnumWindows, FindWindowW, GetCursorPos, GetMessageW, GetWindowThreadProcessId,
-    IDI_APPLICATION, KillTimer, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE,
-    WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW,
+    GetWindowThreadProcessId, KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetTimer, TranslateMessage, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
+    WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 
-const WINDOW_CLASS: &str = "OcasumDaemonWindowClass";
-const ERROR_HOTKEY_ALREADY_REGISTERED: u32 = 1409;
-const HOTKEY_TOGGLE_BASE: i32 = 100;
-const HOTKEY_LIGHT_BASE: i32 = 200;
-const HOTKEY_DARK_BASE: i32 = 300;
-const HOTKEY_RESET_AUTO_BASE: i32 = 400;
-const HOTKEY_POSTPONE_BASE: i32 = 500;
-const HOTKEY_PAUSE_TOGGLE_BASE: i32 = 600;
-const MAX_HOTKEYS_PER_ACTION: usize = 16;
 const TIMER_SCHEDULE_ID: usize = 1;
 const TIMER_CONDITION_ID: usize = 2;
 const TIMER_TASKBAR_ID: usize = 3;
 const TIMER_AC_RESUME_ID: usize = 4;
-const WM_TRAY_ICON: u32 = WM_APP + 1;
-const TRAY_UID: u32 = 1001;
-const MENU_OPEN_UI: usize = 2002;
-const MENU_QUIT: usize = 2005;
+const TIMER_TELEMETRY_ID: usize = 5;
+const DEFAULT_MEM_PASSIVE_SECS: u64 = 1800;
+const DEFAULT_MEM_VERBOSE_SECS: u64 = 60;
+const WM_TIMECHANGE: u32 = 0x001E;
+const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 const PBT_APMPOWERSTATUSCHANGE: usize = 0x000A;
 const ALS_DEBOUNCE_SAMPLES: u8 = 2;
 
+unsafe extern "system" {
+    fn AttachConsole(dw_process_id: u32) -> i32;
+}
+
 struct DaemonState {
     cfg: Config,
+    started_at: Instant,
+    mem_log_enabled: bool,
     tray_visible: bool,
     last_on_ac: bool,
     pending_auto_target: Option<ThemeMode>,
@@ -88,43 +88,38 @@ fn find_daemon_window() -> HWND {
     unsafe { FindWindowW(cls.as_ptr(), null()) }
 }
 
-fn launch_ui() {
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join("ocasum-ui.exe");
-            if sibling.exists() {
-                let _ = Command::new(sibling).spawn();
-                return;
-            }
-            if let Some(root) = dir.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
-                let alt = root
-                    .join("ocasum-ui")
-                    .join("target")
-                    .join("release")
-                    .join("ocasum-ui.exe");
-                if alt.exists() {
-                    let _ = Command::new(alt).spawn();
-                }
-            }
-        }
+fn find_daemon_pid() -> Option<u32> {
+    let hwnd = find_daemon_window();
+    if hwnd.is_null() {
+        return None;
     }
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    if pid != 0 { Some(pid) } else { None }
 }
 
 fn refresh_detected_monitors() {
-    let monitors = theme::enumerate_monitors();
-    update_status(|st| {
+    let monitors = wallpaper::enumerate_monitors();
+    if let Err(e) = update_daemon_status(env!("OCASUM_VERSION"), |st| {
         st.detected_monitors = monitors;
-    });
+    }) {
+        tracing::warn!(error = %e, "failed to record detected monitors");
+    }
 }
 
 fn show_pre_switch_toast(grace_min: u32) {
-    let body = format!("Switching theme in {} min", grace_min);
+    let body = format!("Switching theme in {grace_min} min");
     thread::spawn(move || {
-        let _ = Toast::new(Toast::POWERSHELL_APP_ID)
+        if let Err(e) = Toast::new(Toast::POWERSHELL_APP_ID)
             .title("Ocasum")
             .text1(&body)
             .duration(ToastDuration::Short)
-            .show();
+            .show()
+        {
+            tracing::warn!(error = %e, "failed to display pre-switch toast");
+        }
     });
 }
 
@@ -132,119 +127,77 @@ fn is_polling_schedule(mode: ScheduleMode) -> bool {
     matches!(mode, ScheduleMode::NightLight | ScheduleMode::AmbientSensor)
 }
 
-fn make_notify_data(hwnd: HWND) -> NOTIFYICONDATAW {
-    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
-    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-    nid.hWnd = hwnd;
-    nid.uID = TRAY_UID;
-    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-    nid.uCallbackMessage = WM_TRAY_ICON;
-    let hinst = unsafe { GetModuleHandleW(null()) };
-    let custom = unsafe { LoadIconW(hinst, 1 as *const u16) };
-    nid.hIcon = if !custom.is_null() {
-        custom
-    } else {
-        unsafe { LoadIconW(null_mut(), IDI_APPLICATION) }
-    };
-    let tip = "Ocasum";
-    for (dst, ch) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
-        *dst = ch;
-    }
-    nid
-}
-
-fn update_tray(hwnd: HWND, state: &mut DaemonState) {
-    if state.cfg.show_tray_icon && !state.tray_visible {
-        let nid = make_notify_data(hwnd);
-        unsafe {
-            Shell_NotifyIconW(NIM_ADD, &nid);
-        }
-        state.tray_visible = true;
-    } else if !state.cfg.show_tray_icon && state.tray_visible {
-        let nid = make_notify_data(hwnd);
-        unsafe {
-            Shell_NotifyIconW(NIM_DELETE, &nid);
-        }
-        state.tray_visible = false;
-    }
-}
-
-fn unregister_all_hotkeys(hwnd: HWND) {
-    unsafe {
-        for i in 0..MAX_HOTKEYS_PER_ACTION as i32 {
-            UnregisterHotKey(hwnd, HOTKEY_TOGGLE_BASE + i);
-            UnregisterHotKey(hwnd, HOTKEY_LIGHT_BASE + i);
-            UnregisterHotKey(hwnd, HOTKEY_DARK_BASE + i);
-            UnregisterHotKey(hwnd, HOTKEY_RESET_AUTO_BASE + i);
-            UnregisterHotKey(hwnd, HOTKEY_POSTPONE_BASE + i);
-            UnregisterHotKey(hwnd, HOTKEY_PAUSE_TOGGLE_BASE + i);
-        }
-    }
-}
-
-fn register_hotkey_group(
+fn disable_all_active_schedules_and_tasks(
     hwnd: HWND,
-    base: i32,
-    bindings: &[HotkeyBinding],
-    conflicts: &mut Vec<String>,
+    state: &mut DaemonState,
+    keep_pause_hotkey: bool,
 ) {
-    for (i, hk) in bindings.iter().take(MAX_HOTKEYS_PER_ACTION).enumerate() {
-        if hk.vk == 0 {
-            continue;
-        }
-        let ok = unsafe { RegisterHotKey(hwnd, base + i as i32, hk.modifiers | MOD_NOREPEAT, hk.vk) };
-        if ok == 0 {
-            let err = unsafe { GetLastError() };
-            let msg = if err == ERROR_HOTKEY_ALREADY_REGISTERED {
-                format!("{} (already in use)", hk.format())
-            } else {
-                format!("{} (error {})", hk.format(), err)
-            };
-            logger::log(&format!("hotkey conflict: {}", msg));
-            conflicts.push(msg);
+    unsafe {
+        KillTimer(hwnd, TIMER_SCHEDULE_ID);
+        KillTimer(hwnd, TIMER_CONDITION_ID);
+        KillTimer(hwnd, TIMER_TASKBAR_ID);
+        KillTimer(hwnd, TIMER_AC_RESUME_ID);
+    }
+    state.pending_auto_target = None;
+    state.pending_taskbar_mode = None;
+    state.notify_deferred_target = None;
+    state.als_candidate_mode = None;
+    state.als_candidate_count = 0;
+    conditions::ensure_gpu_sampler(false, state.cfg.gpu_sample_secs);
+    if keep_pause_hotkey {
+        hotkeys::update_hotkeys(hwnd, &state.cfg);
+    } else {
+        hotkeys::unregister_all_hotkeys(hwnd);
+    }
+    if let Err(e) = sync_daemon_autostart(state.cfg.autostart && !state.cfg.paused, None) {
+        tracing::warn!(error = %e, "failed to sync autostart state");
+    }
+    thread::spawn(|| {
+        sync_watchdog_task(false);
+    });
+    tracing::info!(
+        paused = state.cfg.paused,
+        keep_pause_hotkey,
+        "disabled active schedules, timers, GPU sampler, and external tasks"
+    );
+}
+
+fn current_state_tag(cfg: &Config) -> &'static str {
+    if cfg.paused {
+        "paused"
+    } else {
+        match cfg.force_mode {
+            ForceMode::NoForce => "active",
+            ForceMode::Light => "forced_light",
+            ForceMode::Dark => "forced_dark",
         }
     }
 }
 
-fn update_hotkeys(hwnd: HWND, cfg: &Config) {
-    unregister_all_hotkeys(hwnd);
-    let mut conflicts: Vec<String> = Vec::new();
-    if cfg.hotkey_enabled {
-        register_hotkey_group(hwnd, HOTKEY_TOGGLE_BASE, &cfg.toggle_hotkeys, &mut conflicts);
-        register_hotkey_group(
-            hwnd,
-            HOTKEY_LIGHT_BASE,
-            &cfg.force_light_hotkeys,
-            &mut conflicts,
-        );
-        register_hotkey_group(
-            hwnd,
-            HOTKEY_DARK_BASE,
-            &cfg.force_dark_hotkeys,
-            &mut conflicts,
-        );
-        register_hotkey_group(
-            hwnd,
-            HOTKEY_RESET_AUTO_BASE,
-            &cfg.reset_auto_hotkeys,
-            &mut conflicts,
-        );
-        register_hotkey_group(
-            hwnd,
-            HOTKEY_POSTPONE_BASE,
-            &cfg.postpone_hotkeys,
-            &mut conflicts,
-        );
-        register_hotkey_group(
-            hwnd,
-            HOTKEY_PAUSE_TOGGLE_BASE,
-            &cfg.pause_toggle_hotkeys,
-            &mut conflicts,
-        );
+fn record_telemetry_sample(state: &DaemonState, reason: &str) {
+    if !state.mem_log_enabled {
+        return;
     }
-    update_status(|st| {
-        st.hotkey_conflicts = conflicts;
-    });
+    let tag = current_state_tag(&state.cfg);
+    if let Some(snap) =
+        telemetry::sample_current_process("daemon", env!("OCASUM_VERSION"), tag, state.started_at)
+    {
+        tracing::debug!(
+            reason,
+            state = tag,
+            working_set_kb = snap.working_set_kb,
+            peak_working_set_kb = snap.peak_working_set_kb,
+            private_bytes_kb = snap.private_bytes_kb,
+            handles = snap.handles,
+            gdi = snap.gdi_objects,
+            user = snap.user_objects,
+            uptime_secs = snap.uptime_secs,
+            "telemetry snapshot"
+        );
+        if let Err(e) = telemetry::append_memory_sample(&snap) {
+            tracing::warn!(error = %e, "failed to append memory telemetry sample");
+        }
+    }
 }
 
 fn apply_with_taskbar_timer(
@@ -277,8 +230,9 @@ fn apply_forced(hwnd: HWND, state: &mut DaemonState, mode: ThemeMode, source: Sw
         ThemeMode::Dark => ForceMode::Dark,
     };
     if let Err(e) = save_config(&state.cfg) {
-        logger::log(&format!("save_config failed: {}", e));
-        update_status(|st| st.last_error = e);
+        let msg = e.to_string();
+        tracing::error!(error = %msg, "save_config failed in apply_forced");
+        let _ = update_daemon_status(env!("OCASUM_VERSION"), |st| st.last_error = msg);
     }
     state.pending_auto_target = None;
     state.notify_deferred_target = None;
@@ -292,19 +246,24 @@ fn apply_forced(hwnd: HWND, state: &mut DaemonState, mode: ThemeMode, source: Sw
     apply_with_taskbar_timer(hwnd, state, mode, source);
 }
 
-fn postpone_next(state: &mut DaemonState) {
+fn postpone_next(hwnd: HWND, state: &mut DaemonState) {
     let duration_secs = state.cfg.postpone_duration_secs();
-    let until = conditions::now_unix_secs().saturating_add(duration_secs);
+    let now = conditions::now_unix_secs();
+    let until = now.saturating_add(duration_secs);
     state.cfg.postponed_until_epoch = until;
     state.notify_deferred_target = None;
     if let Err(e) = save_config(&state.cfg) {
-        logger::log(&format!("save_config failed: {}", e));
-        update_status(|st| st.last_error = e);
+        let msg = e.to_string();
+        tracing::error!(error = %msg, "save_config failed in postpone_next");
+        let _ = update_daemon_status(env!("OCASUM_VERSION"), |st| st.last_error = msg);
     }
-    logger::log(&format!(
-        "postponed switches for {}h {}m ({}s)",
-        state.cfg.postpone_hours, state.cfg.postpone_minutes, duration_secs
-    ));
+    tracing::info!(
+        hours = state.cfg.postpone_hours,
+        minutes = state.cfg.postpone_minutes,
+        duration_secs,
+        "postponed switches"
+    );
+    arm_schedule_timer(hwnd, &state.cfg);
 }
 
 fn arm_schedule_timer(hwnd: HWND, cfg: &Config) {
@@ -317,7 +276,11 @@ fn arm_schedule_timer(hwnd: HWND, cfg: &Config) {
                 SetTimer(hwnd, TIMER_CONDITION_ID, 30_000, None);
             }
         } else {
-            let ms = theme::ms_until_next_transition(cfg);
+            let ms = solar::ms_until_next_transition(
+                cfg,
+                sensors::cached_geo_coords(),
+                conditions::now_unix_secs(),
+            );
             unsafe {
                 SetTimer(hwnd, TIMER_SCHEDULE_ID, ms, None);
             }
@@ -326,10 +289,19 @@ fn arm_schedule_timer(hwnd: HWND, cfg: &Config) {
 }
 
 fn try_auto_apply(hwnd: HWND, state: &mut DaemonState, target: ThemeMode, source: SwitchSource) {
-    if state.cfg.force_mode != ForceMode::NoForce {
+    if state.cfg.paused || state.cfg.force_mode != ForceMode::NoForce {
         return;
     }
-    if conditions::should_block_auto_switch(&state.cfg) {
+    if conditions::is_postponed(&state.cfg) {
+        state.pending_auto_target = Some(target);
+        state.pending_auto_source = source;
+        unsafe {
+            KillTimer(hwnd, TIMER_CONDITION_ID);
+        }
+        arm_schedule_timer(hwnd, &state.cfg);
+        return;
+    }
+    if conditions::should_block_for_runtime_conditions(&state.cfg) {
         state.pending_auto_target = Some(target);
         state.pending_auto_source = source;
         unsafe {
@@ -366,11 +338,11 @@ fn try_auto_apply(hwnd: HWND, state: &mut DaemonState, target: ThemeMode, source
             state.notify_due_epoch =
                 now.saturating_add((state.cfg.notify_grace_min as u64).saturating_mul(60));
             show_pre_switch_toast(state.cfg.notify_grace_min);
-            logger::log(&format!(
-                "pre-switch toast shown; deferring {} switch by {} min",
-                target.as_str(),
-                state.cfg.notify_grace_min
-            ));
+            tracing::info!(
+                target = target.as_str(),
+                grace_min = state.cfg.notify_grace_min,
+                "pre-switch toast shown"
+            );
             unsafe {
                 SetTimer(hwnd, TIMER_CONDITION_ID, 15_000, None);
             }
@@ -391,7 +363,7 @@ fn try_auto_apply(hwnd: HWND, state: &mut DaemonState, target: ThemeMode, source
 }
 
 fn resolve_als_debounced(state: &mut DaemonState) -> Option<ThemeMode> {
-    let reading = theme::read_als_mode(&state.cfg)?;
+    let reading = sensors::read_als_mode(&state.cfg)?;
     if state.als_candidate_mode == Some(reading) {
         state.als_candidate_count = state.als_candidate_count.saturating_add(1);
     } else {
@@ -409,7 +381,7 @@ fn evaluate_power_and_schedule(hwnd: HWND, state: &mut DaemonState, source: Swit
     if state.cfg.paused || state.cfg.force_mode != ForceMode::NoForce {
         return;
     }
-    theme::refresh_geolocation_if_needed(&state.cfg);
+    sensors::refresh_geolocation_if_needed(&state.cfg);
     if conditions::power_forces_dark(&state.cfg) {
         let eff_source = match source {
             SwitchSource::Resume => SwitchSource::Resume,
@@ -424,17 +396,21 @@ fn evaluate_power_and_schedule(hwnd: HWND, state: &mut DaemonState, source: Swit
             match resolve_als_debounced(state) {
                 Some(m) => m,
                 None => {
-                    if theme::read_als_mode(&state.cfg).is_some() {
+                    if sensors::read_als_mode(&state.cfg).is_some() {
                         arm_schedule_timer(hwnd, &state.cfg);
                         return;
                     }
-                    theme::scheduled_mode(&state.cfg)
+                    solar::scheduled_mode_fallback(&state.cfg, sensors::cached_geo_coords(), None)
                 }
             }
         } else {
             state.als_candidate_mode = None;
             state.als_candidate_count = 0;
-            theme::scheduled_mode(&state.cfg)
+            solar::scheduled_mode_fallback(
+                &state.cfg,
+                sensors::cached_geo_coords(),
+                sensors::read_als_mode(&state.cfg),
+            )
         };
         try_auto_apply(hwnd, state, target, source);
         arm_schedule_timer(hwnd, &state.cfg);
@@ -445,114 +421,32 @@ fn reset_to_auto(hwnd: HWND, state: &mut DaemonState) {
     state.cfg.force_mode = ForceMode::NoForce;
     state.notify_deferred_target = None;
     if let Err(e) = save_config(&state.cfg) {
-        logger::log(&format!("save_config failed: {}", e));
-        update_status(|st| st.last_error = e);
+        let msg = e.to_string();
+        tracing::error!(error = %msg, "save_config failed in reset_to_auto");
+        let _ = update_daemon_status(env!("OCASUM_VERSION"), |st| st.last_error = msg);
     }
-    logger::log("reset force_mode to auto");
+    tracing::info!("reset force_mode to auto");
     evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule);
 }
 
 fn toggle_paused(hwnd: HWND, state: &mut DaemonState) {
     state.cfg.paused = !state.cfg.paused;
     if let Err(e) = save_config(&state.cfg) {
-        logger::log(&format!("save_config failed: {}", e));
-        update_status(|st| st.last_error = e);
+        let msg = e.to_string();
+        tracing::error!(error = %msg, "save_config failed in toggle_paused");
+        let _ = update_daemon_status(env!("OCASUM_VERSION"), |st| st.last_error = msg);
     }
     if state.cfg.paused {
-        state.pending_auto_target = None;
-        state.notify_deferred_target = None;
-        unsafe {
-            KillTimer(hwnd, TIMER_SCHEDULE_ID);
-            KillTimer(hwnd, TIMER_CONDITION_ID);
-            KillTimer(hwnd, TIMER_AC_RESUME_ID);
-        }
-        logger::log("daemon paused");
+        disable_all_active_schedules_and_tasks(hwnd, state, true);
     } else {
-        logger::log("daemon resumed");
-        evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule);
-    }
-}
-
-fn collect_ui_pids() -> Vec<u32> {
-    let mut pids = Vec::new();
-    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snap.is_null() || snap as isize == -1 {
-        return pids;
-    }
-    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
-    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-    if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
-        loop {
-            let len = entry
-                .szExeFile
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(entry.szExeFile.len());
-            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-            if name.eq_ignore_ascii_case("ocasum-ui.exe") {
-                pids.push(entry.th32ProcessID);
-            }
-            if unsafe { Process32NextW(snap, &mut entry) } == 0 {
-                break;
-            }
-        }
-    }
-    unsafe {
-        CloseHandle(snap);
-    }
-    pids
-}
-
-unsafe extern "system" fn close_matching_pid_window(hwnd: HWND, lparam: LPARAM) -> i32 {
-    let pids = unsafe { &*(lparam as *const Vec<u32>) };
-    let mut pid: u32 = 0;
-    unsafe {
-        GetWindowThreadProcessId(hwnd, &mut pid);
-    }
-    if pid != 0 && pids.contains(&pid) {
-        unsafe {
-            PostMessageW(hwnd, WM_CLOSE, 0, 0);
-        }
-    }
-    1
-}
-
-fn close_open_ui() {
-    let pids = collect_ui_pids();
-    if !pids.is_empty() {
-        unsafe {
-            EnumWindows(
-                Some(close_matching_pid_window),
-                &pids as *const Vec<u32> as LPARAM,
-            );
-        }
-    }
-}
-
-fn show_tray_menu(hwnd: HWND) {
-    let hmenu = unsafe { CreatePopupMenu() };
-    if hmenu.is_null() {
-        return;
-    }
-    let label_ui = to_wide("Open");
-    let label_quit = to_wide("Exit");
-    unsafe {
-        AppendMenuW(hmenu, MF_STRING, MENU_OPEN_UI, label_ui.as_ptr());
-        AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
-        AppendMenuW(hmenu, MF_STRING, MENU_QUIT, label_quit.as_ptr());
-        let mut pt: POINT = std::mem::zeroed();
-        GetCursorPos(&mut pt);
-        SetForegroundWindow(hwnd);
-        TrackPopupMenu(
-            hmenu,
-            TPM_LEFTALIGN | TPM_BOTTOMALIGN,
-            pt.x,
-            pt.y,
-            0,
-            hwnd,
-            null(),
+        let _ = sync_daemon_autostart(state.cfg.autostart, None);
+        conditions::ensure_gpu_sampler(
+            state.cfg.skip_on_games && state.cfg.gpu_gaming_enabled,
+            state.cfg.gpu_sample_secs,
         );
-        DestroyMenu(hmenu);
+        hotkeys::update_hotkeys(hwnd, &state.cfg);
+        tracing::info!("daemon resumed");
+        evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule);
     }
 }
 
@@ -570,29 +464,35 @@ unsafe extern "system" fn wnd_proc(
 
         if msg == state.msg_reload {
             state.cfg = load_config();
-            logger::set_enabled(state.cfg.logging_enabled);
-            logger::log("config reloaded");
-            sync_autostart(state.cfg.autostart);
-            sync_watchdog_task(state.cfg.autostart);
-            conditions::ensure_gpu_sampler(
-                state.cfg.skip_on_games && state.cfg.gpu_gaming_enabled,
-                state.cfg.gpu_sample_secs,
-            );
+            logger::set_enabled("ocasum-daemon", state.cfg.logging_enabled);
+            tracing::info!("config reloaded");
             refresh_detected_monitors();
-            theme::refresh_geolocation_if_needed(&state.cfg);
-            update_hotkeys(hwnd, &state.cfg);
-            update_tray(hwnd, state);
+            sensors::refresh_geolocation_if_needed(&state.cfg);
+            tray::sync_tray(hwnd, state.cfg.show_tray_icon, &mut state.tray_visible);
             state.als_candidate_mode = None;
             state.als_candidate_count = 0;
-            if state.cfg.paused || state.cfg.force_mode != ForceMode::NoForce {
-                state.notify_deferred_target = None;
-                unsafe {
-                    KillTimer(hwnd, TIMER_SCHEDULE_ID);
-                    KillTimer(hwnd, TIMER_CONDITION_ID);
-                    KillTimer(hwnd, TIMER_AC_RESUME_ID);
-                }
+            if state.cfg.paused {
+                disable_all_active_schedules_and_tasks(hwnd, state, true);
             } else {
-                arm_schedule_timer(hwnd, &state.cfg);
+                let _ = sync_daemon_autostart(state.cfg.autostart, None);
+                thread::spawn(|| {
+                    sync_watchdog_task(false);
+                });
+                conditions::ensure_gpu_sampler(
+                    state.cfg.skip_on_games && state.cfg.gpu_gaming_enabled,
+                    state.cfg.gpu_sample_secs,
+                );
+                hotkeys::update_hotkeys(hwnd, &state.cfg);
+                if state.cfg.force_mode != ForceMode::NoForce {
+                    state.notify_deferred_target = None;
+                    unsafe {
+                        KillTimer(hwnd, TIMER_SCHEDULE_ID);
+                        KillTimer(hwnd, TIMER_CONDITION_ID);
+                        KillTimer(hwnd, TIMER_AC_RESUME_ID);
+                    }
+                } else {
+                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule);
+                }
             }
             return true;
         }
@@ -614,18 +514,17 @@ unsafe extern "system" fn wnd_proc(
             return true;
         }
         if msg == state.msg_postpone {
-            postpone_next(state);
+            postpone_next(hwnd, state);
             return true;
         }
         if msg == state.msg_quit {
-            logger::log("daemon exiting");
-            if state.tray_visible {
-                let nid = make_notify_data(hwnd);
-                unsafe {
-                    Shell_NotifyIconW(NIM_DELETE, &nid);
-                }
-                state.tray_visible = false;
+            tracing::info!("daemon exiting");
+            record_telemetry_sample(state, "shutdown");
+            disable_all_active_schedules_and_tasks(hwnd, state, false);
+            unsafe {
+                KillTimer(hwnd, TIMER_TELEMETRY_ID);
             }
+            tray::remove_tray(hwnd, &mut state.tray_visible);
             unsafe {
                 PostQuitMessage(0);
             }
@@ -635,24 +534,34 @@ unsafe extern "system" fn wnd_proc(
         match msg {
             WM_HOTKEY => {
                 let id = wparam as i32;
-                let max = MAX_HOTKEYS_PER_ACTION as i32;
-                if (HOTKEY_TOGGLE_BASE..HOTKEY_TOGGLE_BASE + max).contains(&id) {
+                let max = hotkeys::MAX_HOTKEYS_PER_ACTION as i32;
+                if (hotkeys::HOTKEY_TOGGLE_BASE..hotkeys::HOTKEY_TOGGLE_BASE + max).contains(&id) {
                     let next = theme::current_mode().toggled();
                     apply_forced(hwnd, state, next, SwitchSource::Hotkey);
                     true
-                } else if (HOTKEY_LIGHT_BASE..HOTKEY_LIGHT_BASE + max).contains(&id) {
+                } else if (hotkeys::HOTKEY_LIGHT_BASE..hotkeys::HOTKEY_LIGHT_BASE + max)
+                    .contains(&id)
+                {
                     apply_forced(hwnd, state, ThemeMode::Light, SwitchSource::Hotkey);
                     true
-                } else if (HOTKEY_DARK_BASE..HOTKEY_DARK_BASE + max).contains(&id) {
+                } else if (hotkeys::HOTKEY_DARK_BASE..hotkeys::HOTKEY_DARK_BASE + max).contains(&id)
+                {
                     apply_forced(hwnd, state, ThemeMode::Dark, SwitchSource::Hotkey);
                     true
-                } else if (HOTKEY_RESET_AUTO_BASE..HOTKEY_RESET_AUTO_BASE + max).contains(&id) {
+                } else if (hotkeys::HOTKEY_RESET_AUTO_BASE..hotkeys::HOTKEY_RESET_AUTO_BASE + max)
+                    .contains(&id)
+                {
                     reset_to_auto(hwnd, state);
                     true
-                } else if (HOTKEY_POSTPONE_BASE..HOTKEY_POSTPONE_BASE + max).contains(&id) {
-                    postpone_next(state);
+                } else if (hotkeys::HOTKEY_POSTPONE_BASE..hotkeys::HOTKEY_POSTPONE_BASE + max)
+                    .contains(&id)
+                {
+                    postpone_next(hwnd, state);
                     true
-                } else if (HOTKEY_PAUSE_TOGGLE_BASE..HOTKEY_PAUSE_TOGGLE_BASE + max).contains(&id) {
+                } else if (hotkeys::HOTKEY_PAUSE_TOGGLE_BASE
+                    ..hotkeys::HOTKEY_PAUSE_TOGGLE_BASE + max)
+                    .contains(&id)
+                {
                     toggle_paused(hwnd, state);
                     true
                 } else {
@@ -699,15 +608,31 @@ unsafe extern "system" fn wnd_proc(
                 evaluate_power_and_schedule(hwnd, state, SwitchSource::Battery);
                 true
             }
+            WM_TIMER if wparam == TIMER_TELEMETRY_ID => {
+                record_telemetry_sample(state, "periodic");
+                true
+            }
+            WM_TIMECHANGE => {
+                tracing::info!("system clock or timezone changed; re-evaluating schedule");
+                if !state.cfg.paused && state.cfg.force_mode == ForceMode::NoForce {
+                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule);
+                }
+                true
+            }
             WM_POWERBROADCAST if wparam == PBT_APMRESUMEAUTOMATIC => {
                 state.last_on_ac = conditions::is_on_ac_power();
-                evaluate_power_and_schedule(hwnd, state, SwitchSource::Resume);
+                if !state.cfg.paused && state.cfg.force_mode == ForceMode::NoForce {
+                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Resume);
+                }
                 true
             }
             WM_POWERBROADCAST if wparam == PBT_APMPOWERSTATUSCHANGE => {
                 let now_on_ac = conditions::is_on_ac_power();
                 let plugged_in = !state.last_on_ac && now_on_ac;
                 state.last_on_ac = now_on_ac;
+                if state.cfg.paused || state.cfg.force_mode != ForceMode::NoForce {
+                    return true;
+                }
                 if plugged_in && state.cfg.ac_resume_delay_secs > 0 {
                     unsafe {
                         KillTimer(hwnd, TIMER_AC_RESUME_ID);
@@ -718,10 +643,10 @@ unsafe extern "system" fn wnd_proc(
                             None,
                         );
                     }
-                    logger::log(&format!(
-                        "AC power restored; delaying re-evaluation by {}s",
-                        state.cfg.ac_resume_delay_secs
-                    ));
+                    tracing::info!(
+                        delay_secs = state.cfg.ac_resume_delay_secs,
+                        "AC power restored; delaying re-evaluation"
+                    );
                 } else {
                     unsafe {
                         KillTimer(hwnd, TIMER_AC_RESUME_ID);
@@ -730,29 +655,28 @@ unsafe extern "system" fn wnd_proc(
                 }
                 true
             }
-            WM_TRAY_ICON => {
+            tray::WM_TRAY_ICON => {
                 let ev = (lparam & 0xFFFF) as u32;
                 if ev == WM_RBUTTONUP {
-                    show_tray_menu(hwnd);
+                    tray::show_tray_menu(hwnd);
                 } else if ev == WM_LBUTTONUP {
-                    launch_ui();
+                    tray::launch_ui();
                 }
                 true
             }
             WM_COMMAND => {
                 let id = wparam & 0xFFFF;
                 match id {
-                    MENU_OPEN_UI => launch_ui(),
-                    MENU_QUIT => {
-                        logger::log("daemon exiting from tray");
-                        close_open_ui();
-                        if state.tray_visible {
-                            let nid = make_notify_data(hwnd);
-                            unsafe {
-                                Shell_NotifyIconW(NIM_DELETE, &nid);
-                            }
-                            state.tray_visible = false;
+                    tray::MENU_OPEN_UI => tray::launch_ui(),
+                    tray::MENU_QUIT => {
+                        tracing::info!("daemon exiting from tray");
+                        record_telemetry_sample(state, "tray_quit");
+                        tray::close_open_ui();
+                        disable_all_active_schedules_and_tasks(hwnd, state, false);
+                        unsafe {
+                            KillTimer(hwnd, TIMER_TELEMETRY_ID);
                         }
+                        tray::remove_tray(hwnd, &mut state.tray_visible);
                         unsafe {
                             PostQuitMessage(0);
                         }
@@ -762,20 +686,11 @@ unsafe extern "system" fn wnd_proc(
                 true
             }
             WM_DESTROY => {
-                unregister_all_hotkeys(hwnd);
+                disable_all_active_schedules_and_tasks(hwnd, state, false);
                 unsafe {
-                    KillTimer(hwnd, TIMER_SCHEDULE_ID);
-                    KillTimer(hwnd, TIMER_CONDITION_ID);
-                    KillTimer(hwnd, TIMER_TASKBAR_ID);
-                    KillTimer(hwnd, TIMER_AC_RESUME_ID);
+                    KillTimer(hwnd, TIMER_TELEMETRY_ID);
                 }
-                if state.tray_visible {
-                    let nid = make_notify_data(hwnd);
-                    unsafe {
-                        Shell_NotifyIconW(NIM_DELETE, &nid);
-                    }
-                    state.tray_visible = false;
-                }
+                tray::remove_tray(hwnd, &mut state.tray_visible);
                 unsafe {
                     PostQuitMessage(0);
                 }
@@ -792,129 +707,312 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-fn handle_cli_command(arg: &str) -> bool {
-    let hwnd = find_daemon_window();
-    let mut cfg = load_config();
-    match arg {
-        "--toggle" => {
-            if !hwnd.is_null() {
-                let m = unsafe { RegisterWindowMessageW(to_wide("OCASUM_TOGGLE_NOW").as_ptr()) };
-                unsafe { PostMessageW(hwnd, m, 0, 0) };
-            } else {
-                let next = theme::current_mode().toggled();
-                cfg.force_mode = match next {
-                    ThemeMode::Light => ForceMode::Light,
-                    ThemeMode::Dark => ForceMode::Dark,
-                };
-                let _ = save_config(&cfg);
-                if theme::apply_mode(next, &cfg, SwitchSource::Manual) {
-                    theme::apply_taskbar_accent(next, &cfg);
-                }
-            }
-            true
-        }
-        "--light" => {
-            if !hwnd.is_null() {
-                let m = unsafe { RegisterWindowMessageW(to_wide("OCASUM_APPLY_LIGHT").as_ptr()) };
-                unsafe { PostMessageW(hwnd, m, 0, 0) };
-            } else {
-                cfg.force_mode = ForceMode::Light;
-                let _ = save_config(&cfg);
-                if theme::apply_mode(ThemeMode::Light, &cfg, SwitchSource::Manual) {
-                    theme::apply_taskbar_accent(ThemeMode::Light, &cfg);
-                }
-            }
-            true
-        }
-        "--dark" => {
-            if !hwnd.is_null() {
-                let m = unsafe { RegisterWindowMessageW(to_wide("OCASUM_APPLY_DARK").as_ptr()) };
-                unsafe { PostMessageW(hwnd, m, 0, 0) };
-            } else {
-                cfg.force_mode = ForceMode::Dark;
-                let _ = save_config(&cfg);
-                if theme::apply_mode(ThemeMode::Dark, &cfg, SwitchSource::Manual) {
-                    theme::apply_taskbar_accent(ThemeMode::Dark, &cfg);
-                }
-            }
-            true
-        }
-        "--reset-auto" => {
-            if !hwnd.is_null() {
-                let m = unsafe { RegisterWindowMessageW(to_wide("OCASUM_RESET_AUTO").as_ptr()) };
-                unsafe { PostMessageW(hwnd, m, 0, 0) };
-            } else {
-                cfg.force_mode = ForceMode::NoForce;
-                let _ = save_config(&cfg);
-                if !cfg.paused && cfg.schedule_enabled {
-                    let target = if conditions::power_forces_dark(&cfg) {
-                        ThemeMode::Dark
-                    } else {
-                        theme::scheduled_mode(&cfg)
-                    };
-                    if theme::apply_mode(target, &cfg, SwitchSource::Schedule) {
-                        theme::apply_taskbar_accent(target, &cfg);
-                    }
-                }
-            }
-            true
-        }
-        "--postpone" => {
-            if !hwnd.is_null() {
-                let m = unsafe { RegisterWindowMessageW(to_wide("OCASUM_POSTPONE").as_ptr()) };
-                unsafe { PostMessageW(hwnd, m, 0, 0) };
-            } else {
-                let until = conditions::now_unix_secs().saturating_add(cfg.postpone_duration_secs());
-                cfg.postponed_until_epoch = until;
-                let _ = save_config(&cfg);
-            }
-            true
-        }
-        "--status" => {
-            let st = load_status();
-            if let Ok(text) = toml::to_string_pretty(&st) {
-                let _ = io::stdout().write_all(text.as_bytes());
-                let _ = io::stdout().flush();
-            }
-            true
-        }
-        "--reload" => {
-            if !hwnd.is_null() {
-                let m = unsafe { RegisterWindowMessageW(to_wide("OCASUM_RELOAD_CONFIG").as_ptr()) };
-                unsafe { PostMessageW(hwnd, m, 0, 0) };
-            }
-            true
-        }
-        "--quit" => {
-            if !hwnd.is_null() {
-                let m = unsafe { RegisterWindowMessageW(to_wide("OCASUM_QUIT").as_ptr()) };
-                unsafe { PostMessageW(hwnd, m, 0, 0) };
-            }
-            true
-        }
-        _ => false,
+#[derive(Serialize)]
+struct DiagnoseReport {
+    version: String,
+    daemon_exe: String,
+    config_path: String,
+    config_exists: bool,
+    status_path: String,
+    logs_dir: String,
+    crashes_dir: String,
+    paused: bool,
+    autostart_configured: bool,
+    autostart_registry_present: bool,
+    schedule_enabled: bool,
+    schedule_mode: String,
+    force_mode: String,
+    logging_enabled: bool,
+    daemon_pid: Option<u32>,
+    ui_pids: Vec<u32>,
+    recent_log_files: Vec<String>,
+    crash_files: Vec<String>,
+    last_error: String,
+    hotkey_conflicts: Vec<String>,
+    detected_monitors: Vec<(String, String)>,
+}
+
+fn list_dir_names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+fn build_diagnose_report(cfg: &Config) -> DiagnoseReport {
+    let st = load_daemon_status(env!("OCASUM_VERSION"));
+    let daemon_exe = env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let cfg_p = config_path();
+    let st_p = status_path();
+    let logs_p = logs_dir();
+    let crash_p = ocasum_core::config::crashes_dir();
+    DiagnoseReport {
+        version: String::from(env!("OCASUM_VERSION")),
+        daemon_exe,
+        config_path: cfg_p.to_string_lossy().to_string(),
+        config_exists: cfg_p.exists(),
+        status_path: st_p.to_string_lossy().to_string(),
+        logs_dir: logs_p.to_string_lossy().to_string(),
+        crashes_dir: crash_p.to_string_lossy().to_string(),
+        paused: cfg.paused,
+        autostart_configured: cfg.autostart,
+        autostart_registry_present: has_hkcu_run_entry("OcasumDaemon"),
+        schedule_enabled: cfg.schedule_enabled,
+        schedule_mode: format!("{:?}", cfg.schedule_mode),
+        force_mode: format!("{:?}", cfg.force_mode),
+        logging_enabled: cfg.logging_enabled,
+        daemon_pid: find_daemon_pid(),
+        ui_pids: tray::collect_ui_pids(),
+        recent_log_files: list_dir_names(&logs_p),
+        crash_files: list_dir_names(&crash_p),
+        last_error: st.last_error,
+        hotkey_conflicts: st.hotkey_conflicts,
+        detected_monitors: st.detected_monitors,
     }
 }
 
-fn main() {
-    if let Some(arg) = env::args().nth(1) {
-        if handle_cli_command(&arg) {
-            return;
+fn print_stdout(text: &str) {
+    let _ = io::stdout().write_all(text.as_bytes());
+    if !text.ends_with('\n') {
+        let _ = io::stdout().write_all(b"\n");
+    }
+    let _ = io::stdout().flush();
+}
+
+fn handle_cli_actions(cli: &DaemonCli) -> bool {
+    let hwnd = find_daemon_window();
+    let mut cfg = load_config();
+
+    if cli.reset_stats {
+        match telemetry::reset_memory_stats() {
+            Ok(()) => print_stdout("Cleared recorded memory telemetry history."),
+            Err(e) => print_stdout(&format!("Failed to clear telemetry history: {e}")),
         }
+        return true;
     }
 
+    if cli.stats {
+        let live_daemon = find_daemon_pid().and_then(|pid| {
+            telemetry::sample_pid(pid, "daemon", env!("OCASUM_VERSION"), "running")
+        });
+        let live_ui = tray::collect_ui_pids().into_iter().next().and_then(|pid| {
+            telemetry::sample_pid(pid, "ui", env!("OCASUM_VERSION"), "running")
+        });
+        let report = telemetry::build_stats_report(cli.days, live_daemon, live_ui);
+        print_stdout(&telemetry::format_stats_report(&report, cli.json));
+        return true;
+    }
+
+    if cli.diagnose {
+        let report = build_diagnose_report(&cfg);
+        if cli.json {
+            print_stdout(&serde_json::to_string_pretty(&report).unwrap_or_else(|_| String::from("{}")));
+        } else {
+            let text =
+                toml::to_string_pretty(&load_daemon_status(env!("OCASUM_VERSION"))).unwrap_or_default();
+            print_stdout(&format!(
+                "Ocasum Daemon v{}\nExecutable: {}\nConfig: {} (exists={})\nLogs: {}\nCrashes: {}\nPaused: {}\nAutostart: cfg={} reg={}\nSchedule: enabled={} mode={} force={}\nDaemon PID: {:?}\nUI PIDs: {:?}\nLog files: {:?}\nCrash files: {:?}\n\n[status.toml]\n{}",
+                report.version,
+                report.daemon_exe,
+                report.config_path,
+                report.config_exists,
+                report.logs_dir,
+                report.crashes_dir,
+                report.paused,
+                report.autostart_configured,
+                report.autostart_registry_present,
+                report.schedule_enabled,
+                report.schedule_mode,
+                report.force_mode,
+                report.daemon_pid,
+                report.ui_pids,
+                report.recent_log_files,
+                report.crash_files,
+                text
+            ));
+        }
+        return true;
+    }
+
+    if cli.toggle {
+        if !hwnd.is_null() {
+            let m = unsafe { RegisterWindowMessageW(to_wide("OCASUM_TOGGLE_NOW").as_ptr()) };
+            unsafe { PostMessageW(hwnd, m, 0, 0) };
+        } else {
+            let next = theme::current_mode().toggled();
+            cfg.force_mode = match next {
+                ThemeMode::Light => ForceMode::Light,
+                ThemeMode::Dark => ForceMode::Dark,
+            };
+            let _ = save_config(&cfg);
+            if theme::apply_mode(next, &cfg, SwitchSource::Manual) {
+                theme::apply_taskbar_accent(next, &cfg);
+            }
+        }
+        return true;
+    }
+    if cli.light {
+        if !hwnd.is_null() {
+            let m = unsafe { RegisterWindowMessageW(to_wide("OCASUM_APPLY_LIGHT").as_ptr()) };
+            unsafe { PostMessageW(hwnd, m, 0, 0) };
+        } else {
+            cfg.force_mode = ForceMode::Light;
+            let _ = save_config(&cfg);
+            if theme::apply_mode(ThemeMode::Light, &cfg, SwitchSource::Manual) {
+                theme::apply_taskbar_accent(ThemeMode::Light, &cfg);
+            }
+        }
+        return true;
+    }
+    if cli.dark {
+        if !hwnd.is_null() {
+            let m = unsafe { RegisterWindowMessageW(to_wide("OCASUM_APPLY_DARK").as_ptr()) };
+            unsafe { PostMessageW(hwnd, m, 0, 0) };
+        } else {
+            cfg.force_mode = ForceMode::Dark;
+            let _ = save_config(&cfg);
+            if theme::apply_mode(ThemeMode::Dark, &cfg, SwitchSource::Manual) {
+                theme::apply_taskbar_accent(ThemeMode::Dark, &cfg);
+            }
+        }
+        return true;
+    }
+    if cli.reset_auto {
+        if !hwnd.is_null() {
+            let m = unsafe { RegisterWindowMessageW(to_wide("OCASUM_RESET_AUTO").as_ptr()) };
+            unsafe { PostMessageW(hwnd, m, 0, 0) };
+        } else {
+            cfg.force_mode = ForceMode::NoForce;
+            let _ = save_config(&cfg);
+            if !cfg.paused && cfg.schedule_enabled {
+                let target = if conditions::power_forces_dark(&cfg) {
+                    ThemeMode::Dark
+                } else {
+                    solar::scheduled_mode_fallback(&cfg, sensors::cached_geo_coords(), None)
+                };
+                if theme::apply_mode(target, &cfg, SwitchSource::Schedule) {
+                    theme::apply_taskbar_accent(target, &cfg);
+                }
+            }
+        }
+        return true;
+    }
+    if cli.postpone {
+        if !hwnd.is_null() {
+            let m = unsafe { RegisterWindowMessageW(to_wide("OCASUM_POSTPONE").as_ptr()) };
+            unsafe { PostMessageW(hwnd, m, 0, 0) };
+        } else {
+            let until = conditions::now_unix_secs().saturating_add(cfg.postpone_duration_secs());
+            cfg.postponed_until_epoch = until;
+            let _ = save_config(&cfg);
+        }
+        return true;
+    }
+    if cli.pause {
+        cfg.paused = true;
+        let _ = save_config(&cfg);
+        let _ = sync_daemon_autostart(false, None);
+        sync_watchdog_task(false);
+        if !hwnd.is_null() {
+            let m = unsafe { RegisterWindowMessageW(to_wide("OCASUM_RELOAD_CONFIG").as_ptr()) };
+            unsafe { PostMessageW(hwnd, m, 0, 0) };
+        }
+        return true;
+    }
+    if cli.resume {
+        cfg.paused = false;
+        let _ = save_config(&cfg);
+        let _ = sync_daemon_autostart(cfg.autostart, None);
+        if !hwnd.is_null() {
+            let m = unsafe { RegisterWindowMessageW(to_wide("OCASUM_RELOAD_CONFIG").as_ptr()) };
+            unsafe { PostMessageW(hwnd, m, 0, 0) };
+        }
+        return true;
+    }
+    if cli.status {
+        let st = load_daemon_status(env!("OCASUM_VERSION"));
+        let text = if cli.json {
+            serde_json::to_string_pretty(&st).unwrap_or_else(|_| String::from("{}"))
+        } else {
+            toml::to_string_pretty(&st).unwrap_or_default()
+        };
+        print_stdout(&text);
+        return true;
+    }
+    if cli.reload {
+        if !hwnd.is_null() {
+            let m = unsafe { RegisterWindowMessageW(to_wide("OCASUM_RELOAD_CONFIG").as_ptr()) };
+            unsafe { PostMessageW(hwnd, m, 0, 0) };
+        }
+        return true;
+    }
+    if cli.quit {
+        if !hwnd.is_null() {
+            let m = unsafe { RegisterWindowMessageW(to_wide("OCASUM_QUIT").as_ptr()) };
+            unsafe { PostMessageW(hwnd, m, 0, 0) };
+        }
+        sync_watchdog_task(false);
+        return true;
+    }
+    false
+}
+
+fn run_daemon(cli: DaemonCli, started_at: Instant) -> Result<()> {
+    if handle_cli_actions(&cli) {
+        return Ok(());
+    }
     if !find_daemon_window().is_null() {
-        return;
+        return Ok(());
     }
 
     let cfg = load_config();
-    logger::set_enabled(cfg.logging_enabled);
-    logger::log(&format!("daemon started v{}", env!("OCASUM_VERSION")));
-    sync_autostart(cfg.autostart);
-    sync_watchdog_task(cfg.autostart);
-    conditions::ensure_gpu_sampler(cfg.skip_on_games && cfg.gpu_gaming_enabled, cfg.gpu_sample_secs);
+    let resolved_level = cli.resolved_log_level(cfg.logging_enabled);
+    logger::init(LogSettings {
+        enabled: resolved_level.is_some(),
+        level: resolved_level.unwrap_or(LevelFilter::OFF),
+        json: cli.log_json,
+        stdout: cli.log_stdout,
+        file_stem: "ocasum-daemon",
+    });
+    logger::install_crash_hook("daemon", env!("OCASUM_VERSION"), started_at);
+    tracing::info!(
+        version = env!("OCASUM_VERSION"),
+        paused = cfg.paused,
+        schedule_mode = ?cfg.schedule_mode,
+        logging_enabled = cfg.logging_enabled,
+        "daemon started"
+    );
+
+    let mem_log_enabled = !cli.no_mem_log;
+    let mem_interval_secs = cli.mem_interval.map(|s| s.max(5)).unwrap_or_else(|| {
+        if cli.log_mem || cli.trace || cli.verbose > 0 || cfg.logging_enabled {
+            DEFAULT_MEM_VERBOSE_SECS
+        } else {
+            DEFAULT_MEM_PASSIVE_SECS
+        }
+    });
+
+    if cfg.paused {
+        let _ = sync_daemon_autostart(false, None);
+        sync_watchdog_task(false);
+        conditions::ensure_gpu_sampler(false, cfg.gpu_sample_secs);
+    } else {
+        let _ = sync_daemon_autostart(cfg.autostart, None);
+        sync_watchdog_task(false);
+        conditions::ensure_gpu_sampler(
+            cfg.skip_on_games && cfg.gpu_gaming_enabled,
+            cfg.gpu_sample_secs,
+        );
+    }
     refresh_detected_monitors();
-    theme::refresh_geolocation_if_needed(&cfg);
+    sensors::refresh_geolocation_if_needed(&cfg);
 
     let msg_reload = unsafe { RegisterWindowMessageW(to_wide("OCASUM_RELOAD_CONFIG").as_ptr()) };
     let msg_toggle = unsafe { RegisterWindowMessageW(to_wide("OCASUM_TOGGLE_NOW").as_ptr()) };
@@ -959,13 +1057,13 @@ fn main() {
             null(),
         )
     };
-    if hwnd.is_null() {
-        return;
-    }
+    anyhow::ensure!(!hwnd.is_null(), "failed to create hidden daemon window");
 
     STATE.with(|cell| {
         let mut st = DaemonState {
             cfg,
+            started_at,
+            mem_log_enabled,
             tray_visible: false,
             last_on_ac: conditions::is_on_ac_power(),
             pending_auto_target: None,
@@ -984,9 +1082,20 @@ fn main() {
             msg_postpone,
             msg_quit,
         };
-        update_hotkeys(hwnd, &st.cfg);
-        update_tray(hwnd, &mut st);
-        evaluate_power_and_schedule(hwnd, &mut st, SwitchSource::Schedule);
+        hotkeys::update_hotkeys(hwnd, &st.cfg);
+        tray::sync_tray(hwnd, st.cfg.show_tray_icon, &mut st.tray_visible);
+        if !st.cfg.paused {
+            evaluate_power_and_schedule(hwnd, &mut st, SwitchSource::Schedule);
+        }
+        record_telemetry_sample(&st, "startup");
+        if st.mem_log_enabled {
+            let interval_ms = mem_interval_secs
+                .saturating_mul(1000)
+                .min(u32::MAX as u64) as u32;
+            unsafe {
+                SetTimer(hwnd, TIMER_TELEMETRY_ID, interval_ms, None);
+            }
+        }
         *cell.borrow_mut() = Some(st);
     });
 
@@ -996,5 +1105,27 @@ fn main() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+    Ok(())
+}
+
+fn main() {
+    let started_at = Instant::now();
+    if env::args_os().len() > 1 {
+        unsafe {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+    let cli = match DaemonCli::try_parse() {
+        Ok(c) => c,
+        Err(e) => {
+            let code = e.exit_code();
+            let _ = e.print();
+            std::process::exit(code);
+        }
+    };
+    if let Err(err) = run_daemon(cli, started_at).context("ocasum-daemon failed") {
+        tracing::error!(error = ?err, "daemon terminated with error");
+        std::process::exit(1);
     }
 }

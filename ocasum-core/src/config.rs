@@ -1,16 +1,23 @@
-use crate::tokens::{brand, colors};
+use crate::error::{CoreResult, OcasumError};
+use crate::win32::current_windows_is_light;
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::PathBuf;
-use std::ptr::null_mut;
-use windows_sys::Win32::System::Registry::{
-    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
-    RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const APP_NAME: &str = "Ocasum";
+pub const WINDOW_CLASS: &str = "OcasumDaemonWindowClass";
+pub const DAEMON_EXE: &str = "ocasum-daemon.exe";
+pub const UI_EXE: &str = "ocasum-ui.exe";
+pub const DATA_DIR_NAME: &str = "Ocasum";
+pub const LEGACY_DATA_DIR_NAME: &str = "Umbra";
+pub const RUN_VALUE_NAME: &str = "OcasumDaemon";
+pub const FALLBACK_ACCENT: u32 = 0xF97316;
+
+static STATUS_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -24,6 +31,35 @@ impl ThemeMode {
         match self {
             ThemeMode::Light => ThemeMode::Dark,
             ThemeMode::Dark => ThemeMode::Light,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThemeMode::Light => "light",
+            ThemeMode::Dark => "dark",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceState {
+    Active,
+    Paused,
+    Stopped,
+    Starting,
+}
+
+impl ServiceState {
+    pub fn derive(paused: bool, running: bool, starting: bool) -> Self {
+        if paused {
+            ServiceState::Paused
+        } else if running {
+            ServiceState::Active
+        } else if starting {
+            ServiceState::Starting
+        } else {
+            ServiceState::Stopped
         }
     }
 }
@@ -67,6 +103,16 @@ impl SwitchSource {
         SwitchSource::Resume,
         SwitchSource::Hotkey,
     ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SwitchSource::Manual => "manual",
+            SwitchSource::Schedule => "schedule",
+            SwitchSource::Battery => "battery",
+            SwitchSource::Resume => "resume",
+            SwitchSource::Hotkey => "hotkey",
+        }
+    }
 
     pub fn i18n_key(self) -> &'static str {
         match self {
@@ -292,7 +338,13 @@ pub struct HotkeyBinding {
     pub vk: u32,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+impl HotkeyBinding {
+    pub fn format(self) -> String {
+        hotkey_binding_label(self)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DaemonStatus {
     pub hotkey_conflicts: Vec<String>,
@@ -300,8 +352,22 @@ pub struct DaemonStatus {
     pub last_switch_source: String,
     pub last_script_errors: Vec<String>,
     pub last_error: String,
-    pub version: String,
     pub detected_monitors: Vec<(String, String)>,
+    pub version: String,
+}
+
+impl Default for DaemonStatus {
+    fn default() -> Self {
+        Self {
+            hotkey_conflicts: Vec::new(),
+            last_switch_epoch: 0,
+            last_switch_source: String::new(),
+            last_script_errors: Vec::new(),
+            last_error: String::new(),
+            detected_monitors: Vec::new(),
+            version: String::from(env!("CARGO_PKG_VERSION")),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -309,6 +375,7 @@ pub struct DaemonStatus {
 pub struct Config {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
+    pub onboarding_completed: bool,
     pub paused: bool,
     #[serde(default = "default_language")]
     pub language: String,
@@ -388,6 +455,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             schema_version: CURRENT_SCHEMA_VERSION,
+            onboarding_completed: false,
             paused: false,
             language: default_language(),
             logging_enabled: false,
@@ -471,6 +539,59 @@ impl Default for Config {
     }
 }
 
+impl Config {
+    pub fn postpone_duration_secs(&self) -> u64 {
+        let h = (self.postpone_hours as u64).saturating_mul(3600);
+        let m = (self.postpone_minutes as u64).saturating_mul(60);
+        h.saturating_add(m).max(60)
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        self.schema_version = CURRENT_SCHEMA_VERSION;
+        self.light_hour = self.light_hour.min(23);
+        self.light_minute = self.light_minute.min(59);
+        self.dark_hour = self.dark_hour.min(23);
+        self.dark_minute = self.dark_minute.min(59);
+        if !self.latitude.is_finite() {
+            self.latitude = -33.4489;
+        } else {
+            self.latitude = self.latitude.clamp(-90.0, 90.0);
+        }
+        if !self.longitude.is_finite() {
+            self.longitude = -70.6693;
+        } else {
+            self.longitude = self.longitude.clamp(-180.0, 180.0);
+        }
+        self.sunrise_offset_min = self.sunrise_offset_min.clamp(-720, 720);
+        self.sunset_offset_min = self.sunset_offset_min.clamp(-720, 720);
+        if self.postpone_minutes >= 60 {
+            self.postpone_hours = self.postpone_hours.saturating_add(self.postpone_minutes / 60);
+            self.postpone_minutes %= 60;
+        }
+        self.postpone_hours = self.postpone_hours.min(23);
+        self.taskbar_switch_delay_ms = self.taskbar_switch_delay_ms.min(10_000);
+        self.gpu_threshold_percent = self.gpu_threshold_percent.clamp(1, 100);
+        self.gpu_sample_secs = self.gpu_sample_secs.clamp(1, 60);
+        self.idle_threshold_min = self.idle_threshold_min.clamp(1, 120);
+        self.notify_grace_min = self.notify_grace_min.clamp(1, 60);
+        self.ac_resume_delay_secs = self.ac_resume_delay_secs.min(300);
+        self.als_lux_threshold = self.als_lux_threshold.clamp(1, 10_000);
+        if parse_hex_rgb(&self.light_accent_hex).is_none() {
+            self.light_accent_hex = String::from("#EA580C");
+        }
+        if parse_hex_rgb(&self.dark_accent_hex).is_none() {
+            self.dark_accent_hex = String::from("#F97316");
+        }
+        if parse_hex_rgb(&self.light_wallpaper_slot.solid_color).is_none() {
+            self.light_wallpaper_slot.solid_color = String::from("#F5F5F7");
+        }
+        if parse_hex_rgb(&self.dark_wallpaper_slot.solid_color).is_none() {
+            self.dark_wallpaper_slot.solid_color = String::from("#141418");
+        }
+        self
+    }
+}
+
 pub const PROCESS_PRESETS: [&str; 6] = [
     "obs64.exe",
     "Resolve.exe",
@@ -479,6 +600,22 @@ pub const PROCESS_PRESETS: [&str; 6] = [
     "vlc.exe",
     "zoom.exe",
 ];
+
+pub fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
+    let s = hex.trim().trim_start_matches('#');
+    if s.len() != 6 && s.len() != 8 {
+        return None;
+    }
+    let off = if s.len() == 8 { 2 } else { 0 };
+    let r = u8::from_str_radix(&s[off..off + 2], 16).ok()?;
+    let g = u8::from_str_radix(&s[off + 2..off + 4], 16).ok()?;
+    let b = u8::from_str_radix(&s[off + 4..off + 6], 16).ok()?;
+    Some((r, g, b))
+}
+
+pub fn hex_to_u32(hex: &str) -> u32 {
+    u32::from_str_radix(hex.trim().trim_start_matches('#'), 16).unwrap_or(FALLBACK_ACCENT)
+}
 
 pub fn modifiers_parts(modifiers: u32) -> Vec<&'static str> {
     let mut parts = Vec::new();
@@ -508,25 +645,24 @@ pub fn modifiers_preview_label(modifiers: u32) -> String {
 
 pub fn vk_label(vk: u32) -> String {
     match vk {
+        0 => String::from("None"),
         0x08 => String::from("Backspace"),
         0x09 => String::from("Tab"),
         0x0D => String::from("Enter"),
         0x1B => String::from("Esc"),
         0x20 => String::from("Space"),
-        0x21 => String::from("PgUp"),
-        0x22 => String::from("PgDn"),
+        0x21 => String::from("PageUp"),
+        0x22 => String::from("PageDown"),
         0x23 => String::from("End"),
         0x24 => String::from("Home"),
         0x25 => String::from("Left"),
         0x26 => String::from("Up"),
         0x27 => String::from("Right"),
         0x28 => String::from("Down"),
-        0x2C => String::from("PrtSc"),
-        0x2D => String::from("Ins"),
-        0x2E => String::from("Del"),
+        0x2D => String::from("Insert"),
+        0x2E => String::from("Delete"),
         0x30..=0x39 => ((vk as u8) as char).to_string(),
         0x41..=0x5A => ((vk as u8) as char).to_string(),
-        0x60..=0x69 => format!("Num{}", vk - 0x60),
         0x70..=0x87 => format!("F{}", vk - 0x6F),
         0xBA => String::from(";"),
         0xBB => String::from("="),
@@ -557,233 +693,46 @@ pub fn app_data_dir() -> PathBuf {
     env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
-        .join(brand::DATA_DIR_NAME)
+        .join(DATA_DIR_NAME)
 }
 
 pub fn legacy_app_data_dir() -> PathBuf {
     env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
-        .join(brand::LEGACY_DATA_DIR_NAME)
+        .join(LEGACY_DATA_DIR_NAME)
 }
 
 pub fn config_path() -> PathBuf {
     app_data_dir().join("config.toml")
 }
 
+pub fn config_v1_backup_path() -> PathBuf {
+    app_data_dir().join("config.toml.v1.bak")
+}
+
 pub fn status_path() -> PathBuf {
     app_data_dir().join("status.toml")
 }
 
-pub fn log_path() -> PathBuf {
-    app_data_dir().join(brand::LOG_FILE_NAME)
+pub fn logs_dir() -> PathBuf {
+    app_data_dir().join("logs")
+}
+
+pub fn crashes_dir() -> PathBuf {
+    app_data_dir().join("crashes")
 }
 
 pub fn diagnostics_path() -> PathBuf {
     app_data_dir().join("diagnostics-anonymized.toml")
 }
 
-pub fn load_daemon_status() -> DaemonStatus {
-    match fs::read_to_string(status_path()) {
-        Ok(text) => toml::from_str::<DaemonStatus>(&text).unwrap_or_default(),
-        Err(_) => DaemonStatus::default(),
-    }
-}
-
-#[derive(Serialize)]
-struct AnonymizedDiagnostics {
-    schema_version: u32,
-    version: String,
-    language: String,
-    schedule_mode: String,
-    force_mode: String,
-    paused: bool,
-    schedule_enabled: bool,
-    logging_enabled: bool,
-    pause_on_rdp: bool,
-    switch_wallpaper: bool,
-    per_monitor_wallpapers: bool,
-    use_theme_files: bool,
-    switch_cursors: bool,
-    switch_accent_color: bool,
-    accent_titlebar: bool,
-    accent_taskbar: bool,
-    taskbar_switch_delay_ms: u32,
-    switch_touch_keyboard: bool,
-    switch_lockscreen: bool,
-    dark_color_filter: bool,
-    skip_on_games: bool,
-    gpu_gaming_enabled: bool,
-    gpu_threshold_percent: u32,
-    gpu_sample_secs: u32,
-    skip_on_processes: bool,
-    blocked_process_count: usize,
-    require_idle: bool,
-    notify_before_switch: bool,
-    dark_on_energy_saver: bool,
-    dark_on_battery: bool,
-    ac_resume_delay_secs: u32,
-    als_lux_threshold: u32,
-    hotkey_enabled: bool,
-    hotkey_conflict_count: usize,
-    scripts_enabled: bool,
-    script_count: usize,
-    script_error_count: usize,
-    show_tray_icon: bool,
-    autostart: bool,
-}
-
-pub fn export_anonymized_diagnostics(
-    cfg: &Config,
-    status: &DaemonStatus,
-) -> Result<PathBuf, String> {
-    let version = if status.version.is_empty() {
-        String::from(env!("OCASUM_VERSION"))
+pub fn current_windows_mode() -> ThemeMode {
+    if current_windows_is_light() {
+        ThemeMode::Light
     } else {
-        status.version.clone()
-    };
-    let force_mode = match cfg.force_mode {
-        ForceMode::NoForce => "no_force",
-        ForceMode::Light => "light",
-        ForceMode::Dark => "dark",
-    };
-    let report = AnonymizedDiagnostics {
-        schema_version: cfg.schema_version,
-        version,
-        language: cfg.language.clone(),
-        schedule_mode: cfg.schedule_mode.as_str().to_string(),
-        force_mode: force_mode.to_string(),
-        paused: cfg.paused,
-        schedule_enabled: cfg.schedule_enabled,
-        logging_enabled: cfg.logging_enabled,
-        pause_on_rdp: cfg.pause_on_rdp,
-        switch_wallpaper: cfg.switch_wallpaper,
-        per_monitor_wallpapers: cfg.per_monitor_wallpapers,
-        use_theme_files: cfg.use_theme_files,
-        switch_cursors: cfg.switch_cursors,
-        switch_accent_color: cfg.switch_accent_color,
-        accent_titlebar: cfg.accent_titlebar,
-        accent_taskbar: cfg.accent_taskbar,
-        taskbar_switch_delay_ms: cfg.taskbar_switch_delay_ms,
-        switch_touch_keyboard: cfg.switch_touch_keyboard,
-        switch_lockscreen: cfg.switch_lockscreen,
-        dark_color_filter: cfg.dark_color_filter,
-        skip_on_games: cfg.skip_on_games,
-        gpu_gaming_enabled: cfg.gpu_gaming_enabled,
-        gpu_threshold_percent: cfg.gpu_threshold_percent,
-        gpu_sample_secs: cfg.gpu_sample_secs,
-        skip_on_processes: cfg.skip_on_processes,
-        blocked_process_count: cfg.process_block_list.len(),
-        require_idle: cfg.require_idle,
-        notify_before_switch: cfg.notify_before_switch,
-        dark_on_energy_saver: cfg.dark_on_energy_saver,
-        dark_on_battery: cfg.dark_on_battery,
-        ac_resume_delay_secs: cfg.ac_resume_delay_secs,
-        als_lux_threshold: cfg.als_lux_threshold,
-        hotkey_enabled: cfg.hotkey_enabled,
-        hotkey_conflict_count: status.hotkey_conflicts.len(),
-        scripts_enabled: cfg.scripts_enabled,
-        script_count: cfg.scripts.len(),
-        script_error_count: status.last_script_errors.len(),
-        show_tray_icon: cfg.show_tray_icon,
-        autostart: cfg.autostart,
-    };
-    let path = diagnostics_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        ThemeMode::Dark
     }
-    let body = toml::to_string_pretty(&report).map_err(|e| e.to_string())?;
-    fs::write(&path, body).map_err(|e| e.to_string())?;
-    Ok(path)
-}
-
-pub fn query_cursor_scheme_paths(scheme_name: &str) -> Vec<String> {
-    if scheme_name.is_empty() {
-        return Vec::new();
-    }
-    let subkey = to_wide(r"Control Panel\Cursors\Schemes");
-    let value_name = to_wide(scheme_name);
-    let mut hkey = null_mut();
-    if unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            0,
-            KEY_QUERY_VALUE,
-            &mut hkey,
-        )
-    } != 0
-    {
-        return Vec::new();
-    }
-    let mut size: u32 = 0;
-    let mut reg_type: u32 = 0;
-    let q1 = unsafe {
-        RegQueryValueExW(
-            hkey,
-            value_name.as_ptr(),
-            null_mut(),
-            &mut reg_type,
-            null_mut(),
-            &mut size,
-        )
-    };
-    if q1 != 0 || size == 0 {
-        unsafe {
-            RegCloseKey(hkey);
-        }
-        return Vec::new();
-    }
-    let mut buf = vec![0u16; (size as usize).div_ceil(2)];
-    let q2 = unsafe {
-        RegQueryValueExW(
-            hkey,
-            value_name.as_ptr(),
-            null_mut(),
-            &mut reg_type,
-            buf.as_mut_ptr() as *mut u8,
-            &mut size,
-        )
-    };
-    unsafe {
-        RegCloseKey(hkey);
-    }
-    if q2 != 0 {
-        return Vec::new();
-    }
-    while buf.last() == Some(&0) {
-        buf.pop();
-    }
-    let raw = String::from_utf16_lossy(&buf);
-    raw.split(',').map(|s| expand_env_vars(s.trim())).collect()
-}
-
-pub fn expand_env_vars(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(start) = rest.find('%') {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 1..];
-        if let Some(end) = after.find('%') {
-            let var = &after[..end];
-            if !var.is_empty() {
-                if let Ok(val) = env::var(var) {
-                    out.push_str(&val);
-                } else {
-                    out.push('%');
-                    out.push_str(var);
-                    out.push('%');
-                }
-            }
-            rest = &after[end + 1..];
-        } else {
-            out.push('%');
-            out.push_str(after);
-            return out;
-        }
-    }
-    out.push_str(rest);
-    out
 }
 
 pub fn truncate_path_left(path: &str, max_chars: usize) -> String {
@@ -821,287 +770,389 @@ pub fn truncate_text_end(text: &str, max_chars: usize) -> String {
     format!("{head}…")
 }
 
-fn migrate_toml_value(mut value: toml::Value, from_version: u32) -> toml::Value {
-    if let Some(table) = value.as_table_mut() {
-        if from_version < 2 {
-            let total_postpone = table
-                .get("postpone_minutes")
-                .and_then(|v| v.as_integer())
-                .unwrap_or(15)
-                .max(0);
-            if !table.contains_key("postpone_hours") && total_postpone >= 60 {
-                let hrs = (total_postpone / 60).min(23);
-                let mins = total_postpone % 60;
-                table.insert("postpone_hours".to_string(), toml::Value::Integer(hrs));
-                table.insert("postpone_minutes".to_string(), toml::Value::Integer(mins));
-            }
-            table.insert(
-                "schema_version".to_string(),
-                toml::Value::Integer(CURRENT_SCHEMA_VERSION as i64),
-            );
-        }
-    }
-    value
-}
-
-fn log_config_issue(msg: &str) {
-    let path = app_data_dir().join("config-error.log");
+pub fn atomic_write(path: &Path, content: &str) -> CoreResult<()> {
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent).map_err(|source| OcasumError::IoRead {
+            path: parent.to_string_lossy().to_string(),
+            source,
+        })?;
     }
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "{msg}");
+    let tmp_name = path
+        .file_name()
+        .map(|n| format!("{}.tmp", n.to_string_lossy()))
+        .unwrap_or_else(|| String::from("ocasum.tmp"));
+    let tmp_path = path.with_file_name(tmp_name);
+    {
+        let mut file = File::create(&tmp_path).map_err(|e| OcasumError::IoWrite {
+            path: tmp_path.to_string_lossy().to_string(),
+            reason: e.to_string(),
+        })?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| OcasumError::IoWrite {
+                path: tmp_path.to_string_lossy().to_string(),
+                reason: e.to_string(),
+            })?;
+        file.sync_all().map_err(|e| OcasumError::IoWrite {
+            path: tmp_path.to_string_lossy().to_string(),
+            reason: e.to_string(),
+        })?;
     }
-}
-
-pub fn load_config() -> Config {
-    let path = config_path();
-    let legacy_path = legacy_app_data_dir().join("config.toml");
-
-    if !path.exists() && legacy_path.exists() {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(legacy_text) = fs::read_to_string(&legacy_path) {
-            let _ = fs::write(&path, legacy_text);
-        }
-    }
-
-    if !path.exists() {
-        let cfg = Config::default();
-        let _ = save_config(&cfg);
-        return cfg;
-    }
-
-    let mut raw_text = None;
-    let mut last_read_err = None;
-    for _ in 0..4 {
-        match fs::read_to_string(&path) {
-            Ok(text) => {
-                raw_text = Some(text);
-                break;
-            }
-            Err(e) => {
-                last_read_err = Some(e.to_string());
+    let mut last_err = None;
+    for _ in 0..6 {
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err.to_string());
                 std::thread::sleep(std::time::Duration::from_millis(15));
             }
         }
     }
-    let raw_text = match raw_text {
-        Some(t) => t,
-        None => {
-            log_config_issue(&format!(
-                "read_to_string failed: {}",
-                last_read_err.unwrap_or_default()
-            ));
-            return Config::default();
-        }
-    };
+    let _ = fs::remove_file(&tmp_path);
+    Err(OcasumError::IoWrite {
+        path: path.to_string_lossy().to_string(),
+        reason: last_err.unwrap_or_else(|| String::from("rename failed")),
+    })
+}
 
-    let parsed_value = match toml::from_str::<toml::Value>(&raw_text) {
-        Ok(v) => v,
-        Err(e) => {
-            log_config_issue(&format!("toml::from_str::<toml::Value> failed: {e}"));
-            return Config::default();
-        }
+fn migrate_legacy_hotkey_pair(
+    table: &mut toml::map::Map<String, toml::Value>,
+    mod_key: &str,
+    vk_key: &str,
+    dest_key: &str,
+) -> bool {
+    let mod_val = table.remove(mod_key);
+    let vk_val = table.remove(vk_key);
+    let Some(vk) = vk_val.and_then(|v| v.as_integer()) else {
+        return false;
     };
+    if vk <= 0 {
+        return false;
+    }
+    let should_insert = match table.get(dest_key) {
+        None => true,
+        Some(toml::Value::Array(arr)) => arr.is_empty(),
+        _ => false,
+    };
+    if should_insert {
+        let mods = mod_val.and_then(|v| v.as_integer()).unwrap_or(0).max(0);
+        let mut binding = toml::map::Map::new();
+        binding.insert(String::from("modifiers"), toml::Value::Integer(mods));
+        binding.insert(String::from("vk"), toml::Value::Integer(vk));
+        table.insert(
+            String::from(dest_key),
+            toml::Value::Array(vec![toml::Value::Table(binding)]),
+        );
+        return true;
+    }
+    false
+}
 
-    let version = parsed_value
+fn migrate_toml_value(value: &mut toml::Value) -> bool {
+    let Some(table) = value.as_table_mut() else {
+        return false;
+    };
+    let version = table
         .get("schema_version")
         .and_then(|v| v.as_integer())
-        .map(|n| n.max(0) as u32)
-        .unwrap_or(0);
-
-    if version < CURRENT_SCHEMA_VERSION {
-        let backup_path = path.with_file_name("config.toml.v1.bak");
-        if !backup_path.exists() {
-            let _ = fs::write(&backup_path, &raw_text);
+        .unwrap_or(0) as u32;
+    let mut changed = version < CURRENT_SCHEMA_VERSION;
+    let hotkey_pairs = [
+        ("hotkey_modifiers", "hotkey_vk", "toggle_hotkeys"),
+        (
+            "force_light_hotkey_modifiers",
+            "force_light_hotkey_vk",
+            "force_light_hotkeys",
+        ),
+        (
+            "force_dark_hotkey_modifiers",
+            "force_dark_hotkey_vk",
+            "force_dark_hotkeys",
+        ),
+        (
+            "reset_auto_hotkey_modifiers",
+            "reset_auto_hotkey_vk",
+            "reset_auto_hotkeys",
+        ),
+        (
+            "postpone_hotkey_modifiers",
+            "postpone_hotkey_vk",
+            "postpone_hotkeys",
+        ),
+        (
+            "pause_toggle_hotkey_modifiers",
+            "pause_toggle_hotkey_vk",
+            "pause_toggle_hotkeys",
+        ),
+    ];
+    for (mod_k, vk_k, dst_k) in hotkey_pairs {
+        if migrate_legacy_hotkey_pair(table, mod_k, vk_k, dst_k) {
+            changed = true;
         }
-        let migrated = migrate_toml_value(parsed_value, version);
-        let mut cfg: Config = match migrated.try_into() {
-            Ok(c) => c,
-            Err(e) => {
-                log_config_issue(&format!("migrated try_into failed: {e}"));
-                Config::default()
+    }
+    if let Some(mins) = table.get("postpone_minutes").and_then(|v| v.as_integer())
+        && mins >= 60 {
+            let existing_hours = table
+                .get("postpone_hours")
+                .and_then(|v| v.as_integer())
+                .unwrap_or(0)
+                .max(0);
+            let extra_hours = mins / 60;
+            let rem_mins = mins % 60;
+            table.insert(
+                String::from("postpone_hours"),
+                toml::Value::Integer(existing_hours + extra_hours),
+            );
+            table.insert(
+                String::from("postpone_minutes"),
+                toml::Value::Integer(rem_mins),
+            );
+            changed = true;
+        }
+    if !table.contains_key("onboarding_completed") && version >= CURRENT_SCHEMA_VERSION {
+        table.insert(
+            String::from("onboarding_completed"),
+            toml::Value::Boolean(false),
+        );
+    }
+    if version < CURRENT_SCHEMA_VERSION {
+        table.insert(
+            String::from("schema_version"),
+            toml::Value::Integer(CURRENT_SCHEMA_VERSION as i64),
+        );
+    }
+    changed
+}
+
+fn read_text_with_retry(path: &Path) -> CoreResult<String> {
+    let mut last_err = None;
+    for _ in 0..4 {
+        match fs::read_to_string(path) {
+            Ok(text) => return Ok(text),
+            Err(source) => {
+                last_err = Some(source);
+                std::thread::sleep(std::time::Duration::from_millis(15));
             }
-        };
-        cfg.schema_version = CURRENT_SCHEMA_VERSION;
-        let _ = save_config(&cfg);
-        return cfg;
+        }
+    }
+    Err(OcasumError::IoRead {
+        path: path.to_string_lossy().to_string(),
+        source: last_err.unwrap_or_else(|| {
+            std::io::Error::other("unknown read error")
+        }),
+    })
+}
+
+pub fn load_config_checked() -> CoreResult<Config> {
+    let path = config_path();
+    let legacy_path = legacy_app_data_dir().join("config.toml");
+
+    if !path.exists() && legacy_path.exists() {
+        let legacy_text = read_text_with_retry(&legacy_path)?;
+        let mut value = toml::from_str::<toml::Value>(&legacy_text).map_err(|e| {
+            OcasumError::TomlParse {
+                path: legacy_path.to_string_lossy().to_string(),
+                reason: e.to_string(),
+            }
+        })?;
+        migrate_toml_value(&mut value);
+        let cfg = value
+            .try_into::<Config>()
+            .map_err(|e| OcasumError::TomlParse {
+                path: legacy_path.to_string_lossy().to_string(),
+                reason: e.to_string(),
+            })?
+            .sanitized();
+        save_config(&cfg)?;
+        return Ok(cfg);
     }
 
-    let mut cfg: Config = match parsed_value.try_into() {
-        Ok(c) => c,
-        Err(e) => {
-            log_config_issue(&format!("try_into::<Config> failed: {e}"));
+    if !path.exists() {
+        let cfg = Config::default();
+        save_config(&cfg)?;
+        return Ok(cfg);
+    }
+
+    let raw = read_text_with_retry(&path)?;
+    let mut value = toml::from_str::<toml::Value>(&raw).map_err(|e| OcasumError::TomlParse {
+        path: path.to_string_lossy().to_string(),
+        reason: e.to_string(),
+    })?;
+    let migrated = migrate_toml_value(&mut value);
+    if migrated {
+        let _ = atomic_write(&config_v1_backup_path(), &raw);
+    }
+    let cfg = value
+        .try_into::<Config>()
+        .map_err(|e| OcasumError::TomlParse {
+            path: path.to_string_lossy().to_string(),
+            reason: e.to_string(),
+        })?
+        .sanitized();
+    if migrated {
+        save_config(&cfg)?;
+    }
+    Ok(cfg)
+}
+
+pub fn load_config() -> Config {
+    match load_config_checked() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to load config.toml; falling back to defaults");
             Config::default()
         }
-    };
-    cfg.schema_version = CURRENT_SCHEMA_VERSION;
-    cfg
+    }
 }
 
 pub fn config_mtime() -> Option<std::time::SystemTime> {
     fs::metadata(config_path()).ok()?.modified().ok()
 }
 
-pub fn save_config(cfg: &Config) -> Result<(), String> {
+pub fn save_config(cfg: &Config) -> CoreResult<()> {
     let path = config_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let clean = cfg.clone().sanitized();
+    let text = toml::to_string_pretty(&clean)?;
+    atomic_write(&path, &text)
+}
+
+pub fn load_daemon_status_checked(runtime_version: &str) -> CoreResult<DaemonStatus> {
+    let path = status_path();
+    if !path.exists() {
+        return Ok(DaemonStatus {
+            version: runtime_version.to_string(),
+            ..DaemonStatus::default()
+        });
     }
-    let text = toml::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    let tmp_path = path.with_file_name("config.toml.tmp");
-    {
-        let mut file = File::create(&tmp_path).map_err(|e| e.to_string())?;
-        file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
+    let text = read_text_with_retry(&path)?;
+    let mut st = toml::from_str::<DaemonStatus>(&text).map_err(|e| OcasumError::TomlParse {
+        path: path.to_string_lossy().to_string(),
+        reason: e.to_string(),
+    })?;
+    if st.version.trim().is_empty() {
+        st.version = runtime_version.to_string();
     }
-    let mut last_err = None;
-    for _ in 0..6 {
-        match fs::rename(&tmp_path, &path) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                last_err = Some(e.to_string());
-                std::thread::sleep(std::time::Duration::from_millis(15));
+    Ok(st)
+}
+
+pub fn load_daemon_status(runtime_version: &str) -> DaemonStatus {
+    match load_daemon_status_checked(runtime_version) {
+        Ok(st) => st,
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to load status.toml; using default status");
+            DaemonStatus {
+                version: runtime_version.to_string(),
+                ..DaemonStatus::default()
             }
         }
     }
-    Err(last_err.unwrap_or_else(|| String::from("Failed to save config.toml")))
 }
 
-pub fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+pub fn save_daemon_status(status: &DaemonStatus) -> CoreResult<()> {
+    let path = status_path();
+    let text = toml::to_string_pretty(status)?;
+    atomic_write(&path, &text)
 }
 
-pub fn current_windows_mode() -> ThemeMode {
-    let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-    let value_name = to_wide("AppsUseLightTheme");
-    let mut hkey = null_mut();
-    if unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            0,
-            KEY_QUERY_VALUE,
-            &mut hkey,
-        )
-    } != 0
-    {
-        return ThemeMode::Dark;
-    }
-    let mut val: u32 = 0;
-    let mut size: u32 = std::mem::size_of::<u32>() as u32;
-    let mut reg_type: u32 = 0;
-    let q = unsafe {
-        RegQueryValueExW(
-            hkey,
-            value_name.as_ptr(),
-            null_mut(),
-            &mut reg_type,
-            &mut val as *mut u32 as *mut u8,
-            &mut size,
-        )
+pub fn update_daemon_status<F: FnOnce(&mut DaemonStatus)>(
+    runtime_version: &str,
+    f: F,
+) -> CoreResult<()> {
+    let _guard = match STATUS_LOCK.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
     };
-    unsafe {
-        RegCloseKey(hkey);
-    }
-    if q == 0 && val == 1 {
-        ThemeMode::Light
-    } else {
-        ThemeMode::Dark
-    }
+    let mut st = load_daemon_status(runtime_version);
+    f(&mut st);
+    st.version = runtime_version.to_string();
+    save_daemon_status(&st)
 }
 
-pub fn list_cursor_schemes() -> Vec<String> {
-    let subkey = to_wide(r"Control Panel\Cursors\Schemes");
-    let mut hkey = null_mut();
-    let mut schemes = Vec::new();
-    if unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            0,
-            KEY_QUERY_VALUE,
-            &mut hkey,
-        )
-    } != 0
-    {
-        return schemes;
-    }
-    let mut index: u32 = 0;
-    loop {
-        let mut name_buf = vec![0u16; 256];
-        let mut name_len: u32 = name_buf.len() as u32;
-        let status = unsafe {
-            RegEnumValueW(
-                hkey,
-                index,
-                name_buf.as_mut_ptr(),
-                &mut name_len,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-            )
-        };
-        if status != 0 {
-            break;
-        }
-        let s = String::from_utf16_lossy(&name_buf[..name_len as usize]);
-        if !s.is_empty() {
-            schemes.push(s);
-        }
-        index += 1;
-    }
-    unsafe {
-        RegCloseKey(hkey);
-    }
-    schemes.sort();
-    schemes
+#[derive(Serialize)]
+struct AnonymizedDiagnostics {
+    schema_version: u32,
+    version: String,
+    language: String,
+    schedule_mode: String,
+    force_mode: String,
+    paused: bool,
+    schedule_enabled: bool,
+    logging_enabled: bool,
+    pause_on_rdp: bool,
+    switch_wallpaper: bool,
+    per_monitor_wallpapers: bool,
+    use_theme_files: bool,
+    switch_cursors: bool,
+    switch_accent_color: bool,
+    accent_titlebar: bool,
+    accent_taskbar: bool,
+    taskbar_switch_delay_ms: u32,
+    switch_touch_keyboard: bool,
+    switch_lockscreen: bool,
+    dark_color_filter: bool,
+    skip_on_games: bool,
+    gpu_gaming_enabled: bool,
+    gpu_threshold_percent: u32,
+    gpu_sample_secs: u32,
+    skip_on_processes: bool,
+    blocked_process_count: usize,
+    require_idle: bool,
+    notify_before_switch: bool,
+    dark_on_energy_saver: bool,
+    dark_on_battery: bool,
+    ac_resume_delay_secs: u32,
+    hotkey_enabled: bool,
+    scripts_enabled: bool,
+    script_count: usize,
+    monitor_count: usize,
+    show_tray_icon: bool,
+    autostart: bool,
+    windows_major_hint: String,
 }
 
-pub fn sync_daemon_autostart(enabled: bool, daemon_exe: Option<&PathBuf>) {
-    let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
-    let value_name = to_wide(brand::RUN_VALUE_NAME);
-    let mut hkey = null_mut();
-    if unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            0,
-            KEY_SET_VALUE,
-            &mut hkey,
-        )
-    } != 0
-    {
-        return;
-    }
-    if enabled {
-        if let Some(exe) = daemon_exe {
-            let cmd = format!("\"{}\"", exe.to_string_lossy());
-            let data = to_wide(&cmd);
-            unsafe {
-                RegSetValueExW(
-                    hkey,
-                    value_name.as_ptr(),
-                    0,
-                    REG_SZ,
-                    data.as_ptr() as *const u8,
-                    (data.len() * 2) as u32,
-                );
-            }
-        }
-    } else {
-        unsafe {
-            RegDeleteValueW(hkey, value_name.as_ptr());
-        }
-    }
-    unsafe {
-        RegCloseKey(hkey);
-    }
-}
-
-pub fn hex_to_u32(hex: &str) -> u32 {
-    u32::from_str_radix(hex.trim().trim_start_matches('#'), 16).unwrap_or(colors::FALLBACK_ACCENT)
+pub fn export_anonymized_diagnostics(cfg: &Config, runtime_version: &str) -> CoreResult<PathBuf> {
+    let st = load_daemon_status(runtime_version);
+    let diag = AnonymizedDiagnostics {
+        schema_version: cfg.schema_version,
+        version: runtime_version.to_string(),
+        language: cfg.language.clone(),
+        schedule_mode: String::from(cfg.schedule_mode.as_str()),
+        force_mode: format!("{:?}", cfg.force_mode),
+        paused: cfg.paused,
+        schedule_enabled: cfg.schedule_enabled,
+        logging_enabled: cfg.logging_enabled,
+        pause_on_rdp: cfg.pause_on_rdp,
+        switch_wallpaper: cfg.switch_wallpaper,
+        per_monitor_wallpapers: cfg.per_monitor_wallpapers,
+        use_theme_files: cfg.use_theme_files,
+        switch_cursors: cfg.switch_cursors,
+        switch_accent_color: cfg.switch_accent_color,
+        accent_titlebar: cfg.accent_titlebar,
+        accent_taskbar: cfg.accent_taskbar,
+        taskbar_switch_delay_ms: cfg.taskbar_switch_delay_ms,
+        switch_touch_keyboard: cfg.switch_touch_keyboard,
+        switch_lockscreen: cfg.switch_lockscreen,
+        dark_color_filter: cfg.dark_color_filter,
+        skip_on_games: cfg.skip_on_games,
+        gpu_gaming_enabled: cfg.gpu_gaming_enabled,
+        gpu_threshold_percent: cfg.gpu_threshold_percent,
+        gpu_sample_secs: cfg.gpu_sample_secs,
+        skip_on_processes: cfg.skip_on_processes,
+        blocked_process_count: cfg.process_block_list.len(),
+        require_idle: cfg.require_idle,
+        notify_before_switch: cfg.notify_before_switch,
+        dark_on_energy_saver: cfg.dark_on_energy_saver,
+        dark_on_battery: cfg.dark_on_battery,
+        ac_resume_delay_secs: cfg.ac_resume_delay_secs,
+        hotkey_enabled: cfg.hotkey_enabled,
+        scripts_enabled: cfg.scripts_enabled,
+        script_count: cfg.scripts.len(),
+        monitor_count: st.detected_monitors.len(),
+        show_tray_icon: cfg.show_tray_icon,
+        autostart: cfg.autostart,
+        windows_major_hint: std::env::consts::OS.to_string(),
+    };
+    let text = toml::to_string_pretty(&diag)?;
+    let path = diagnostics_path();
+    atomic_write(&path, &text)?;
+    Ok(path)
 }

@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "ocasum-core",
+    "ocasum-daemon",
+    "ocasum-ui",
+]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+strip = "symbols"

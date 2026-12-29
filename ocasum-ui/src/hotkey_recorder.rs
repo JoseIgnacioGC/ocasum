@@ -1,4 +1,4 @@
-use crate::config::HotkeyBinding;
+use ocasum_core::config::HotkeyBinding;
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -87,8 +87,9 @@ unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: WPARAM, l_param
         let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
         let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
 
-        if let Ok(mut guard) = HOOK_STATE.lock() {
-            if let Some(state) = guard.as_mut() {
+        if let Ok(mut guard) = HOOK_STATE.lock()
+            && let Some(state) = guard.as_mut()
+        {
                 if let Some(bit) = modifier_bit(vk) {
                     if is_down {
                         state.modifiers |= bit;
@@ -114,7 +115,6 @@ unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: WPARAM, l_param
                 if is_up {
                     return 1;
                 }
-            }
         }
     }
     unsafe { CallNextHookEx(null_mut(), n_code, w_param, l_param) }

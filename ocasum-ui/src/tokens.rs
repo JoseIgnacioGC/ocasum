@@ -44,10 +44,7 @@ pub mod brand {
     pub const WINDOW_CLASS: &str = "OcasumDaemonWindowClass";
     pub const DAEMON_EXE: &str = "ocasum-daemon.exe";
     pub const UI_EXE: &str = "ocasum-ui.exe";
-    pub const RUN_VALUE_NAME: &str = "OcasumDaemon";
     pub const DATA_DIR_NAME: &str = "Ocasum";
-    pub const LEGACY_DATA_DIR_NAME: &str = "Umbra";
-    pub const LOG_FILE_NAME: &str = "ocasum-daemon.log";
     pub const RELEASES_API_URL: &str =
         "https://api.github.com/repos/JoseIgnacioGC/ocasum/releases/latest";
     pub const USER_AGENT: &str = "Ocasum-Updater";

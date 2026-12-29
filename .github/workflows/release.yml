@@ -29,10 +29,6 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            ocasum-daemon
-            ocasum-ui
 
       - name: Extract release version
         id: version
@@ -60,17 +56,10 @@ jobs:
           "version=$version" >> $env:GITHUB_OUTPUT
           "tag=v$version" >> $env:GITHUB_OUTPUT
 
-      - name: Build ocasum-daemon
-        working-directory: ocasum-daemon
+      - name: Build Ocasum workspace
         env:
           OCASUM_VERSION: ${{ steps.version.outputs.version }}
-        run: cargo build --release
-
-      - name: Build ocasum-ui
-        working-directory: ocasum-ui
-        env:
-          OCASUM_VERSION: ${{ steps.version.outputs.version }}
-        run: cargo build --release
+        run: cargo build --workspace --release
 
       - name: Package portable archive
         run: |
@@ -81,8 +70,8 @@ jobs:
             Remove-Item $stage -Recurse -Force
           }
           New-Item -ItemType Directory -Path $stage -Force | Out-Null
-          Copy-Item "ocasum-ui/target/release/ocasum-ui.exe" $stage
-          Copy-Item "ocasum-daemon/target/release/ocasum-daemon.exe" $stage
+          Copy-Item "target/release/ocasum-ui.exe" $stage
+          Copy-Item "target/release/ocasum-daemon.exe" $stage
           Copy-Item "assets/ocasum.ico" $stage
           $zipPath = "dist/ocasum-windows-x64.zip"
           if (Test-Path $zipPath) {

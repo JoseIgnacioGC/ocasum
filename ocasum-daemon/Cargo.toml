@@ -4,12 +4,19 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+anyhow = "1.0.105"
+backtrace = "0.3.77"
+clap = { version = "4.6.10", features = ["derive"] }
+jiff = "1.1.1"
+ocasum-core = { version = "0.1.0", path = "../ocasum-core" }
 serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 tauri-winrt-notification = "0.9.0"
+thiserror = "2.0.27"
 toml = "1.2.3"
 tracing = "0.1.45"
 tracing-appender = "0.2.6"
-tracing-subscriber = { version = "0.3.24", features = ["fmt", "time"] }
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt", "json", "time"] }
 windows = { version = "0.101.0", features = ["Win32_UI_Shell", "Win32_System_Com", "Win32_System_Performance", "Devices_Geolocation", "Devices_Sensors", "UI_Notifications", "Data_Xml_Dom"] }
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_System_SystemInformation", "Win32_System_Power", "Win32_System_Diagnostics_ToolHelp"] }
 

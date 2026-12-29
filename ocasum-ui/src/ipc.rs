@@ -1,5 +1,6 @@
-use crate::config::{CustomScript, to_wide};
 use crate::tokens::brand;
+use ocasum_core::config::{CustomScript, config_path};
+use ocasum_core::win32::to_wide;
 use std::env;
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
@@ -51,7 +52,7 @@ pub fn is_daemon_running() -> bool {
     !daemon_hwnd().is_null()
 }
 
-pub fn daemon_ram_mb() -> Option<f64> {
+pub fn daemon_pid() -> Option<u32> {
     let hwnd = daemon_hwnd();
     if hwnd.is_null() {
         return None;
@@ -60,9 +61,11 @@ pub fn daemon_ram_mb() -> Option<f64> {
     unsafe {
         GetWindowThreadProcessId(hwnd, &mut pid);
     }
-    if pid == 0 {
-        return None;
-    }
+    if pid != 0 { Some(pid) } else { None }
+}
+
+pub fn daemon_ram_mb() -> Option<f64> {
+    let pid = daemon_pid()?;
     let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if proc_handle.is_null() {
         return None;
@@ -86,17 +89,27 @@ pub fn daemon_ram_mb() -> Option<f64> {
 }
 
 pub fn locate_daemon_exe() -> Option<PathBuf> {
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join(brand::DAEMON_EXE);
-            if sibling.exists() {
-                return Some(sibling);
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(brand::DAEMON_EXE);
+        if sibling.exists() {
+            return Some(sibling);
+        }
+        if let Some(target_dir) = dir.parent() {
+            for profile in ["release", "debug"] {
+                let ws_candidate = target_dir.join(profile).join(brand::DAEMON_EXE);
+                if ws_candidate.exists() {
+                    return Some(ws_candidate);
+                }
             }
-            if let Some(root) = dir.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+        }
+        if let Some(root) = dir.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+            for profile in ["release", "debug"] {
                 let rel = root
                     .join("ocasum-daemon")
                     .join("target")
-                    .join("release")
+                    .join(profile)
                     .join(brand::DAEMON_EXE);
                 if rel.exists() {
                     return Some(rel);
@@ -111,10 +124,10 @@ pub fn locate_daemon_exe() -> Option<PathBuf> {
                 .join(brand::DATA_DIR_NAME)
                 .join(brand::DAEMON_EXE)
         });
-    if let Some(p) = installed {
-        if p.exists() {
-            return Some(p);
-        }
+    if let Some(p) = installed
+        && p.exists()
+    {
+        return Some(p);
     }
     None
 }
@@ -154,31 +167,44 @@ pub fn trigger_mode(light: bool) {
     } else {
         "OCASUM_APPLY_DARK"
     };
-    if !send_ipc(msg) {
-        if let Some(exe) = locate_daemon_exe() {
-            let arg = if light { "--light" } else { "--dark" };
-            let _ = Command::new(exe)
-                .arg(arg)
-                .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-                .spawn();
+    if !send_ipc(msg)
+        && let Some(exe) = locate_daemon_exe()
+    {
+        let arg = if light { "--light" } else { "--dark" };
+        if let Err(err) = Command::new(&exe)
+            .arg(arg)
+            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+            .spawn()
+        {
+            tracing::warn!(target: "ocasum::ui::ipc", path = %exe.display(), %err, "failed to launch daemon for one-shot switch");
         }
     }
 }
 
 pub fn open_config_folder() {
-    if let Some(dir) = crate::config::config_path().parent() {
-        let _ = std::fs::create_dir_all(dir);
-        let _ = Command::new("explorer.exe").arg(dir).spawn();
+    if let Some(dir) = config_path().parent() {
+        if let Err(err) = std::fs::create_dir_all(dir) {
+            tracing::warn!(target: "ocasum::ui::ipc", path = %dir.display(), %err, "failed to create config directory");
+        }
+        if let Err(err) = Command::new("explorer.exe").arg(dir).spawn() {
+            tracing::warn!(target: "ocasum::ui::ipc", path = %dir.display(), %err, "failed to open config directory");
+        }
     }
 }
 
 pub fn open_file_location(path: &Path) {
     if path.exists() {
         let arg = format!("/select,{}", path.to_string_lossy());
-        let _ = Command::new("explorer.exe").arg(arg).spawn();
+        if let Err(err) = Command::new("explorer.exe").arg(arg).spawn() {
+            tracing::warn!(target: "ocasum::ui::ipc", path = %path.display(), %err, "failed to reveal file in explorer");
+        }
     } else if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-        let _ = Command::new("explorer.exe").arg(dir).spawn();
+        if let Err(err) = std::fs::create_dir_all(dir) {
+            tracing::warn!(target: "ocasum::ui::ipc", path = %dir.display(), %err, "failed to create parent directory");
+        }
+        if let Err(err) = Command::new("explorer.exe").arg(dir).spawn() {
+            tracing::warn!(target: "ocasum::ui::ipc", path = %dir.display(), %err, "failed to open parent directory");
+        }
     }
 }
 
@@ -199,17 +225,19 @@ pub fn run_script_test(script: &CustomScript, is_light: bool) {
         if !cwd.is_empty() && Path::new(&cwd).exists() {
             cmd.current_dir(cwd);
         }
-        let _ = cmd.spawn();
+        if let Err(err) = cmd.spawn() {
+            tracing::warn!(target: "ocasum::ui::ipc", command = %cmd_str, %err, "failed to spawn test script");
+        }
     });
 }
 
 pub fn locate_uninstaller() -> Option<PathBuf> {
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join("unins000.exe");
-            if sibling.exists() {
-                return Some(sibling);
-            }
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("unins000.exe");
+        if sibling.exists() {
+            return Some(sibling);
         }
     }
     let installed = env::var_os("LOCALAPPDATA")

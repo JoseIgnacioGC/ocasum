@@ -7,7 +7,7 @@ hot_ui::bind_gpui!(gpui);
 pub fn log_hot_event(line: &str) {
     use std::io::Write as _;
     eprintln!("{line}");
-    if let Some(dir) = crate::config::config_path().parent() {
+    if let Some(dir) = ocasum_core::config::config_path().parent() {
         let _ = std::fs::create_dir_all(dir);
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)

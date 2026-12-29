@@ -43,8 +43,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "autostart"; Description: "Start Ocasum background service when Windows starts"; GroupDescription: "Startup:"
 
 [Files]
-Source: "..\ocasum-ui\target\release\ocasum-ui.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\ocasum-daemon\target\release\ocasum-daemon.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\ocasum-ui.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\ocasum-daemon.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\ocasum.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]

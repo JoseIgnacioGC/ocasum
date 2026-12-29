@@ -1,5 +1,6 @@
-use crate::config::{app_data_dir, query_cursor_scheme_paths, to_wide};
 use crate::tokens::colors;
+use ocasum_core::config::app_data_dir;
+use ocasum_core::win32::{query_cursor_scheme_paths, to_wide};
 use std::collections::hash_map::DefaultHasher;
 use std::ffi::c_void;
 use std::fs;
@@ -161,7 +162,7 @@ fn render_cursors_rgba(
     let slice = unsafe { std::slice::from_raw_parts_mut(bits as *mut u8, px_count * 4) };
 
     let (br, bg, bb, ba) = bg_rgba.unwrap_or((0, 0, 0, 0));
-    for chunk in slice.chunks_exact_mut(4) {
+    for chunk in slice.as_chunks_mut::<4>().0 {
         chunk[0] = bb;
         chunk[1] = bg;
         chunk[2] = br;
@@ -187,7 +188,12 @@ fn render_cursors_rgba(
     }
 
     let mut out = vec![0u8; px_count * 4];
-    for (src, dst) in slice.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+    for (src, dst) in slice
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<4>().0.iter_mut())
+    {
         let b = src[0];
         let g = src[1];
         let r = src[2];
@@ -288,14 +294,18 @@ fn encode_rgba_png(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
     png
 }
 
-fn ensure_rendered(
-    scheme_name: &str,
-    tag: &str,
-    paths: &[&str],
+struct PreviewLayout {
     width: i32,
     height: i32,
     draw_size: i32,
     gap: i32,
+}
+
+fn ensure_rendered(
+    scheme_name: &str,
+    tag: &str,
+    paths: &[&str],
+    layout: PreviewLayout,
     bg_rgba: Option<(u8, u8, u8, u8)>,
     fp: &str,
 ) -> Option<PathBuf> {
@@ -306,8 +316,15 @@ fn ensure_rendered(
     if path.exists() {
         return Some(path);
     }
-    let rgba = render_cursors_rgba(paths, width, height, draw_size, gap, bg_rgba)?;
-    let png = encode_rgba_png(&rgba, width as u32, height as u32);
+    let rgba = render_cursors_rgba(
+        paths,
+        layout.width,
+        layout.height,
+        layout.draw_size,
+        layout.gap,
+        bg_rgba,
+    )?;
+    let png = encode_rgba_png(&rgba, layout.width as u32, layout.height as u32);
     if fs::write(&path, png).is_ok() {
         Some(path)
     } else {
@@ -337,7 +354,19 @@ pub fn cursor_strip_preview(scheme_name: &str, light: bool) -> Option<PathBuf> {
     } else {
         ("strip_d", Some(colors::CURSOR_BG_DARK))
     };
-    ensure_rendered(scheme_name, tag, &chosen, 260, 68, 36, 22, bg, &fp)
+    ensure_rendered(
+        scheme_name,
+        tag,
+        &chosen,
+        PreviewLayout {
+            width: 260,
+            height: 68,
+            draw_size: 36,
+            gap: 22,
+        },
+        bg,
+        &fp,
+    )
 }
 
 pub fn cursor_arrow_preview(scheme_name: &str) -> Option<PathBuf> {
@@ -347,5 +376,17 @@ pub fn cursor_arrow_preview(scheme_name: &str) -> Option<PathBuf> {
         return None;
     }
     let fp = scheme_fingerprint(&all[..1]);
-    ensure_rendered(scheme_name, "arrow", &[arrow], 32, 32, 26, 0, None, &fp)
+    ensure_rendered(
+        scheme_name,
+        "arrow",
+        &[arrow],
+        PreviewLayout {
+            width: 32,
+            height: 32,
+            draw_size: 26,
+            gap: 0,
+        },
+        None,
+        &fp,
+    )
 }

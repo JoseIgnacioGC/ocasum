@@ -4,26 +4,25 @@ default:
     @just --list
 
 ui:
-    cd ocasum-ui; cargo run
+    cargo run -p ocasum-ui
 
 ui-watch:
-    cd ocasum-ui; cargo watch -x run
+    cargo watch -x "run -p ocasum-ui"
 
 ui-run:
-    cd ocasum-ui; cargo run
+    cargo run -p ocasum-ui
 
 daemon:
-    cd ocasum-daemon; cargo watch -x run
+    cargo watch -x "run -p ocasum-daemon"
 
 daemon-run:
-    cd ocasum-daemon; cargo run
+    cargo run -p ocasum-daemon
 
 build:
-    cd ocasum-daemon; cargo build --release
-    cd ocasum-ui; cargo build --release
+    cargo build --workspace --release
 
 deploy: build stop
-    $dst = "$env:LOCALAPPDATA\Programs\Ocasum"; New-Item -ItemType Directory -Path $dst -Force | Out-Null; Copy-Item "ocasum-daemon\target\release\ocasum-daemon.exe" "$dst\ocasum-daemon.exe" -Force; Copy-Item "ocasum-ui\target\release\ocasum-ui.exe" "$dst\ocasum-ui.exe" -Force; Copy-Item "assets\ocasum.ico" "$dst\ocasum.ico" -Force
+    $dst = "$env:LOCALAPPDATA\Programs\Ocasum"; New-Item -ItemType Directory -Path $dst -Force | Out-Null; Copy-Item "target\release\ocasum-daemon.exe" "$dst\ocasum-daemon.exe" -Force; Copy-Item "target\release\ocasum-ui.exe" "$dst\ocasum-ui.exe" -Force; Copy-Item "assets\ocasum.ico" "$dst\ocasum.ico" -Force
 
 start:
     Start-Process "$env:LOCALAPPDATA\Programs\Ocasum\ocasum-ui.exe"
@@ -32,5 +31,4 @@ stop:
     Get-Process ocasum-daemon, ocasum-ui -ErrorAction SilentlyContinue | Stop-Process -Force
 
 clean:
-    cd ocasum-daemon; cargo clean
-    cd ocasum-ui; cargo clean
+    cargo clean
