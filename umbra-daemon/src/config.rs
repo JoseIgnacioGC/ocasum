@@ -1,12 +1,20 @@
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
+use std::process::Command;
 use std::ptr::null_mut;
+use std::sync::Mutex;
 use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
     RegSetValueExW,
 };
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const WATCHDOG_TASK_NAME: &str = r"\Umbra\UmbraDaemon";
+
+static STATUS_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -20,6 +28,44 @@ impl ThemeMode {
         match self {
             ThemeMode::Light => ThemeMode::Dark,
             ThemeMode::Dark => ThemeMode::Light,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThemeMode::Light => "light",
+            ThemeMode::Dark => "dark",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForceMode {
+    #[default]
+    NoForce,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchSource {
+    Manual,
+    Schedule,
+    Battery,
+    Resume,
+    Hotkey,
+}
+
+impl SwitchSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SwitchSource::Manual => "manual",
+            SwitchSource::Schedule => "schedule",
+            SwitchSource::Battery => "battery",
+            SwitchSource::Resume => "resume",
+            SwitchSource::Hotkey => "hotkey",
         }
     }
 }
@@ -82,6 +128,10 @@ impl Default for WallpaperSlot {
     }
 }
 
+fn default_script_timeout_secs() -> u32 {
+    30
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CustomScript {
@@ -91,6 +141,8 @@ pub struct CustomScript {
     pub working_directory: String,
     pub args_light: Vec<String>,
     pub args_dark: Vec<String>,
+    pub allowed_sources: Vec<SwitchSource>,
+    pub timeout_secs: u32,
 }
 
 impl Default for CustomScript {
@@ -102,6 +154,8 @@ impl Default for CustomScript {
             working_directory: String::new(),
             args_light: Vec::new(),
             args_dark: Vec::new(),
+            allowed_sources: Vec::new(),
+            timeout_secs: default_script_timeout_secs(),
         }
     }
 }
@@ -112,10 +166,58 @@ pub struct HotkeyBinding {
     pub vk: u32,
 }
 
+impl HotkeyBinding {
+    pub fn format(self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.modifiers & 0x0002 != 0 {
+            parts.push(String::from("Ctrl"));
+        }
+        if self.modifiers & 0x0001 != 0 {
+            parts.push(String::from("Alt"));
+        }
+        if self.modifiers & 0x0004 != 0 {
+            parts.push(String::from("Shift"));
+        }
+        if self.modifiers & 0x0008 != 0 {
+            parts.push(String::from("Win"));
+        }
+        let key = match self.vk {
+            0x41..=0x5A | 0x30..=0x39 => (self.vk as u8 as char).to_string(),
+            0x70..=0x87 => format!("F{}", self.vk - 0x6F),
+            0x08 => String::from("Backspace"),
+            0x09 => String::from("Tab"),
+            0x0D => String::from("Enter"),
+            0x1B => String::from("Esc"),
+            0x20 => String::from("Space"),
+            0x21 => String::from("PageUp"),
+            0x22 => String::from("PageDown"),
+            0x23 => String::from("End"),
+            0x24 => String::from("Home"),
+            0x25 => String::from("Left"),
+            0x26 => String::from("Up"),
+            0x27 => String::from("Right"),
+            0x28 => String::from("Down"),
+            0x2D => String::from("Insert"),
+            0x2E => String::from("Delete"),
+            other => format!("VK_{:#X}", other),
+        };
+        parts.push(key);
+        parts.join("+")
+    }
+}
+
+fn default_language() -> String {
+    String::from("en-US")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub language: String,
+    pub logging_enabled: bool,
     pub paused: bool,
+    pub force_mode: ForceMode,
+    pub pause_on_rdp: bool,
     pub schedule_enabled: bool,
     pub schedule_mode: ScheduleMode,
     pub light_hour: u8,
@@ -162,6 +264,9 @@ pub struct Config {
     pub toggle_hotkeys: Vec<HotkeyBinding>,
     pub force_light_hotkeys: Vec<HotkeyBinding>,
     pub force_dark_hotkeys: Vec<HotkeyBinding>,
+    pub reset_auto_hotkeys: Vec<HotkeyBinding>,
+    pub postpone_hotkeys: Vec<HotkeyBinding>,
+    pub pause_toggle_hotkeys: Vec<HotkeyBinding>,
     pub scripts_enabled: bool,
     pub scripts: Vec<CustomScript>,
     pub show_tray_icon: bool,
@@ -171,7 +276,11 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            language: default_language(),
+            logging_enabled: false,
             paused: false,
+            force_mode: ForceMode::NoForce,
+            pause_on_rdp: false,
             schedule_enabled: true,
             schedule_mode: ScheduleMode::CustomTime,
             light_hour: 11,
@@ -228,6 +337,9 @@ impl Default for Config {
             toggle_hotkeys: Vec::new(),
             force_light_hotkeys: Vec::new(),
             force_dark_hotkeys: Vec::new(),
+            reset_auto_hotkeys: Vec::new(),
+            postpone_hotkeys: Vec::new(),
+            pause_toggle_hotkeys: Vec::new(),
             scripts_enabled: false,
             scripts: Vec::new(),
             show_tray_icon: false,
@@ -236,11 +348,43 @@ impl Default for Config {
     }
 }
 
-pub fn config_path() -> PathBuf {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DaemonStatus {
+    pub hotkey_conflicts: Vec<String>,
+    pub last_switch_epoch: u64,
+    pub last_switch_source: String,
+    pub last_script_errors: Vec<String>,
+    pub last_error: String,
+    pub version: String,
+}
+
+impl Default for DaemonStatus {
+    fn default() -> Self {
+        Self {
+            hotkey_conflicts: Vec::new(),
+            last_switch_epoch: 0,
+            last_switch_source: String::new(),
+            last_script_errors: Vec::new(),
+            last_error: String::new(),
+            version: String::from(env!("CARGO_PKG_VERSION")),
+        }
+    }
+}
+
+pub fn umbra_dir() -> PathBuf {
     let base = env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join("Umbra").join("config.toml")
+    base.join("Umbra")
+}
+
+pub fn config_path() -> PathBuf {
+    umbra_dir().join("config.toml")
+}
+
+pub fn status_path() -> PathBuf {
+    umbra_dir().join("status.toml")
 }
 
 pub fn load_config() -> Config {
@@ -262,6 +406,38 @@ pub fn save_config(cfg: &Config) -> Result<(), String> {
     }
     let text = toml::to_string_pretty(cfg).map_err(|e| e.to_string())?;
     fs::write(path, text).map_err(|e| e.to_string())
+}
+
+pub fn load_status() -> DaemonStatus {
+    let path = status_path();
+    match fs::read_to_string(&path) {
+        Ok(text) => {
+            let mut st = toml::from_str::<DaemonStatus>(&text).unwrap_or_default();
+            st.version = String::from(env!("CARGO_PKG_VERSION"));
+            st
+        }
+        Err(_) => DaemonStatus::default(),
+    }
+}
+
+pub fn save_status(status: &DaemonStatus) -> Result<(), String> {
+    let path = status_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let text = toml::to_string_pretty(status).map_err(|e| e.to_string())?;
+    fs::write(path, text).map_err(|e| e.to_string())
+}
+
+pub fn update_status<F: FnOnce(&mut DaemonStatus)>(f: F) {
+    let _guard = match STATUS_LOCK.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let mut st = load_status();
+    f(&mut st);
+    st.version = String::from(env!("CARGO_PKG_VERSION"));
+    let _ = save_status(&st);
 }
 
 pub fn to_wide(s: &str) -> Vec<u16> {
@@ -307,4 +483,82 @@ pub fn sync_autostart(enabled: bool) {
     unsafe {
         RegCloseKey(hkey);
     }
+}
+
+fn escape_xml(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+pub fn sync_watchdog_task(enabled: bool) {
+    if !enabled {
+        let _ = Command::new("schtasks.exe")
+            .args(["/Delete", "/TN", WATCHDOG_TASK_NAME, "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        return;
+    }
+    let Ok(exe) = env::current_exe() else {
+        return;
+    };
+    let exe_escaped = escape_xml(&exe.to_string_lossy());
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Enabled>true</Enabled>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>3</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{exe}</Command>
+    </Exec>
+  </Actions>
+</Task>"#,
+        exe = exe_escaped
+    );
+    let mut utf16_bytes = Vec::with_capacity(2 + xml.len() * 2);
+    utf16_bytes.extend_from_slice(&[0xFF, 0xFE]);
+    for unit in xml.encode_utf16() {
+        utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let xml_path = env::temp_dir().join("umbra-watchdog-task.xml");
+    if fs::write(&xml_path, utf16_bytes).is_err() {
+        return;
+    }
+    let _ = Command::new("schtasks.exe")
+        .args([
+            "/Create",
+            "/TN",
+            WATCHDOG_TASK_NAME,
+            "/XML",
+            &xml_path.to_string_lossy(),
+            "/F",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let _ = fs::remove_file(xml_path);
 }
