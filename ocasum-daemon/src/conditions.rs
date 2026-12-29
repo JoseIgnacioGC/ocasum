@@ -1,5 +1,16 @@
-use crate::config::Config;
-use std::time::{SystemTime, UNIX_EPOCH};
+use crate::config::{Config, to_wide};
+use crate::logger;
+use std::collections::HashMap;
+use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use windows::Win32::System::Performance::{
+    PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE,
+    PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA, PdhAddEnglishCounterW, PdhCloseQuery,
+    PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
+};
+use windows::core::PCWSTR;
 use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -11,6 +22,13 @@ use windows_sys::Win32::UI::Shell::{
     QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+
+const GPU_COUNTER_PATH: &str = r"\GPU Engine(*engtype_3D)\Utilization Percentage";
+
+static GPU_ENABLED: AtomicBool = AtomicBool::new(false);
+static GPU_SAMPLE_SECS: AtomicU32 = AtomicU32::new(5);
+static GPU_UTIL_PERCENT: AtomicU32 = AtomicU32::new(0);
+static GPU_SAMPLER_STARTED: AtomicBool = AtomicBool::new(false);
 
 pub fn now_unix_secs() -> u64 {
     SystemTime::now()
@@ -33,6 +51,152 @@ pub fn is_fullscreen_or_game() -> bool {
     hr == 0 && (state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN)
 }
 
+pub fn gpu_utilization_percent() -> u32 {
+    GPU_UTIL_PERCENT.load(Ordering::Relaxed)
+}
+
+fn extract_luid_key(name: &str) -> &str {
+    if let Some(start) = name.find("luid_") {
+        let rest = &name[start..];
+        let mut underscores = 0usize;
+        for (idx, ch) in rest.char_indices() {
+            if ch == '_' {
+                underscores += 1;
+                if underscores == 3 {
+                    return &rest[..idx];
+                }
+            }
+        }
+        rest
+    } else {
+        "default"
+    }
+}
+
+fn sample_gpu_3d_once(sample_secs: u32) -> Option<u32> {
+    let mut query = PDH_HQUERY(std::ptr::null_mut());
+    if unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &mut query) } != 0 {
+        return None;
+    }
+    struct QueryGuard(PDH_HQUERY);
+    impl Drop for QueryGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = PdhCloseQuery(self.0);
+            }
+        }
+    }
+    let _guard = QueryGuard(query);
+
+    let path_w = to_wide(GPU_COUNTER_PATH);
+    let mut counter = PDH_HCOUNTER(std::ptr::null_mut());
+    if unsafe { PdhAddEnglishCounterW(query, PCWSTR(path_w.as_ptr()), 0, &mut counter) } != 0 {
+        return None;
+    }
+    if unsafe { PdhCollectQueryData(query) } != 0 {
+        return None;
+    }
+    let secs = sample_secs.max(1);
+    for _ in 0..secs {
+        if !GPU_ENABLED.load(Ordering::Relaxed) {
+            return None;
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    if unsafe { PdhCollectQueryData(query) } != 0 {
+        return None;
+    }
+    let mut buf_size: u32 = 0;
+    let mut item_count: u32 = 0;
+    let status1 = unsafe {
+        PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut buf_size, &mut item_count, None)
+    };
+    if status1 != PDH_MORE_DATA || buf_size == 0 {
+        return Some(0);
+    }
+    let item_size = size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+    let cap = (buf_size as usize).div_ceil(item_size);
+    let mut buffer: Vec<PDH_FMT_COUNTERVALUE_ITEM_W> = vec![PDH_FMT_COUNTERVALUE_ITEM_W::default(); cap];
+    let mut actual_size = (cap * item_size) as u32;
+    let status2 = unsafe {
+        PdhGetFormattedCounterArrayW(
+            counter,
+            PDH_FMT_DOUBLE,
+            &mut actual_size,
+            &mut item_count,
+            Some(buffer.as_mut_ptr()),
+        )
+    };
+    if status2 != 0 {
+        return None;
+    }
+    let mut per_gpu: HashMap<String, f64> = HashMap::new();
+    let len = (item_count as usize).min(buffer.len());
+    for item in &buffer[..len] {
+        let cstatus = item.FmtValue.CStatus;
+        if cstatus != PDH_CSTATUS_VALID_DATA && cstatus != PDH_CSTATUS_NEW_DATA {
+            continue;
+        }
+        let val = unsafe { item.FmtValue.Anonymous.doubleValue };
+        if !val.is_finite() || val <= 0.0 {
+            continue;
+        }
+        let name = if !item.szName.is_null() {
+            unsafe { item.szName.to_string().unwrap_or_default() }
+        } else {
+            String::new()
+        };
+        let key = extract_luid_key(&name).to_owned();
+        *per_gpu.entry(key).or_insert(0.0) += val;
+    }
+    let max_pct = per_gpu
+        .values()
+        .copied()
+        .fold(0.0_f64, f64::max)
+        .clamp(0.0, 100.0);
+    Some(max_pct.round() as u32)
+}
+
+pub fn ensure_gpu_sampler(enabled: bool, sample_secs: u32) {
+    let clamped_secs = sample_secs.max(1);
+    GPU_SAMPLE_SECS.store(clamped_secs, Ordering::Relaxed);
+    GPU_ENABLED.store(enabled, Ordering::Relaxed);
+    if !enabled {
+        GPU_UTIL_PERCENT.store(0, Ordering::Relaxed);
+        return;
+    }
+    if GPU_SAMPLER_STARTED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        thread::spawn(|| {
+            let mut logged_err = false;
+            loop {
+                if !GPU_ENABLED.load(Ordering::Relaxed) {
+                    GPU_UTIL_PERCENT.store(0, Ordering::Relaxed);
+                    thread::sleep(Duration::from_secs(1));
+                    continue;
+                }
+                let secs = GPU_SAMPLE_SECS.load(Ordering::Relaxed).max(1);
+                match sample_gpu_3d_once(secs) {
+                    Some(pct) => {
+                        GPU_UTIL_PERCENT.store(pct, Ordering::Relaxed);
+                        logged_err = false;
+                    }
+                    None => {
+                        if GPU_ENABLED.load(Ordering::Relaxed) && !logged_err {
+                            logger::log("pdh gpu utilization query unavailable");
+                            logged_err = true;
+                        }
+                        GPU_UTIL_PERCENT.store(0, Ordering::Relaxed);
+                        thread::sleep(Duration::from_secs(secs as u64));
+                    }
+                }
+            }
+        });
+    }
+}
+
 pub fn is_blocked_process_running(list: &[String]) -> bool {
     if list.is_empty() {
         return false;
@@ -50,7 +214,7 @@ pub fn is_blocked_process_running(list: &[String]) -> bool {
         return false;
     }
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
-    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
     let mut found = false;
     if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
         loop {
@@ -81,7 +245,7 @@ pub fn is_blocked_process_running(list: &[String]) -> bool {
 
 pub fn idle_minutes() -> u32 {
     let mut lii = LASTINPUTINFO {
-        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
         dwTime: 0,
     };
     if unsafe { GetLastInputInfo(&mut lii) } == 0 {
@@ -89,6 +253,14 @@ pub fn idle_minutes() -> u32 {
     }
     let now = unsafe { GetTickCount() };
     now.wrapping_sub(lii.dwTime) / 60_000
+}
+
+pub fn is_on_ac_power() -> bool {
+    let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+    if unsafe { GetSystemPowerStatus(&mut status) } == 0 {
+        return true;
+    }
+    status.ACLineStatus != 0
 }
 
 pub fn power_forces_dark(cfg: &Config) -> bool {
@@ -112,8 +284,13 @@ pub fn should_block_auto_switch(cfg: &Config) -> bool {
     if cfg.pause_on_rdp && is_remote_session() {
         return true;
     }
-    if cfg.skip_on_games && is_fullscreen_or_game() {
-        return true;
+    if cfg.skip_on_games {
+        if is_fullscreen_or_game() {
+            return true;
+        }
+        if cfg.gpu_gaming_enabled && gpu_utilization_percent() >= cfg.gpu_threshold_percent {
+            return true;
+        }
     }
     if cfg.skip_on_processes && is_blocked_process_running(&cfg.process_block_list) {
         return true;

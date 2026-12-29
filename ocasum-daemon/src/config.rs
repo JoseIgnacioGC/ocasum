@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::null_mut;
 use std::sync::Mutex;
@@ -11,8 +11,10 @@ use windows_sys::Win32::System::Registry::{
     RegSetValueExW,
 };
 
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const WATCHDOG_TASK_NAME: &str = r"\Umbra\UmbraDaemon";
+const WATCHDOG_TASK_NAME: &str = r"\Ocasum\OcasumDaemon";
 
 static STATUS_LOCK: Mutex<()> = Mutex::new(());
 
@@ -128,6 +130,15 @@ impl Default for WallpaperSlot {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MonitorWallpaper {
+    pub monitor_id: String,
+    pub monitor_name: String,
+    pub light_path: String,
+    pub dark_path: String,
+}
+
 fn default_script_timeout_secs() -> u32 {
     30
 }
@@ -213,6 +224,7 @@ fn default_language() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub schema_version: u32,
     pub language: String,
     pub logging_enabled: bool,
     pub paused: bool,
@@ -228,6 +240,7 @@ pub struct Config {
     pub longitude: f64,
     pub sunrise_offset_min: i32,
     pub sunset_offset_min: i32,
+    pub postpone_hours: u32,
     pub postpone_minutes: u32,
     pub postponed_until_epoch: u64,
     pub windows_mode: AreaBehavior,
@@ -241,8 +254,13 @@ pub struct Config {
     pub dark_color_filter: bool,
     pub switch_lockscreen: bool,
     pub switch_wallpaper: bool,
+    pub per_monitor_wallpapers: bool,
+    pub monitor_wallpapers: Vec<MonitorWallpaper>,
     pub light_wallpaper_slot: WallpaperSlot,
     pub dark_wallpaper_slot: WallpaperSlot,
+    pub use_theme_files: bool,
+    pub light_theme_path: String,
+    pub dark_theme_path: String,
     pub switch_accent_color: bool,
     pub light_accent_hex: String,
     pub dark_accent_hex: String,
@@ -252,6 +270,11 @@ pub struct Config {
     pub light_cursor_scheme: String,
     pub dark_cursor_scheme: String,
     pub skip_on_games: bool,
+    pub gpu_gaming_enabled: bool,
+    pub gpu_threshold_percent: u32,
+    pub gpu_sample_secs: u32,
+    pub als_lux_threshold: u32,
+    pub ac_resume_delay_secs: u32,
     pub skip_on_processes: bool,
     pub process_block_list: Vec<String>,
     pub require_idle: bool,
@@ -273,9 +296,18 @@ pub struct Config {
     pub autostart: bool,
 }
 
+impl Config {
+    pub fn postpone_duration_secs(&self) -> u64 {
+        (self.postpone_hours as u64)
+            .saturating_mul(3600)
+            .saturating_add((self.postpone_minutes as u64).saturating_mul(60))
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
+            schema_version: CURRENT_SCHEMA_VERSION,
             language: default_language(),
             logging_enabled: false,
             paused: false,
@@ -291,6 +323,7 @@ impl Default for Config {
             longitude: -70.6693,
             sunrise_offset_min: 0,
             sunset_offset_min: 0,
+            postpone_hours: 0,
             postpone_minutes: 15,
             postponed_until_epoch: 0,
             windows_mode: AreaBehavior::Adapt,
@@ -304,6 +337,8 @@ impl Default for Config {
             dark_color_filter: false,
             switch_lockscreen: false,
             switch_wallpaper: true,
+            per_monitor_wallpapers: false,
+            monitor_wallpapers: Vec::new(),
             light_wallpaper_slot: WallpaperSlot {
                 mode: WallpaperMode::Picture,
                 path: String::from(r"C:\Users\tkdgi\Pictures\Saved Pictures\image-4.png"),
@@ -316,6 +351,9 @@ impl Default for Config {
                 position: WallpaperPosition::Fill,
                 solid_color: String::from("#141418"),
             },
+            use_theme_files: false,
+            light_theme_path: String::new(),
+            dark_theme_path: String::new(),
             switch_accent_color: false,
             light_accent_hex: String::from("#EA580C"),
             dark_accent_hex: String::from("#F97316"),
@@ -325,6 +363,11 @@ impl Default for Config {
             light_cursor_scheme: String::from("W11 Tail Cursor Light Free by Jepri Creations"),
             dark_cursor_scheme: String::from("W11 Tail Cursor Dark Free by Jepri Creations"),
             skip_on_games: false,
+            gpu_gaming_enabled: false,
+            gpu_threshold_percent: 30,
+            gpu_sample_secs: 5,
+            als_lux_threshold: 150,
+            ac_resume_delay_secs: 0,
             skip_on_processes: false,
             process_block_list: Vec::new(),
             require_idle: false,
@@ -356,6 +399,7 @@ pub struct DaemonStatus {
     pub last_switch_source: String,
     pub last_script_errors: Vec<String>,
     pub last_error: String,
+    pub detected_monitors: Vec<(String, String)>,
     pub version: String,
 }
 
@@ -367,45 +411,213 @@ impl Default for DaemonStatus {
             last_switch_source: String::new(),
             last_script_errors: Vec::new(),
             last_error: String::new(),
+            detected_monitors: Vec::new(),
             version: String::from(env!("CARGO_PKG_VERSION")),
         }
     }
 }
 
-pub fn umbra_dir() -> PathBuf {
-    let base = env::var_os("APPDATA")
+fn appdata_base() -> PathBuf {
+    env::var_os("APPDATA")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("Umbra")
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn ocasum_dir() -> PathBuf {
+    appdata_base().join("Ocasum")
+}
+
+pub fn logs_dir() -> PathBuf {
+    ocasum_dir().join("logs")
+}
+
+fn legacy_umbra_config_path() -> PathBuf {
+    appdata_base().join("Umbra").join("config.toml")
 }
 
 pub fn config_path() -> PathBuf {
-    umbra_dir().join("config.toml")
+    ocasum_dir().join("config.toml")
+}
+
+pub fn config_v1_backup_path() -> PathBuf {
+    ocasum_dir().join("config.toml.v1.bak")
 }
 
 pub fn status_path() -> PathBuf {
-    umbra_dir().join("status.toml")
+    ocasum_dir().join("status.toml")
+}
+
+fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp_name = path
+        .file_name()
+        .map(|n| format!("{}.tmp", n.to_string_lossy()))
+        .unwrap_or_else(|| String::from("config.toml.tmp"));
+    let tmp_path = path.with_file_name(tmp_name);
+    fs::write(&tmp_path, content).map_err(|e| e.to_string())?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.to_string());
+    }
+    Ok(())
+}
+
+fn migrate_legacy_hotkey_pair(
+    table: &mut toml::map::Map<String, toml::Value>,
+    mod_key: &str,
+    vk_key: &str,
+    target_key: &str,
+) -> bool {
+    let mods = table.remove(mod_key).and_then(|v| v.as_integer());
+    let vk = table.remove(vk_key).and_then(|v| v.as_integer());
+    let Some(vk_val) = vk else {
+        return mods.is_some();
+    };
+    if vk_val <= 0 {
+        return true;
+    }
+    let target_empty = match table.get(target_key) {
+        Some(toml::Value::Array(arr)) => arr.is_empty(),
+        None => true,
+        _ => false,
+    };
+    if target_empty {
+        let mut binding = toml::map::Map::new();
+        binding.insert(
+            String::from("modifiers"),
+            toml::Value::Integer(mods.unwrap_or(0).max(0)),
+        );
+        binding.insert(String::from("vk"), toml::Value::Integer(vk_val));
+        table.insert(
+            String::from(target_key),
+            toml::Value::Array(vec![toml::Value::Table(binding)]),
+        );
+    }
+    true
+}
+
+fn migrate_toml_value(value: &mut toml::Value) -> bool {
+    let Some(table) = value.as_table_mut() else {
+        return false;
+    };
+    let version = table
+        .get("schema_version")
+        .and_then(|v| v.as_integer())
+        .unwrap_or(0) as u32;
+    let mut changed = version < CURRENT_SCHEMA_VERSION;
+    let hotkey_pairs = [
+        ("hotkey_modifiers", "hotkey_vk", "toggle_hotkeys"),
+        (
+            "force_light_hotkey_modifiers",
+            "force_light_hotkey_vk",
+            "force_light_hotkeys",
+        ),
+        (
+            "force_dark_hotkey_modifiers",
+            "force_dark_hotkey_vk",
+            "force_dark_hotkeys",
+        ),
+        (
+            "reset_auto_hotkey_modifiers",
+            "reset_auto_hotkey_vk",
+            "reset_auto_hotkeys",
+        ),
+        (
+            "postpone_hotkey_modifiers",
+            "postpone_hotkey_vk",
+            "postpone_hotkeys",
+        ),
+        (
+            "pause_toggle_hotkey_modifiers",
+            "pause_toggle_hotkey_vk",
+            "pause_toggle_hotkeys",
+        ),
+    ];
+    for (mod_k, vk_k, dst_k) in hotkey_pairs {
+        if migrate_legacy_hotkey_pair(table, mod_k, vk_k, dst_k) {
+            changed = true;
+        }
+    }
+    if let Some(mins) = table.get("postpone_minutes").and_then(|v| v.as_integer()) {
+        if mins >= 60 {
+            let existing_hours = table
+                .get("postpone_hours")
+                .and_then(|v| v.as_integer())
+                .unwrap_or(0)
+                .max(0);
+            let extra_hours = mins / 60;
+            let rem_mins = mins % 60;
+            table.insert(
+                String::from("postpone_hours"),
+                toml::Value::Integer(existing_hours + extra_hours),
+            );
+            table.insert(
+                String::from("postpone_minutes"),
+                toml::Value::Integer(rem_mins),
+            );
+            changed = true;
+        }
+    }
+    if version < CURRENT_SCHEMA_VERSION {
+        table.insert(
+            String::from("schema_version"),
+            toml::Value::Integer(CURRENT_SCHEMA_VERSION as i64),
+        );
+    }
+    changed
+}
+
+fn parse_and_migrate_config(raw: &str, from_legacy_path: bool) -> Config {
+    let mut value = match toml::from_str::<toml::Value>(raw) {
+        Ok(v) => v,
+        Err(_) => {
+            let _ = atomic_write(&config_v1_backup_path(), raw);
+            let cfg = Config::default();
+            let _ = save_config(&cfg);
+            return cfg;
+        }
+    };
+    let migrated = migrate_toml_value(&mut value);
+    if migrated {
+        let _ = atomic_write(&config_v1_backup_path(), raw);
+    }
+    let mut cfg = value.try_into::<Config>().unwrap_or_default();
+    cfg.schema_version = CURRENT_SCHEMA_VERSION;
+    if cfg.postpone_minutes >= 60 {
+        cfg.postpone_hours = cfg.postpone_hours.saturating_add(cfg.postpone_minutes / 60);
+        cfg.postpone_minutes %= 60;
+    }
+    if migrated || from_legacy_path {
+        let _ = save_config(&cfg);
+    }
+    cfg
 }
 
 pub fn load_config() -> Config {
     let path = config_path();
-    match fs::read_to_string(&path) {
-        Ok(text) => toml::from_str::<Config>(&text).unwrap_or_default(),
-        Err(_) => {
-            let cfg = Config::default();
-            let _ = save_config(&cfg);
-            cfg
+    if path.exists() {
+        return match fs::read_to_string(&path) {
+            Ok(text) => parse_and_migrate_config(&text, false),
+            Err(_) => Config::default(),
+        };
+    }
+    let legacy = legacy_umbra_config_path();
+    if legacy.exists() {
+        if let Ok(text) = fs::read_to_string(&legacy) {
+            return parse_and_migrate_config(&text, true);
         }
     }
+    let cfg = Config::default();
+    let _ = save_config(&cfg);
+    cfg
 }
 
 pub fn save_config(cfg: &Config) -> Result<(), String> {
     let path = config_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
     let text = toml::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    fs::write(path, text).map_err(|e| e.to_string())
+    atomic_write(&path, &text)
 }
 
 pub fn load_status() -> DaemonStatus {
@@ -422,11 +634,8 @@ pub fn load_status() -> DaemonStatus {
 
 pub fn save_status(status: &DaemonStatus) -> Result<(), String> {
     let path = status_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
     let text = toml::to_string_pretty(status).map_err(|e| e.to_string())?;
-    fs::write(path, text).map_err(|e| e.to_string())
+    atomic_write(&path, &text)
 }
 
 pub fn update_status<F: FnOnce(&mut DaemonStatus)>(f: F) {
@@ -446,7 +655,7 @@ pub fn to_wide(s: &str) -> Vec<u16> {
 
 pub fn sync_autostart(enabled: bool) {
     let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
-    let value_name = to_wide("UmbraDaemon");
+    let value_name = to_wide("OcasumDaemon");
     let mut hkey = null_mut();
     let status = unsafe {
         RegOpenKeyExW(
@@ -545,7 +754,7 @@ pub fn sync_watchdog_task(enabled: bool) {
     for unit in xml.encode_utf16() {
         utf16_bytes.extend_from_slice(&unit.to_le_bytes());
     }
-    let xml_path = env::temp_dir().join("umbra-watchdog-task.xml");
+    let xml_path = env::temp_dir().join("ocasum-watchdog-task.xml");
     if fs::write(&xml_path, utf16_bytes).is_err() {
         return;
     }
