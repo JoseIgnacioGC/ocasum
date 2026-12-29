@@ -349,11 +349,33 @@ enum EditField {
     ScriptTimeout(usize),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceState {
+    Active,
+    Paused,
+    Stopped,
+    Starting,
+}
+
+impl ServiceState {
+    fn derive(paused: bool, running: bool, starting: bool) -> Self {
+        if paused {
+            ServiceState::Paused
+        } else if running {
+            ServiceState::Active
+        } else if starting {
+            ServiceState::Starting
+        } else {
+            ServiceState::Stopped
+        }
+    }
+}
+
 struct OcasumApp {
     cfg: Config,
     mode: ThemeMode,
     page: NavPage,
-    service_running: bool,
+    service_state: ServiceState,
     service_ram_mb: Option<f64>,
     daemon_status: DaemonStatus,
     cursor_schemes: Vec<String>,
@@ -554,13 +576,14 @@ impl OcasumApp {
         sync_gpui_component_theme(mode, cx);
         let pal = UiPalette::resolve(mode);
 
-        if !cfg.paused && !ipc::is_daemon_running() {
-            let _ = ipc::start_daemon();
-            std::thread::sleep(Duration::from_millis(120));
-        }
-
-        let service_running = ipc::is_daemon_running();
-        let service_ram_mb = ipc::daemon_ram_mb();
+        let initial_running = ipc::is_daemon_running();
+        let should_autostart = !cfg.paused && !initial_running;
+        let service_state = ServiceState::derive(cfg.paused, initial_running, should_autostart);
+        let service_ram_mb = if initial_running {
+            ipc::daemon_ram_mb()
+        } else {
+            None
+        };
         let daemon_status = load_daemon_status();
         let cursor_schemes = list_cursor_schemes();
         let mut cursor_strip_cache = HashMap::new();
@@ -851,7 +874,7 @@ impl OcasumApp {
             cfg,
             mode,
             page: NavPage::Personalization,
-            service_running,
+            service_state,
             service_ram_mb,
             daemon_status,
             cursor_schemes,
@@ -877,7 +900,44 @@ impl OcasumApp {
             dev_menu_open: false,
         };
         app.rebuild_script_timeout_inputs(window, cx);
+        if should_autostart {
+            app.ensure_daemon_async(cx);
+        }
         app
+    }
+
+    fn ensure_daemon_async(&mut self, cx: &mut Context<Self>) {
+        if self.cfg.paused {
+            return;
+        }
+        self.service_state = ServiceState::Starting;
+        self.service_ram_mb = None;
+        cx.spawn(async move |this, cx| {
+            let (running, ram) = cx
+                .background_executor()
+                .spawn(async move {
+                    if !ipc::is_daemon_running() {
+                        let _ = ipc::start_daemon();
+                        for _ in 0..25 {
+                            if ipc::is_daemon_running() {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                    let up = ipc::is_daemon_running();
+                    let ram = if up { ipc::daemon_ram_mb() } else { None };
+                    (up, ram)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.service_state = ServiceState::derive(app.cfg.paused, running, false);
+                app.service_ram_mb = ram;
+                app.daemon_status = load_daemon_status();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn rebuild_script_timeout_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1066,11 +1126,13 @@ impl OcasumApp {
                             version,
                             download_url,
                             asset_name,
+                            sha256_url,
                         }))) => {
                             app.update_status = UpdateStatus::Available {
                                 version,
                                 download_url,
                                 asset_name,
+                                sha256_url,
                             };
                             app.update_rx = None;
                             cx.notify();
@@ -1130,8 +1192,14 @@ impl OcasumApp {
     }
 
     fn refresh_service_status(&mut self) {
-        self.service_running = ipc::is_daemon_running();
-        self.service_ram_mb = ipc::daemon_ram_mb();
+        let running = ipc::is_daemon_running();
+        let starting = self.service_state == ServiceState::Starting;
+        self.service_state = ServiceState::derive(self.cfg.paused, running, starting);
+        self.service_ram_mb = if running {
+            ipc::daemon_ram_mb()
+        } else {
+            None
+        };
     }
 
     fn refresh_cursor_preview(&mut self, scheme: &str, light: bool) {
@@ -1154,15 +1222,20 @@ impl OcasumApp {
                 if ipc::is_daemon_running() {
                     ipc::send_ipc("OCASUM_QUIT");
                 }
-                self.service_running = false;
+                self.service_state = ServiceState::Paused;
                 self.service_ram_mb = None;
             } else {
                 let reloaded = ipc::reload_daemon_if_running();
-                if !reloaded {
-                    let _ = ipc::start_daemon();
-                    std::thread::sleep(Duration::from_millis(120));
+                if reloaded {
+                    self.service_state = ServiceState::Active;
+                    self.service_ram_mb = ipc::daemon_ram_mb();
+                } else {
+                    self.service_state = ServiceState::Starting;
+                    self.service_ram_mb = None;
+                    std::thread::spawn(|| {
+                        let _ = ipc::start_daemon();
+                    });
                 }
-                self.refresh_service_status();
             }
             self.daemon_status = load_daemon_status();
         }
@@ -5336,16 +5409,17 @@ impl OcasumApp {
     }
 
     fn render_about(&self, pal: &UiPalette, cx: &mut Context<Self>) -> impl IntoElement {
-        let (dot_color, status_label) = if self.cfg.paused {
-            (pal.warn, self.tr("about.status.paused"))
-        } else if self.service_running {
-            (pal.ok, self.tr("about.status.active"))
-        } else {
-            (pal.danger, self.tr("about.status.stopped"))
+        let (dot_color, status_label) = match self.service_state {
+            ServiceState::Active => (pal.ok, self.tr("about.status.active")),
+            ServiceState::Paused => (pal.warn, self.tr("about.status.paused")),
+            ServiceState::Starting => (pal.warn, self.tr("about.status.starting")),
+            ServiceState::Stopped => (pal.danger, self.tr("about.status.stopped")),
         };
 
-        let ram_text = match (self.service_running, self.service_ram_mb) {
-            (true, Some(mb)) => format!("{} ~{mb:.1} MB RAM", self.tr("about.ram_prefix")),
+        let ram_text = match (self.service_state, self.service_ram_mb) {
+            (ServiceState::Active, Some(mb)) => {
+                format!("{} ~{mb:.1} MB RAM", self.tr("about.ram_prefix"))
+            }
             _ => format!("{} 0.0 MB RAM", self.tr("about.ram_prefix")),
         };
 
@@ -5407,9 +5481,12 @@ impl OcasumApp {
                 version,
                 download_url,
                 asset_name,
+                sha256_url,
             } => {
                 let ver_c = version.clone();
                 let url_c = download_url.clone();
+                let asset_c = asset_name.clone();
+                let sha_c = sha256_url.clone();
                 (
                     format!("{}: {version} ({asset_name})", self.tr("about.update.available")),
                     Button::new("btn-install-update")
@@ -5419,8 +5496,12 @@ impl OcasumApp {
                         .label(self.tr("about.update.install_btn"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.update_status = UpdateStatus::Installing(ver_c.clone());
-                            this.update_rx =
-                                Some(updater::spawn_install(ver_c.clone(), url_c.clone()));
+                            this.update_rx = Some(updater::spawn_install(
+                                ver_c.clone(),
+                                url_c.clone(),
+                                asset_c.clone(),
+                                sha_c.clone(),
+                            ));
                             this.poll_updater(cx);
                             cx.notify();
                         }))
@@ -5523,39 +5604,99 @@ impl OcasumApp {
                             .items_center()
                             .gap(px(spacing::MD))
                             .flex_shrink_0()
-                            .child(
+                            .child({
+                                let (btn_icon, btn_label, is_disabled) = match self.service_state {
+                                    ServiceState::Active => {
+                                        (IconName::Pause, self.tr("about.pause"), false)
+                                    }
+                                    ServiceState::Paused => {
+                                        (IconName::Play, self.tr("about.resume"), false)
+                                    }
+                                    ServiceState::Stopped => {
+                                        (IconName::Play, self.tr("about.start"), false)
+                                    }
+                                    ServiceState::Starting => {
+                                        (IconName::RefreshCw, self.tr("about.starting"), true)
+                                    }
+                                };
                                 Button::new("btn-pause-resume")
                                     .small()
                                     .primary()
-                                    .icon(Icon::new(if self.cfg.paused {
-                                        IconName::Play
-                                    } else {
-                                        IconName::Pause
-                                    }))
-                                    .label(if self.cfg.paused {
-                                        self.tr("about.resume")
-                                    } else {
-                                        self.tr("about.pause")
-                                    })
+                                    .disabled(is_disabled)
+                                    .icon(Icon::new(btn_icon))
+                                    .label(btn_label)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cfg.paused = !this.cfg.paused;
-                                        this.persist_and_sync();
+                                        match this.service_state {
+                                            ServiceState::Active => {
+                                                this.cfg.paused = true;
+                                                this.persist_and_sync();
+                                            }
+                                            ServiceState::Paused | ServiceState::Stopped => {
+                                                this.cfg.paused = false;
+                                                this.persist_and_sync();
+                                                this.ensure_daemon_async(cx);
+                                            }
+                                            ServiceState::Starting => {}
+                                        }
                                         cx.notify();
-                                    })),
-                            )
+                                    }))
+                            })
                             .child(
                                 Button::new("btn-restart-service")
                                     .small()
+                                    .disabled(self.service_state == ServiceState::Starting)
                                     .icon(Icon::new(IconName::RefreshCw))
                                     .label(self.tr("about.restart"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.cfg.paused = false;
-                                        ipc::send_ipc("OCASUM_QUIT");
-                                        std::thread::sleep(Duration::from_millis(120));
-                                        let _ = ipc::start_daemon();
-                                        std::thread::sleep(Duration::from_millis(150));
-                                        this.refresh_service_status();
-                                        this.persist_and_sync();
+                                        let _ = save_config(&this.cfg);
+                                        this.service_state = ServiceState::Starting;
+                                        this.service_ram_mb = None;
+                                        cx.spawn(async move |this, cx| {
+                                            let (running, ram) = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    if ipc::is_daemon_running() {
+                                                        ipc::send_ipc("OCASUM_QUIT");
+                                                        for _ in 0..15 {
+                                                            if !ipc::is_daemon_running() {
+                                                                break;
+                                                            }
+                                                            std::thread::sleep(Duration::from_millis(
+                                                                80,
+                                                            ));
+                                                        }
+                                                    }
+                                                    let _ = ipc::start_daemon();
+                                                    for _ in 0..25 {
+                                                        if ipc::is_daemon_running() {
+                                                            break;
+                                                        }
+                                                        std::thread::sleep(Duration::from_millis(
+                                                            100,
+                                                        ));
+                                                    }
+                                                    let up = ipc::is_daemon_running();
+                                                    let ram = if up {
+                                                        ipc::daemon_ram_mb()
+                                                    } else {
+                                                        None
+                                                    };
+                                                    (up, ram)
+                                                })
+                                                .await;
+                                            let _ = this.update(cx, |app, cx| {
+                                                app.service_state = ServiceState::derive(
+                                                    app.cfg.paused,
+                                                    running,
+                                                    false,
+                                                );
+                                                app.service_ram_mb = ram;
+                                                app.daemon_status = load_daemon_status();
+                                                cx.notify();
+                                            });
+                                        })
+                                        .detach();
                                         cx.notify();
                                     })),
                             ),

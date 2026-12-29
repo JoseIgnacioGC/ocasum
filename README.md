@@ -4,7 +4,9 @@
 
 A lightweight Windows app that switches between light and dark mode on a schedule with very low background resource usage.
 
-## About
+<p align="center">
+  <img src="assets/ocasum-badge.png" alt="Ocasum" width="84">
+</p>
 
 Ocasum is an open-source theme switcher for Windows 10 and 11 inspired by [Auto Dark Mode](https://github.com/AutoDarkMode/Windows-Auto-Night-Mode), built for zero-friction migration with lower background memory usage. It manages wallpapers, mouse cursors, accent colors, hotkeys, and custom scripts without keeping a heavy runtime alive in the background.
 
@@ -17,6 +19,9 @@ Ocasum is an open-source theme switcher for Windows 10 and 11 inspired by [Auto 
 ### Download portable
 
 - [ocasum-windows-x64.zip](https://github.com/JoseIgnacioGC/ocasum/releases/latest/download/ocasum-windows-x64.zip)
+
+> [!WARNING]
+> Ocasum is not yet signed or approved for official distribution channels.
 
 ## Features
 
@@ -34,14 +39,16 @@ Ocasum is an open-source theme switcher for Windows 10 and 11 inspired by [Auto 
 
 ## Benchmark
 
-Pending background process benchmarks against Auto Dark Mode (idle RAM, idle CPU, and switch latency).
+> [!NOTE]
+> Background process benchmarks comparing Ocasum and Auto Dark Mode (idle RAM, idle CPU, and switch latency) are pending.
 
 ### Why it is faster
 
-- **.NET CLR runtime -> Native Win32 binary:** `ocasum-daemon` compiles directly to native machine code with no JIT or garbage collector, keeping idle memory minimal.
-- **Polling loops -> OS event timers:** Sleeping on `GetMessageW` with kernel timers (`SetTimer`), `WM_POWERBROADCAST`, and `RegisterHotKey` uses 0% CPU between scheduled transitions.
-- **Managed wrappers -> Direct Win32/COM calls:** Writing registry keys and calling `SystemParametersInfoW`, `SendMessageTimeoutW`, and `IDesktopWallpaper` directly avoids allocation overhead on every switch.
-- **Always-resident settings app -> Split service and UI:** The GPUI settings window exits when closed, leaving only the lightweight background service running most of the time.
+| Auto Dark Mode | Ocasum | Explanation |
+|---|---|---|
+| .NET CLR runtime | Native Win32 binary | No JIT or garbage collector overhead in the background process, keeping resident memory minimal. |
+| 60s `ModuleTimer` polling loop | Kernel `SetTimer` transition sleep | Scheduled modes sleep until the exact switch timestamp instead of waking all modules every minute. |
+| Managed `.NET` wrappers and YAML | Direct Win32/COM calls and TOML | Calls `SystemParametersInfoW`, `SendMessageTimeoutW`, and `IDesktopWallpaper` directly with lower allocation overhead. |
 
 ## License
 

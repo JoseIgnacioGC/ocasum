@@ -2,6 +2,7 @@ use crate::ipc;
 use crate::tokens::brand;
 use semver::Version;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Cursor};
 use std::os::windows::process::CommandExt;
@@ -14,6 +15,8 @@ use zip::ZipArchive;
 
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+const MAX_PACKAGE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_TEXT_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub enum UpdateStatus {
@@ -24,6 +27,7 @@ pub enum UpdateStatus {
         version: String,
         download_url: String,
         asset_name: String,
+        sha256_url: Option<String>,
     },
     Installing(String),
     Installed(String),
@@ -43,6 +47,7 @@ pub enum UpdateCheckOutcome {
         version: String,
         download_url: String,
         asset_name: String,
+        sha256_url: Option<String>,
     },
 }
 
@@ -66,7 +71,7 @@ fn parse_version(tag: &str) -> Result<Version, String> {
 
 fn build_agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(60)))
+        .timeout_global(Some(Duration::from_secs(120)))
         .build();
     config.into()
 }
@@ -91,6 +96,8 @@ fn check_latest_release() -> Result<UpdateCheckOutcome, String> {
 
     let body = response
         .body_mut()
+        .with_config()
+        .limit(MAX_TEXT_BYTES)
         .read_to_string()
         .map_err(|e| format!("Failed to read release response: {e}"))?;
     let release: GithubRelease =
@@ -101,6 +108,12 @@ fn check_latest_release() -> Result<UpdateCheckOutcome, String> {
     if latest <= current {
         return Ok(UpdateCheckOutcome::UpToDate(format!("v{current}")));
     }
+
+    let sha256_url = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+        .map(|a| a.browser_download_url.clone());
 
     let asset = release
         .assets
@@ -115,16 +128,68 @@ fn check_latest_release() -> Result<UpdateCheckOutcome, String> {
         version: format!("v{latest}"),
         download_url: asset.browser_download_url,
         asset_name: asset.name,
+        sha256_url,
     })
 }
 
-pub fn spawn_install(version: String, download_url: String) -> Receiver<UpdateEvent> {
+pub fn spawn_install(
+    version: String,
+    download_url: String,
+    asset_name: String,
+    sha256_url: Option<String>,
+) -> Receiver<UpdateEvent> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let result = download_and_install(&version, &download_url);
+        let result = download_and_install(&version, &download_url, &asset_name, sha256_url.as_deref());
         let _ = tx.send(UpdateEvent::Installed(result));
     });
     rx
+}
+
+fn verify_sha256(
+    agent: &ureq::Agent,
+    sha256_url: Option<&str>,
+    asset_name: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let Some(url) = sha256_url else {
+        return Err(String::from("Release does not provide SHA256SUMS.txt"));
+    };
+    let mut resp = agent
+        .get(url)
+        .header("User-Agent", brand::USER_AGENT)
+        .call()
+        .map_err(|e| format!("Failed to fetch SHA256SUMS.txt: {e}"))?;
+    let sums = resp
+        .body_mut()
+        .with_config()
+        .limit(MAX_TEXT_BYTES)
+        .read_to_string()
+        .map_err(|e| format!("Failed to read SHA256SUMS.txt: {e}"))?;
+
+    let expected = sums
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let hash = parts.next()?;
+            let file = parts.next()?;
+            if file.trim_start_matches('*').eq_ignore_ascii_case(asset_name) {
+                Some(hash.to_ascii_lowercase())
+            } else {
+                None
+            }
+        })
+        .next()
+        .ok_or_else(|| format!("SHA-256 entry missing for {asset_name}"))?;
+
+    let actual: String = Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if actual != expected {
+        return Err(String::from("SHA-256 verification failed; package discarded"));
+    }
+    Ok(())
 }
 
 fn extract_binary(
@@ -159,7 +224,12 @@ fn extract_binary(
     Ok(None)
 }
 
-fn download_and_install(version: &str, download_url: &str) -> Result<String, String> {
+fn download_and_install(
+    version: &str,
+    download_url: &str,
+    asset_name: &str,
+    sha256_url: Option<&str>,
+) -> Result<String, String> {
     let agent = build_agent();
     let mut response = agent
         .get(download_url)
@@ -168,8 +238,12 @@ fn download_and_install(version: &str, download_url: &str) -> Result<String, Str
         .map_err(|e| format!("Download failed: {e}"))?;
     let bytes = response
         .body_mut()
+        .with_config()
+        .limit(MAX_PACKAGE_BYTES)
         .read_to_vec()
         .map_err(|e| format!("Failed to read update package: {e}"))?;
+
+    verify_sha256(&agent, sha256_url, asset_name, &bytes)?;
 
     let temp_dir = std::env::temp_dir().join("ocasum-update");
     if temp_dir.exists() {

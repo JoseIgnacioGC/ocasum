@@ -16,7 +16,10 @@ use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::thread;
 use tauri_winrt_notification::{Duration as ToastDuration, Toast};
-use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
@@ -26,11 +29,12 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    FindWindowW, GetCursorPos, GetMessageW, IDI_APPLICATION, KillTimer, LoadIconW, MF_SEPARATOR,
-    MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
-    TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK,
-    WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    EnumWindows, FindWindowW, GetCursorPos, GetMessageW, GetWindowThreadProcessId,
+    IDI_APPLICATION, KillTimer, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSW,
 };
 
 const WINDOW_CLASS: &str = "OcasumDaemonWindowClass";
@@ -48,10 +52,7 @@ const TIMER_TASKBAR_ID: usize = 3;
 const TIMER_AC_RESUME_ID: usize = 4;
 const WM_TRAY_ICON: u32 = WM_APP + 1;
 const TRAY_UID: u32 = 1001;
-const MENU_TOGGLE: usize = 2001;
 const MENU_OPEN_UI: usize = 2002;
-const MENU_POSTPONE: usize = 2003;
-const MENU_RESET_AUTO: usize = 2004;
 const MENU_QUIT: usize = 2005;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 const PBT_APMPOWERSTATUSCHANGE: usize = 0x000A;
@@ -472,20 +473,70 @@ fn toggle_paused(hwnd: HWND, state: &mut DaemonState) {
     }
 }
 
+fn collect_ui_pids() -> Vec<u32> {
+    let mut pids = Vec::new();
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap.is_null() || snap as isize == -1 {
+        return pids;
+    }
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
+        loop {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            if name.eq_ignore_ascii_case("ocasum-ui.exe") {
+                pids.push(entry.th32ProcessID);
+            }
+            if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+    unsafe {
+        CloseHandle(snap);
+    }
+    pids
+}
+
+unsafe extern "system" fn close_matching_pid_window(hwnd: HWND, lparam: LPARAM) -> i32 {
+    let pids = unsafe { &*(lparam as *const Vec<u32>) };
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    if pid != 0 && pids.contains(&pid) {
+        unsafe {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+    }
+    1
+}
+
+fn close_open_ui() {
+    let pids = collect_ui_pids();
+    if !pids.is_empty() {
+        unsafe {
+            EnumWindows(
+                Some(close_matching_pid_window),
+                &pids as *const Vec<u32> as LPARAM,
+            );
+        }
+    }
+}
+
 fn show_tray_menu(hwnd: HWND) {
     let hmenu = unsafe { CreatePopupMenu() };
     if hmenu.is_null() {
         return;
     }
-    let label_toggle = to_wide("Toggle Light / Dark");
-    let label_reset = to_wide("Reset to Auto");
-    let label_postpone = to_wide("Postpone Next Switch");
-    let label_ui = to_wide("Open Ocasum");
-    let label_quit = to_wide("Exit Ocasum Daemon");
+    let label_ui = to_wide("Open");
+    let label_quit = to_wide("Exit");
     unsafe {
-        AppendMenuW(hmenu, MF_STRING, MENU_TOGGLE, label_toggle.as_ptr());
-        AppendMenuW(hmenu, MF_STRING, MENU_RESET_AUTO, label_reset.as_ptr());
-        AppendMenuW(hmenu, MF_STRING, MENU_POSTPONE, label_postpone.as_ptr());
         AppendMenuW(hmenu, MF_STRING, MENU_OPEN_UI, label_ui.as_ptr());
         AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
         AppendMenuW(hmenu, MF_STRING, MENU_QUIT, label_quit.as_ptr());
@@ -683,7 +734,7 @@ unsafe extern "system" fn wnd_proc(
                 let ev = (lparam & 0xFFFF) as u32;
                 if ev == WM_RBUTTONUP {
                     show_tray_menu(hwnd);
-                } else if ev == WM_LBUTTONDBLCLK {
+                } else if ev == WM_LBUTTONUP {
                     launch_ui();
                 }
                 true
@@ -691,15 +742,10 @@ unsafe extern "system" fn wnd_proc(
             WM_COMMAND => {
                 let id = wparam & 0xFFFF;
                 match id {
-                    MENU_TOGGLE => {
-                        let next = theme::current_mode().toggled();
-                        apply_forced(hwnd, state, next, SwitchSource::Manual);
-                    }
-                    MENU_RESET_AUTO => reset_to_auto(hwnd, state),
-                    MENU_POSTPONE => postpone_next(state),
                     MENU_OPEN_UI => launch_ui(),
                     MENU_QUIT => {
-                        logger::log("daemon exiting");
+                        logger::log("daemon exiting from tray");
+                        close_open_ui();
                         if state.tray_visible {
                             let nid = make_notify_data(hwnd);
                             unsafe {
