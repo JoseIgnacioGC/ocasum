@@ -1,24 +1,34 @@
+use crate::conditions;
 use crate::config::{
-    to_wide, AreaBehavior, Config, ScheduleMode, ThemeMode, WallpaperMode, WallpaperPosition,
-    WallpaperSlot,
+    AreaBehavior, Config, ScheduleMode, SwitchSource, ThemeMode, WallpaperMode, WallpaperPosition,
+    WallpaperSlot, to_wide, update_status,
 };
+use crate::logger;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 use std::ptr::{null, null_mut};
+use std::thread;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::SYSTEMTIME;
 use windows_sys::Win32::Graphics::Gdi::COLOR_DESKTOP;
 use windows_sys::Win32::System::Registry::{
-    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_SZ, RegCloseKey,
+    HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_DWORD, REG_SZ, RegCloseKey, RegCreateKeyW,
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+    VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    HWND_BROADCAST, SMTO_ABORTIFHUNG, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETCURSORS,
-    SPI_SETDESKWALLPAPER, SendMessageTimeoutW, SystemParametersInfoW, WM_SETTINGCHANGE,
+    HWND_BROADCAST, SMTO_ABORTIFHUNG, SPI_SETCURSORS, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE,
+    SPIF_UPDATEINIFILE, SendMessageTimeoutW, SystemParametersInfoW, WM_SETTINGCHANGE,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const MAX_RECORDED_SCRIPT_ERRORS: usize = 20;
+const NIGHT_LIGHT_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\DefaultAccount\Current\default$windows.data.bluelightreduction.bluelightreductionstate\windows.data.bluelightreduction.bluelightreductionstate";
 
 const CURSOR_KEYS: [&str; 17] = [
     "Arrow",
@@ -41,20 +51,31 @@ const CURSOR_KEYS: [&str; 17] = [
 ];
 
 pub fn current_mode() -> ThemeMode {
-    let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-    let value_name = to_wide("AppsUseLightTheme");
+    match query_reg_dword(
+        r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        "AppsUseLightTheme",
+    ) {
+        Some(1) => ThemeMode::Light,
+        Some(_) => ThemeMode::Dark,
+        None => ThemeMode::Dark,
+    }
+}
+
+fn query_reg_dword(subkey: &str, name: &str) -> Option<u32> {
+    let subkey_w = to_wide(subkey);
+    let name_w = to_wide(name);
     let mut hkey = null_mut();
-    let status = unsafe {
+    if unsafe {
         RegOpenKeyExW(
             HKEY_CURRENT_USER,
-            subkey.as_ptr(),
+            subkey_w.as_ptr(),
             0,
             KEY_QUERY_VALUE,
             &mut hkey,
         )
-    };
-    if status != 0 {
-        return ThemeMode::Dark;
+    } != 0
+    {
+        return None;
     }
     let mut val: u32 = 0;
     let mut size: u32 = std::mem::size_of::<u32>() as u32;
@@ -62,7 +83,7 @@ pub fn current_mode() -> ThemeMode {
     let q = unsafe {
         RegQueryValueExW(
             hkey,
-            value_name.as_ptr(),
+            name_w.as_ptr(),
             null_mut(),
             &mut reg_type,
             &mut val as *mut u32 as *mut u8,
@@ -72,14 +93,10 @@ pub fn current_mode() -> ThemeMode {
     unsafe {
         RegCloseKey(hkey);
     }
-    if q == 0 && val == 1 {
-        ThemeMode::Light
-    } else {
-        ThemeMode::Dark
-    }
+    if q == 0 { Some(val) } else { None }
 }
 
-fn set_reg_dword(subkey: &str, name: &str, val: u32) {
+fn query_reg_binary(subkey: &str, name: &str) -> Option<Vec<u8>> {
     let subkey_w = to_wide(subkey);
     let name_w = to_wide(name);
     let mut hkey = null_mut();
@@ -88,11 +105,57 @@ fn set_reg_dword(subkey: &str, name: &str, val: u32) {
             HKEY_CURRENT_USER,
             subkey_w.as_ptr(),
             0,
-            KEY_SET_VALUE,
+            KEY_QUERY_VALUE,
             &mut hkey,
         )
-    } == 0
+    } != 0
     {
+        return None;
+    }
+    let mut size: u32 = 0;
+    let mut reg_type: u32 = 0;
+    let q1 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name_w.as_ptr(),
+            null_mut(),
+            &mut reg_type,
+            null_mut(),
+            &mut size,
+        )
+    };
+    if q1 != 0 || size == 0 {
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    let q2 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name_w.as_ptr(),
+            null_mut(),
+            &mut reg_type,
+            buf.as_mut_ptr(),
+            &mut size,
+        )
+    };
+    unsafe {
+        RegCloseKey(hkey);
+    }
+    if q2 != 0 {
+        return None;
+    }
+    buf.truncate(size as usize);
+    Some(buf)
+}
+
+fn set_reg_dword(subkey: &str, name: &str, val: u32) {
+    let subkey_w = to_wide(subkey);
+    let name_w = to_wide(name);
+    let mut hkey = null_mut();
+    if unsafe { RegCreateKeyW(HKEY_CURRENT_USER, subkey_w.as_ptr(), &mut hkey) } == 0 {
         unsafe {
             RegSetValueExW(
                 hkey,
@@ -112,16 +175,7 @@ fn set_reg_sz(subkey: &str, name: Option<&str>, val: &str) {
     let name_w = name.map(to_wide);
     let data_w = to_wide(val);
     let mut hkey = null_mut();
-    if unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            subkey_w.as_ptr(),
-            0,
-            KEY_SET_VALUE,
-            &mut hkey,
-        )
-    } == 0
-    {
+    if unsafe { RegCreateKeyW(HKEY_CURRENT_USER, subkey_w.as_ptr(), &mut hkey) } == 0 {
         let name_ptr = match &name_w {
             Some(v) => v.as_ptr(),
             None => null(),
@@ -197,8 +251,8 @@ fn query_reg_sz(subkey: &str, name: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&buf))
 }
 
-fn broadcast_theme_change() {
-    let param = to_wide("ImmersiveColorSet");
+fn broadcast_setting_change(section: &str) {
+    let param = to_wide(section);
     let mut result: usize = 0;
     unsafe {
         SendMessageTimeoutW(
@@ -211,6 +265,10 @@ fn broadcast_theme_change() {
             &mut result,
         );
     }
+}
+
+fn broadcast_theme_change() {
+    broadcast_setting_change("ImmersiveColorSet");
 }
 
 fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
@@ -316,12 +374,76 @@ fn apply_accent_color(hex: &str) {
     );
 }
 
-fn run_custom_scripts(mode: ThemeMode, cfg: &Config) {
+fn any_modifier_down() -> bool {
+    let keys = [VK_LWIN, VK_RWIN, VK_CONTROL, VK_SHIFT, VK_MENU];
+    keys.iter()
+        .any(|&vk| unsafe { (GetAsyncKeyState(vk as i32) as u16) & 0x8000 } != 0)
+}
+
+fn key_input(vk: u16, up: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn apply_grayscale_filter(active: bool) {
+    let key = r"Software\Microsoft\ColorFiltering";
+    let desired: u32 = if active { 1 } else { 0 };
+    let prev = query_reg_dword(key, "Active").unwrap_or(0);
+    let hotkey_enabled = query_reg_dword(key, "HotkeyEnabled").unwrap_or(0) == 1;
+    set_reg_dword(key, "FilterType", 0);
+    if prev != desired && hotkey_enabled && !conditions::is_remote_session() && !any_modifier_down()
+    {
+        let inputs = [
+            key_input(VK_LWIN, false),
+            key_input(VK_CONTROL, false),
+            key_input(b'C' as u16, false),
+            key_input(b'C' as u16, true),
+            key_input(VK_CONTROL, true),
+            key_input(VK_LWIN, true),
+        ];
+        unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            );
+        }
+    } else {
+        set_reg_dword(key, "Active", desired);
+    }
+    broadcast_setting_change("ColorFiltering");
+}
+
+fn record_script_error(msg: String) {
+    logger::log(&format!("script error: {}", msg));
+    update_status(|st| {
+        st.last_script_errors.push(msg);
+        if st.last_script_errors.len() > MAX_RECORDED_SCRIPT_ERRORS {
+            let overflow = st.last_script_errors.len() - MAX_RECORDED_SCRIPT_ERRORS;
+            st.last_script_errors.drain(0..overflow);
+        }
+    });
+}
+
+fn run_custom_scripts(mode: ThemeMode, cfg: &Config, source: SwitchSource) {
     if !cfg.scripts_enabled {
         return;
     }
     for s in &cfg.scripts {
         if !s.enabled || s.command.trim().is_empty() {
+            continue;
+        }
+        if !s.allowed_sources.is_empty() && !s.allowed_sources.contains(&source) {
             continue;
         }
         let args = match mode {
@@ -333,7 +455,59 @@ fn run_custom_scripts(mode: ThemeMode, cfg: &Config) {
         if !s.working_directory.trim().is_empty() {
             cmd.current_dir(&s.working_directory);
         }
-        let _ = cmd.spawn();
+        let name = if s.name.trim().is_empty() {
+            s.command.clone()
+        } else {
+            s.name.clone()
+        };
+        let timeout_secs = if s.timeout_secs == 0 {
+            30
+        } else {
+            s.timeout_secs
+        };
+        match cmd.spawn() {
+            Ok(mut child) => {
+                thread::spawn(move || {
+                    let deadline = Instant::now() + Duration::from_secs(timeout_secs as u64);
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(status)) => {
+                                if !status.success() {
+                                    let code = status
+                                        .code()
+                                        .map(|c| c.to_string())
+                                        .unwrap_or_else(|| String::from("unknown"));
+                                    record_script_error(format!(
+                                        "{}: exited with code {}",
+                                        name, code
+                                    ));
+                                }
+                                break;
+                            }
+                            Ok(None) => {
+                                if Instant::now() >= deadline {
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    record_script_error(format!(
+                                        "{}: timed out after {}s",
+                                        name, timeout_secs
+                                    ));
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(100));
+                            }
+                            Err(e) => {
+                                record_script_error(format!("{}: wait error: {}", name, e));
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+            Err(e) => {
+                record_script_error(format!("{}: spawn failed: {}", name, e));
+            }
+        }
     }
 }
 
@@ -346,9 +520,27 @@ fn resolve_area_val(behavior: AreaBehavior, mode: ThemeMode) -> Option<u32> {
     }
 }
 
-pub fn apply_mode(mode: ThemeMode, cfg: &Config) {
+pub fn apply_taskbar_accent(mode: ThemeMode, cfg: &Config) {
+    if !cfg.accent_taskbar {
+        return;
+    }
+    let on = if cfg.accent_taskbar_dark_only {
+        mode == ThemeMode::Dark
+    } else {
+        mode == ThemeMode::Light
+    };
+    set_reg_dword(
+        r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        "ColorPrevalence",
+        if on { 1 } else { 0 },
+    );
+    broadcast_theme_change();
+}
+
+pub fn apply_mode(mode: ThemeMode, cfg: &Config, source: SwitchSource) -> bool {
     let personalize = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
     let mut changed_theme = false;
+    let mut defer_taskbar = false;
     if let Some(v) = resolve_area_val(cfg.apps_mode, mode) {
         set_reg_dword(personalize, "AppsUseLightTheme", v);
         changed_theme = true;
@@ -363,32 +555,73 @@ pub fn apply_mode(mode: ThemeMode, cfg: &Config) {
         } else {
             mode == ThemeMode::Light
         };
-        set_reg_dword(r"Software\Microsoft\Windows\DWM", "ColorPrevalence", if on { 1 } else { 0 });
+        set_reg_dword(
+            r"Software\Microsoft\Windows\DWM",
+            "ColorPrevalence",
+            if on { 1 } else { 0 },
+        );
         changed_theme = true;
     }
     if cfg.accent_taskbar {
-        let on = if cfg.accent_taskbar_dark_only {
-            mode == ThemeMode::Dark
+        if cfg.taskbar_switch_delay_ms > 0 {
+            defer_taskbar = true;
         } else {
-            mode == ThemeMode::Light
-        };
-        set_reg_dword(personalize, "ColorPrevalence", if on { 1 } else { 0 });
+            let on = if cfg.accent_taskbar_dark_only {
+                mode == ThemeMode::Dark
+            } else {
+                mode == ThemeMode::Light
+            };
+            set_reg_dword(personalize, "ColorPrevalence", if on { 1 } else { 0 });
+            changed_theme = true;
+        }
+    }
+    if cfg.switch_touch_keyboard {
+        set_reg_dword(
+            r"Software\Microsoft\TabletTip\1.7",
+            "Theme",
+            if mode == ThemeMode::Light { 1 } else { 0 },
+        );
         changed_theme = true;
     }
+    let auto_accent = match mode {
+        ThemeMode::Light => cfg.light_auto_accent,
+        ThemeMode::Dark => cfg.dark_auto_accent,
+    };
     if cfg.switch_accent_color {
-        let hex = match mode {
-            ThemeMode::Light => &cfg.light_accent_hex,
-            ThemeMode::Dark => &cfg.dark_accent_hex,
+        set_reg_dword(
+            r"Software\Microsoft\Windows\DWM",
+            "AutoColorization",
+            if auto_accent { 1 } else { 0 },
+        );
+        if !auto_accent {
+            let hex = match mode {
+                ThemeMode::Light => &cfg.light_accent_hex,
+                ThemeMode::Dark => &cfg.dark_accent_hex,
+            };
+            apply_accent_color(hex);
+        }
+        changed_theme = true;
+    } else if auto_accent {
+        set_reg_dword(r"Software\Microsoft\Windows\DWM", "AutoColorization", 1);
+        changed_theme = true;
+    }
+    if cfg.switch_lockscreen {
+        set_reg_dword(
+            personalize,
+            "LockScreenUseLightTheme",
+            if mode == ThemeMode::Light { 1 } else { 0 },
+        );
+        let slot = match mode {
+            ThemeMode::Light => &cfg.light_wallpaper_slot,
+            ThemeMode::Dark => &cfg.dark_wallpaper_slot,
         };
-        apply_accent_color(hex);
+        if slot.mode == WallpaperMode::Picture && !slot.path.is_empty() && Path::new(&slot.path).exists() {
+            set_reg_sz(personalize, Some("LockScreenImage"), &slot.path);
+        }
         changed_theme = true;
     }
     if cfg.dark_color_filter {
-        set_reg_dword(
-            r"Software\Microsoft\ColorFiltering",
-            "Active",
-            if mode == ThemeMode::Dark { 1 } else { 0 },
-        );
+        apply_grayscale_filter(mode == ThemeMode::Dark);
     }
     if changed_theme {
         broadcast_theme_change();
@@ -407,7 +640,31 @@ pub fn apply_mode(mode: ThemeMode, cfg: &Config) {
         };
         apply_cursor_scheme(scheme);
     }
-    run_custom_scripts(mode, cfg);
+    let now = conditions::now_unix_secs();
+    update_status(|st| {
+        st.last_switch_epoch = now;
+        st.last_switch_source = String::from(source.as_str());
+    });
+    logger::log(&format!(
+        "applied {} mode (source: {})",
+        mode.as_str(),
+        source.as_str()
+    ));
+    run_custom_scripts(mode, cfg, source);
+    defer_taskbar
+}
+
+pub fn read_night_light_mode() -> Option<ThemeMode> {
+    let data = query_reg_binary(NIGHT_LIGHT_KEY, "Data")?;
+    if data.len() > 18 {
+        match data[18] {
+            0x15 => Some(ThemeMode::Dark),
+            0x13 => Some(ThemeMode::Light),
+            _ => None,
+        }
+    } else {
+        None
+    }
 }
 
 fn local_time_struct() -> SYSTEMTIME {
@@ -426,7 +683,8 @@ fn now_seconds_of_day() -> u32 {
 fn solar_times_seconds(lat: f64, lon: f64) -> (u32, u32) {
     let st = local_time_struct();
     let day_of_year = ((st.wMonth as f64 - 1.0) * 30.44 + st.wDay as f64).clamp(1.0, 365.0);
-    let decl = (-23.44_f64).to_radians() * ((2.0 * std::f64::consts::PI / 365.0) * (day_of_year + 10.0)).cos();
+    let decl = (-23.44_f64).to_radians()
+        * ((2.0 * std::f64::consts::PI / 365.0) * (day_of_year + 10.0)).cos();
     let lat_r = lat.to_radians();
     let cos_ha = ((-0.833_f64).to_radians().sin() - lat_r.sin() * decl.sin())
         / (lat_r.cos() * decl.cos());
@@ -442,8 +700,10 @@ fn active_schedule_seconds(cfg: &Config) -> (u32, u32) {
     match cfg.schedule_mode {
         ScheduleMode::Coordinates | ScheduleMode::LocationService => {
             let (rise, set) = solar_times_seconds(cfg.latitude, cfg.longitude);
-            let light_s = (rise as i64 + cfg.sunrise_offset_min as i64 * 60).rem_euclid(86_400) as u32;
-            let dark_s = (set as i64 + cfg.sunset_offset_min as i64 * 60).rem_euclid(86_400) as u32;
+            let light_s =
+                (rise as i64 + cfg.sunrise_offset_min as i64 * 60).rem_euclid(86_400) as u32;
+            let dark_s =
+                (set as i64 + cfg.sunset_offset_min as i64 * 60).rem_euclid(86_400) as u32;
             (light_s, dark_s)
         }
         _ => (
@@ -454,6 +714,11 @@ fn active_schedule_seconds(cfg: &Config) -> (u32, u32) {
 }
 
 pub fn scheduled_mode(cfg: &Config) -> ThemeMode {
+    if cfg.schedule_mode == ScheduleMode::NightLight {
+        if let Some(m) = read_night_light_mode() {
+            return m;
+        }
+    }
     let now = now_seconds_of_day();
     let (light_s, dark_s) = active_schedule_seconds(cfg);
     if light_s <= dark_s {

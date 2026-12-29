@@ -10,6 +10,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPU
 use windows_sys::Win32::UI::Shell::{
     QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
 
 pub fn now_unix_secs() -> u64 {
     SystemTime::now()
@@ -20,6 +21,10 @@ pub fn now_unix_secs() -> u64 {
 
 pub fn is_postponed(cfg: &Config) -> bool {
     cfg.postponed_until_epoch > now_unix_secs()
+}
+
+pub fn is_remote_session() -> bool {
+    unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
 }
 
 pub fn is_fullscreen_or_game() -> bool {
@@ -102,6 +107,9 @@ pub fn power_forces_dark(cfg: &Config) -> bool {
 
 pub fn should_block_auto_switch(cfg: &Config) -> bool {
     if cfg.paused || is_postponed(cfg) {
+        return true;
+    }
+    if cfg.pause_on_rdp && is_remote_session() {
         return true;
     }
     if cfg.skip_on_games && is_fullscreen_or_game() {
