@@ -24,6 +24,57 @@ impl ThemeMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForceMode {
+    #[default]
+    NoForce,
+    Light,
+    Dark,
+}
+
+impl ForceMode {
+    pub const ALL: [ForceMode; 3] = [ForceMode::NoForce, ForceMode::Light, ForceMode::Dark];
+
+    pub fn i18n_key(self) -> &'static str {
+        match self {
+            ForceMode::NoForce => "force.auto",
+            ForceMode::Light => "force.light",
+            ForceMode::Dark => "force.dark",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchSource {
+    Manual,
+    Schedule,
+    Battery,
+    Resume,
+    Hotkey,
+}
+
+impl SwitchSource {
+    pub const ALL: [SwitchSource; 5] = [
+        SwitchSource::Manual,
+        SwitchSource::Schedule,
+        SwitchSource::Battery,
+        SwitchSource::Resume,
+        SwitchSource::Hotkey,
+    ];
+
+    pub fn i18n_key(self) -> &'static str {
+        match self {
+            SwitchSource::Manual => "source.manual",
+            SwitchSource::Schedule => "source.schedule",
+            SwitchSource::Battery => "source.battery",
+            SwitchSource::Resume => "source.resume",
+            SwitchSource::Hotkey => "source.hotkey",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScheduleMode {
@@ -43,13 +94,23 @@ impl ScheduleMode {
         ScheduleMode::AmbientSensor,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn i18n_key(self) -> &'static str {
         match self {
-            ScheduleMode::CustomTime => "Custom time",
-            ScheduleMode::Coordinates => "Sunset to sunrise (coordinates)",
-            ScheduleMode::LocationService => "Sunset to sunrise (location service)",
-            ScheduleMode::NightLight => "Follow Windows Night Light",
-            ScheduleMode::AmbientSensor => "Ambient light sensor",
+            ScheduleMode::CustomTime => "sched.mode.custom_time",
+            ScheduleMode::Coordinates => "sched.mode.coordinates",
+            ScheduleMode::LocationService => "sched.mode.location_service",
+            ScheduleMode::NightLight => "sched.mode.night_light",
+            ScheduleMode::AmbientSensor => "sched.mode.ambient_sensor",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ScheduleMode::CustomTime => "custom_time",
+            ScheduleMode::Coordinates => "coordinates",
+            ScheduleMode::LocationService => "location_service",
+            ScheduleMode::NightLight => "night_light",
+            ScheduleMode::AmbientSensor => "ambient_sensor",
         }
     }
 }
@@ -71,12 +132,12 @@ impl AreaBehavior {
         AreaBehavior::Disabled,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn i18n_key(self) -> &'static str {
         match self {
-            AreaBehavior::Adapt => "Adapt to system",
-            AreaBehavior::AlwaysLight => "Always Light",
-            AreaBehavior::AlwaysDark => "Always Dark",
-            AreaBehavior::Disabled => "Disabled",
+            AreaBehavior::Adapt => "area.adapt",
+            AreaBehavior::AlwaysLight => "area.always_light",
+            AreaBehavior::AlwaysDark => "area.always_dark",
+            AreaBehavior::Disabled => "area.disabled",
         }
     }
 }
@@ -96,11 +157,11 @@ impl WallpaperMode {
         WallpaperMode::Spotlight,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn i18n_key(self) -> &'static str {
         match self {
-            WallpaperMode::Picture => "Picture",
-            WallpaperMode::SolidColor => "Solid Color",
-            WallpaperMode::Spotlight => "Spotlight",
+            WallpaperMode::Picture => "wp.mode.picture",
+            WallpaperMode::SolidColor => "wp.mode.solid_color",
+            WallpaperMode::Spotlight => "wp.mode.spotlight",
         }
     }
 }
@@ -126,14 +187,14 @@ impl WallpaperPosition {
         WallpaperPosition::Span,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn i18n_key(self) -> &'static str {
         match self {
-            WallpaperPosition::Fill => "Fill",
-            WallpaperPosition::Fit => "Fit",
-            WallpaperPosition::Stretch => "Stretch",
-            WallpaperPosition::Tile => "Tile",
-            WallpaperPosition::Center => "Center",
-            WallpaperPosition::Span => "Span",
+            WallpaperPosition::Fill => "wp.pos.fill",
+            WallpaperPosition::Fit => "wp.pos.fit",
+            WallpaperPosition::Stretch => "wp.pos.stretch",
+            WallpaperPosition::Tile => "wp.pos.tile",
+            WallpaperPosition::Center => "wp.pos.center",
+            WallpaperPosition::Span => "wp.pos.span",
         }
     }
 }
@@ -158,6 +219,10 @@ impl Default for WallpaperSlot {
     }
 }
 
+fn default_script_timeout_secs() -> u32 {
+    30
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CustomScript {
@@ -167,6 +232,9 @@ pub struct CustomScript {
     pub working_directory: String,
     pub args_light: Vec<String>,
     pub args_dark: Vec<String>,
+    pub allowed_sources: Vec<SwitchSource>,
+    #[serde(default = "default_script_timeout_secs")]
+    pub timeout_secs: u32,
 }
 
 impl Default for CustomScript {
@@ -178,6 +246,8 @@ impl Default for CustomScript {
             working_directory: String::new(),
             args_light: Vec::new(),
             args_dark: Vec::new(),
+            allowed_sources: Vec::new(),
+            timeout_secs: default_script_timeout_secs(),
         }
     }
 }
@@ -188,10 +258,25 @@ pub struct HotkeyBinding {
     pub vk: u32,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DaemonStatus {
+    pub hotkey_conflicts: Vec<String>,
+    pub last_switch_epoch: u64,
+    pub last_switch_source: String,
+    pub last_script_errors: Vec<String>,
+    pub last_error: String,
+    pub version: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub paused: bool,
+    pub language: String,
+    pub logging_enabled: bool,
+    pub force_mode: ForceMode,
+    pub pause_on_rdp: bool,
     pub schedule_enabled: bool,
     pub schedule_mode: ScheduleMode,
     pub light_hour: u8,
@@ -238,6 +323,9 @@ pub struct Config {
     pub toggle_hotkeys: Vec<HotkeyBinding>,
     pub force_light_hotkeys: Vec<HotkeyBinding>,
     pub force_dark_hotkeys: Vec<HotkeyBinding>,
+    pub reset_auto_hotkeys: Vec<HotkeyBinding>,
+    pub postpone_hotkeys: Vec<HotkeyBinding>,
+    pub pause_toggle_hotkeys: Vec<HotkeyBinding>,
     pub scripts_enabled: bool,
     pub scripts: Vec<CustomScript>,
     pub show_tray_icon: bool,
@@ -248,6 +336,10 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             paused: true,
+            language: String::from("en-US"),
+            logging_enabled: false,
+            force_mode: ForceMode::NoForce,
+            pause_on_rdp: false,
             schedule_enabled: true,
             schedule_mode: ScheduleMode::CustomTime,
             light_hour: 11,
@@ -304,6 +396,9 @@ impl Default for Config {
             toggle_hotkeys: Vec::new(),
             force_light_hotkeys: Vec::new(),
             force_dark_hotkeys: Vec::new(),
+            reset_auto_hotkeys: Vec::new(),
+            postpone_hotkeys: Vec::new(),
+            pause_toggle_hotkeys: Vec::new(),
             scripts_enabled: false,
             scripts: Vec::new(),
             show_tray_icon: false,
@@ -312,11 +407,24 @@ impl Default for Config {
     }
 }
 
-pub const POSTPONE_OPTIONS: [u32; 4] = [15, 30, 60, 120];
+pub const TASKBAR_DELAY_OPTIONS: [u32; 5] = [0, 400, 800, 1200, 2000];
 
 pub const ACCENT_SWATCHES: [&str; 12] = [
     "#F97316", "#EA580C", "#F59E0B", "#EAB308", "#EF4444", "#EC4899", "#8B5CF6", "#6366F1",
     "#3B82F6", "#0EA5E9", "#10B981", "#71717A",
+];
+
+pub const SOLID_COLOR_SWATCHES: [&str; 8] = [
+    "#F5F5F7", "#E4E4E7", "#CBD5E1", "#64748B", "#27272A", "#18181B", "#141418", "#0B0C0E",
+];
+
+pub const PROCESS_PRESETS: [&str; 6] = [
+    "obs64.exe",
+    "Resolve.exe",
+    "Photoshop.exe",
+    "blender.exe",
+    "vlc.exe",
+    "zoom.exe",
 ];
 
 pub fn modifiers_parts(modifiers: u32) -> Vec<&'static str> {
@@ -401,6 +509,116 @@ pub fn app_data_dir() -> PathBuf {
 
 pub fn config_path() -> PathBuf {
     app_data_dir().join("config.toml")
+}
+
+pub fn status_path() -> PathBuf {
+    app_data_dir().join("status.toml")
+}
+
+pub fn log_path() -> PathBuf {
+    app_data_dir().join("umbra-daemon.log")
+}
+
+pub fn diagnostics_path() -> PathBuf {
+    app_data_dir().join("diagnostics-anonymized.toml")
+}
+
+pub fn load_daemon_status() -> DaemonStatus {
+    match fs::read_to_string(status_path()) {
+        Ok(text) => toml::from_str::<DaemonStatus>(&text).unwrap_or_default(),
+        Err(_) => DaemonStatus::default(),
+    }
+}
+
+#[derive(Serialize)]
+struct AnonymizedDiagnostics {
+    version: String,
+    language: String,
+    schedule_mode: String,
+    force_mode: String,
+    paused: bool,
+    schedule_enabled: bool,
+    logging_enabled: bool,
+    pause_on_rdp: bool,
+    switch_wallpaper: bool,
+    switch_cursors: bool,
+    switch_accent_color: bool,
+    accent_titlebar: bool,
+    accent_taskbar: bool,
+    taskbar_switch_delay_ms: u32,
+    switch_touch_keyboard: bool,
+    switch_lockscreen: bool,
+    dark_color_filter: bool,
+    skip_on_games: bool,
+    skip_on_processes: bool,
+    blocked_process_count: usize,
+    require_idle: bool,
+    notify_before_switch: bool,
+    dark_on_energy_saver: bool,
+    dark_on_battery: bool,
+    hotkey_enabled: bool,
+    hotkey_conflict_count: usize,
+    scripts_enabled: bool,
+    script_count: usize,
+    script_error_count: usize,
+    show_tray_icon: bool,
+    autostart: bool,
+}
+
+pub fn export_anonymized_diagnostics(
+    cfg: &Config,
+    status: &DaemonStatus,
+) -> Result<PathBuf, String> {
+    let version = if status.version.is_empty() {
+        String::from(env!("CARGO_PKG_VERSION"))
+    } else {
+        status.version.clone()
+    };
+    let force_mode = match cfg.force_mode {
+        ForceMode::NoForce => "no_force",
+        ForceMode::Light => "light",
+        ForceMode::Dark => "dark",
+    };
+    let report = AnonymizedDiagnostics {
+        version,
+        language: cfg.language.clone(),
+        schedule_mode: cfg.schedule_mode.as_str().to_string(),
+        force_mode: force_mode.to_string(),
+        paused: cfg.paused,
+        schedule_enabled: cfg.schedule_enabled,
+        logging_enabled: cfg.logging_enabled,
+        pause_on_rdp: cfg.pause_on_rdp,
+        switch_wallpaper: cfg.switch_wallpaper,
+        switch_cursors: cfg.switch_cursors,
+        switch_accent_color: cfg.switch_accent_color,
+        accent_titlebar: cfg.accent_titlebar,
+        accent_taskbar: cfg.accent_taskbar,
+        taskbar_switch_delay_ms: cfg.taskbar_switch_delay_ms,
+        switch_touch_keyboard: cfg.switch_touch_keyboard,
+        switch_lockscreen: cfg.switch_lockscreen,
+        dark_color_filter: cfg.dark_color_filter,
+        skip_on_games: cfg.skip_on_games,
+        skip_on_processes: cfg.skip_on_processes,
+        blocked_process_count: cfg.process_block_list.len(),
+        require_idle: cfg.require_idle,
+        notify_before_switch: cfg.notify_before_switch,
+        dark_on_energy_saver: cfg.dark_on_energy_saver,
+        dark_on_battery: cfg.dark_on_battery,
+        hotkey_enabled: cfg.hotkey_enabled,
+        hotkey_conflict_count: status.hotkey_conflicts.len(),
+        scripts_enabled: cfg.scripts_enabled,
+        script_count: cfg.scripts.len(),
+        script_error_count: status.last_script_errors.len(),
+        show_tray_icon: cfg.show_tray_icon,
+        autostart: cfg.autostart,
+    };
+    let path = diagnostics_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let body = toml::to_string_pretty(&report).map_err(|e| e.to_string())?;
+    fs::write(&path, body).map_err(|e| e.to_string())?;
+    Ok(path)
 }
 
 pub fn query_cursor_scheme_paths(scheme_name: &str) -> Vec<String> {

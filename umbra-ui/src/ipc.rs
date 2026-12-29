@@ -1,8 +1,8 @@
-use crate::config::to_wide;
+use crate::config::{CustomScript, to_wide};
 use std::env;
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::null;
 use windows_sys::Win32::Foundation::HWND;
@@ -13,6 +13,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const WINDOW_CLASS: &str = "UmbraDaemonWindowClass";
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
 #[repr(C)]
@@ -171,4 +172,42 @@ pub fn open_config_folder() {
     if let Some(dir) = crate::config::config_path().parent() {
         let _ = Command::new("explorer.exe").arg(dir).spawn();
     }
+}
+
+pub fn open_file_location(path: &Path) {
+    if path.exists() {
+        let arg = format!("/select,{}", path.to_string_lossy());
+        let _ = Command::new("explorer.exe").arg(arg).spawn();
+    } else if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = Command::new("explorer.exe").arg(dir).spawn();
+    }
+}
+
+pub fn open_url(url: &str) {
+    let _ = Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", url])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
+pub fn run_script_test(script: &CustomScript, is_light: bool) {
+    let cmd_str = script.command.trim().to_string();
+    if cmd_str.is_empty() {
+        return;
+    }
+    let args = if is_light {
+        script.args_light.clone()
+    } else {
+        script.args_dark.clone()
+    };
+    let cwd = script.working_directory.trim().to_string();
+    std::thread::spawn(move || {
+        let mut cmd = Command::new(&cmd_str);
+        cmd.args(&args).creation_flags(CREATE_NO_WINDOW);
+        if !cwd.is_empty() && Path::new(&cwd).exists() {
+            cmd.current_dir(cwd);
+        }
+        let _ = cmd.spawn();
+    });
 }
