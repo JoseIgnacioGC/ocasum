@@ -138,17 +138,27 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:MINISIGN_SECRET_KEY)) {
             throw "MINISIGN_SECRET_KEY secret is not configured."
           }
-          if (-not (Get-Command minisign -ErrorAction SilentlyContinue)) {
-            choco install minisign --yes --no-progress
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $env:Path = "$env:ChocolateyInstall\bin;$env:Path"
+          $minisignDir = Join-Path $env:RUNNER_TEMP "minisign-2.0.1"
+          $minisignExe = Join-Path $minisignDir "minisign-win64\x86_64\minisign.exe"
+          if (-not (Test-Path $minisignExe)) {
+            $msZip = Join-Path $env:RUNNER_TEMP "minisign-2.0.1-win64.zip"
+            Invoke-WebRequest -Uri "https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-win64.zip" -OutFile $msZip -UseBasicParsing
+            $msHash = (Get-FileHash -Path $msZip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($msHash -ne "c96dba875b7b8ad9c0e5f1341182ee1854f03f8b0315dfd7faa39a9770297bf9") {
+              throw "Unexpected minisign archive SHA256: $msHash"
+            }
+            Expand-Archive -Path $msZip -DestinationPath $minisignDir -Force
           }
           $keyPath = Join-Path $env:RUNNER_TEMP "ocasum-minisign.key"
           [System.IO.File]::WriteAllText($keyPath, $env:MINISIGN_SECRET_KEY.Trim() + "`n", [System.Text.UTF8Encoding]::new($false))
           try {
             $zipOut = (Resolve-Path "dist/ocasum-windows-x64.zip").Path
             $exeOut = (Resolve-Path "dist/ocasum-windows-x64-setup.exe").Path
-            cmd /c "echo.| minisign -S -s `"$keyPath`" -t `"Ocasum $($env:TAG) release`" -m `"$zipOut`" `"$exeOut`""
+            & $minisignExe -S -s $keyPath -t "Ocasum $($env:TAG) release" -m $zipOut $exeOut
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $minisignExe -V -P "RWSH8hrsH4RBuBV5rdRhDd8HL172zRhkfymGtc6AnR210DTEjOkpelhs" -m $zipOut
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $minisignExe -V -P "RWSH8hrsH4RBuBV5rdRhDd8HL172zRhkfymGtc6AnR210DTEjOkpelhs" -m $exeOut
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             if (Test-Path $keyPath) {
