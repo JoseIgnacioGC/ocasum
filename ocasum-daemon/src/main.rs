@@ -160,6 +160,7 @@ fn disable_all_active_schedules_and_tasks(
     if let Err(e) = sync_daemon_autostart(state.cfg.autostart && !state.cfg.paused, None) {
         tracing::warn!(error = %e, "failed to sync autostart state");
     }
+    tray::remove_tray(hwnd, &mut state.tray_visible);
     thread::spawn(|| {
         sync_watchdog_task(false);
     });
@@ -473,6 +474,7 @@ fn toggle_paused(hwnd: HWND, state: &mut DaemonState) {
             state.cfg.gpu_sample_secs,
         );
         hotkeys::update_hotkeys(hwnd, &state.cfg);
+        tray::sync_tray(hwnd, state.cfg.show_tray_icon, &mut state.tray_visible);
         tracing::info!("daemon resumed");
         evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule);
     }
@@ -499,16 +501,28 @@ unsafe extern "system" fn wnd_proc(
         };
 
         if msg == state.msg_reload {
+            let prev_cfg = state.cfg.clone();
             state.cfg = load_config();
             logger::set_enabled("ocasum-daemon", state.cfg.logging_enabled);
             tracing::info!("config reloaded");
             refresh_detected_monitors();
             sensors::refresh_geolocation_if_needed(&state.cfg);
-            tray::sync_tray(hwnd, state.cfg.show_tray_icon, &mut state.tray_visible);
+            tray::sync_tray(
+                hwnd,
+                state.cfg.show_tray_icon && !state.cfg.paused,
+                &mut state.tray_visible,
+            );
             state.als_candidate_mode = None;
             state.als_candidate_count = 0;
             if state.cfg.paused {
                 disable_all_active_schedules_and_tasks(hwnd, state, true);
+                #[cfg(not(feature = "dev-control"))]
+                if state.cfg.pause_toggle_hotkeys.is_empty() {
+                    tracing::info!("paused without pause hotkey; exiting background service");
+                    unsafe {
+                        PostMessageW(hwnd, state.msg_quit, 0, 0);
+                    }
+                }
             } else {
                 let _ = sync_daemon_autostart(state.cfg.autostart, None);
                 conditions::ensure_gpu_sampler(
@@ -523,8 +537,40 @@ unsafe extern "system" fn wnd_proc(
                         KillTimer(hwnd, TIMER_CONDITION_ID);
                         KillTimer(hwnd, TIMER_AC_RESUME_ID);
                     }
+                    let active_mode = match state.cfg.force_mode {
+                        ForceMode::Light => ThemeMode::Light,
+                        ForceMode::Dark => ThemeMode::Dark,
+                        ForceMode::NoForce => theme::current_mode(),
+                    };
+                    let defer = theme::apply_visual_diff(active_mode, &prev_cfg, &state.cfg);
+                    if defer {
+                        state.pending_taskbar_mode = Some(active_mode);
+                        unsafe {
+                            SetTimer(
+                                hwnd,
+                                TIMER_TASKBAR_ID,
+                                state.cfg.taskbar_switch_delay_ms,
+                                None,
+                            );
+                        }
+                    }
                 } else {
+                    let prev_mode = theme::current_mode();
                     evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule);
+                    if theme::current_mode() == prev_mode {
+                        let defer = theme::apply_visual_diff(prev_mode, &prev_cfg, &state.cfg);
+                        if defer {
+                            state.pending_taskbar_mode = Some(prev_mode);
+                            unsafe {
+                                SetTimer(
+                                    hwnd,
+                                    TIMER_TASKBAR_ID,
+                                    state.cfg.taskbar_switch_delay_ms,
+                                    None,
+                                );
+                            }
+                        }
+                    }
                 }
             }
             return true;
@@ -1144,7 +1190,7 @@ fn run_daemon(cli: DaemonCli, started_at: Instant) -> Result<()> {
             control_hub,
         };
         hotkeys::update_hotkeys(hwnd, &st.cfg);
-        tray::sync_tray(hwnd, st.cfg.show_tray_icon, &mut st.tray_visible);
+        tray::sync_tray(hwnd, st.cfg.show_tray_icon && !st.cfg.paused, &mut st.tray_visible);
         if !st.cfg.paused {
             evaluate_power_and_schedule(hwnd, &mut st, SwitchSource::Schedule);
         }

@@ -383,6 +383,7 @@ pub struct OcasumApp {
     pub(crate) recorder: Option<HotkeyRecorder>,
     pub(crate) diag_notice: Option<String>,
     pub(crate) show_uninstall_modal: bool,
+    pub(crate) show_adm_import_modal: bool,
     pub(crate) last_config_mtime: Option<SystemTime>,
     pub(crate) pending_input_sync: bool,
     pub(crate) update_status: UpdateStatus,
@@ -917,6 +918,7 @@ impl OcasumApp {
             recorder: None,
             diag_notice: None,
             show_uninstall_modal: false,
+            show_adm_import_modal: false,
             last_config_mtime,
             pending_input_sync: false,
             update_status: UpdateStatus::Idle,
@@ -2044,6 +2046,9 @@ impl Render for OcasumApp {
         root_div
             .when(self.show_uninstall_modal, |d| {
                 d.child(self.render_uninstall_modal(&pal, cx))
+            })
+            .when(self.show_adm_import_modal && self.cfg.onboarding_completed, |d| {
+                d.child(self.render_adm_import_modal(&pal, cx))
             })
             .when(!self.cfg.onboarding_completed, |d| {
                 d.child(self.render_welcome_modal(&pal, cx))

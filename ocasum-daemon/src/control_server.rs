@@ -177,11 +177,16 @@ pub fn handle_request(hwnd: HWND, state: &mut DaemonState, req: ControlRequest) 
             if let Err(e) = save_config(&next) {
                 return ControlResponse::err(id, format!("failed to save config: {e}"));
             }
+            let prev_cfg = state.cfg.clone();
             state.cfg = next;
             ocasum_core::logger::set_enabled("ocasum-daemon", state.cfg.logging_enabled);
             crate::refresh_detected_monitors();
             sensors::refresh_geolocation_if_needed(&state.cfg);
-            crate::tray::sync_tray(hwnd, state.cfg.show_tray_icon, &mut state.tray_visible);
+            crate::tray::sync_tray(
+                hwnd,
+                state.cfg.show_tray_icon && !state.cfg.paused,
+                &mut state.tray_visible,
+            );
             if state.cfg.paused {
                 disable_all_active_schedules_and_tasks(hwnd, state, true);
             } else {
@@ -192,7 +197,18 @@ pub fn handle_request(hwnd: HWND, state: &mut DaemonState, req: ControlRequest) 
                 );
                 crate::hotkeys::update_hotkeys(hwnd, &state.cfg);
                 if state.cfg.force_mode == ForceMode::NoForce {
+                    let before_mode = theme::current_mode();
                     evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule);
+                    if theme::current_mode() == before_mode {
+                        let _ = theme::apply_visual_diff(before_mode, &prev_cfg, &state.cfg);
+                    }
+                } else {
+                    let active_mode = match state.cfg.force_mode {
+                        ForceMode::Light => ThemeMode::Light,
+                        ForceMode::Dark => ThemeMode::Dark,
+                        ForceMode::NoForce => theme::current_mode(),
+                    };
+                    let _ = theme::apply_visual_diff(active_mode, &prev_cfg, &state.cfg);
                 }
             }
             if let Some(hub) = state.control_hub.as_ref() {
@@ -252,14 +268,30 @@ pub fn handle_request(hwnd: HWND, state: &mut DaemonState, req: ControlRequest) 
                 ControlResponse::ok(id, json!({ "action": "resume", "paused": state.cfg.paused }))
             }
             "reload" => {
+                let prev_cfg = state.cfg.clone();
                 state.cfg = ocasum_core::config::load_config();
+                crate::tray::sync_tray(
+                    hwnd,
+                    state.cfg.show_tray_icon && !state.cfg.paused,
+                    &mut state.tray_visible,
+                );
                 if state.cfg.paused {
                     disable_all_active_schedules_and_tasks(hwnd, state, true);
                 } else {
                     crate::hotkeys::update_hotkeys(hwnd, &state.cfg);
-                    crate::tray::sync_tray(hwnd, state.cfg.show_tray_icon, &mut state.tray_visible);
                     if state.cfg.force_mode == ForceMode::NoForce {
+                        let before_mode = theme::current_mode();
                         evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule);
+                        if theme::current_mode() == before_mode {
+                            let _ = theme::apply_visual_diff(before_mode, &prev_cfg, &state.cfg);
+                        }
+                    } else {
+                        let active_mode = match state.cfg.force_mode {
+                            ForceMode::Light => ThemeMode::Light,
+                            ForceMode::Dark => ThemeMode::Dark,
+                            ForceMode::NoForce => theme::current_mode(),
+                        };
+                        let _ = theme::apply_visual_diff(active_mode, &prev_cfg, &state.cfg);
                     }
                 }
                 ControlResponse::ok(id, json!({ "action": "reload" }))

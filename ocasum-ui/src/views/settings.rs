@@ -5,12 +5,11 @@ use crate::tokens::{sizes, spacing};
 use gpui::{Context, div, prelude::*, px, rgb};
 use gpui_component::Icon;
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::checkbox::Checkbox;
 use gpui_component::switch::Switch;
-use gpui_component::{Disableable as _, Sizable as _};
+use gpui_component::Sizable as _;
 use gpui_kit_assets::IconName;
 use ocasum_core::config::{
-    Config, export_anonymized_diagnostics, logs_dir, truncate_path_left, truncate_text_end,
+    Config, export_anonymized_diagnostics, logs_dir, truncate_text_end,
 };
 use ocasum_core::win32::sync_daemon_autostart;
 use std::path::PathBuf;
@@ -36,22 +35,6 @@ impl OcasumApp {
             .diag_notice
             .clone()
             .unwrap_or_else(|| self.tr("set.diag.desc"));
-        let has_adm_file = self.adm.detection.config_file.is_some();
-        let adm_path_label = self
-            .adm
-            .detection
-            .config_file
-            .as_ref()
-            .map(|p| truncate_path_left(&p.to_string_lossy(), 52))
-            .unwrap_or_else(|| self.tr("welcome.source_none"));
-        let adm_preview_label = self.adm.preview.as_ref().map(|sum| {
-            rust_i18n::t!(
-                "set.import_adm.preview_counts",
-                hotkeys = sum.hotkey_count,
-                scripts = sum.script_count
-            )
-            .into_owned()
-        });
 
         div()
             .flex()
@@ -59,8 +42,23 @@ impl OcasumApp {
             .gap(px(spacing::XL))
             .w_full()
             .min_w_0()
+            .child(self.setting_card(
+                pal,
+                IconName::Contrast,
+                self.tr("set.import_adm.title"),
+                self.tr("set.import_adm.desc"),
+                Button::new("set-adm-open-modal")
+                    .small()
+                    .label(self.tr("set.import_adm.open_btn"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_adm_import_modal = true;
+                        this.refresh_adm_detection_async(cx);
+                        cx.notify();
+                    })),
+            ))
             .child(
                 div()
+                    .pt(px(spacing::MD))
                     .text_xs()
                     .text_color(rgb(pal.muted))
                     .child(self.tr("set.section.general")),
@@ -124,272 +122,6 @@ impl OcasumApp {
                         cx.notify();
                     })),
             ))
-            .child(
-                div()
-                    .pt(px(spacing::MD))
-                    .text_xs()
-                    .text_color(rgb(pal.muted))
-                    .child(self.tr("set.section.migration")),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(spacing::LG))
-                    .w_full()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .p(px(spacing::XXL))
-                    .rounded_lg()
-                    .bg(rgb(pal.card_bg))
-                    .border_1()
-                    .border_color(rgb(pal.border))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(spacing::XL))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(spacing::XL))
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        Icon::new(IconName::Contrast)
-                                            .size(px(sizes::ICON_XL))
-                                            .text_color(rgb(pal.accent))
-                                            .flex_shrink_0(),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(spacing::XXS))
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(rgb(pal.text))
-                                                    .overflow_hidden()
-                                                    .whitespace_nowrap()
-                                                    .child(self.tr("set.import_adm.title")),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(rgb(pal.muted))
-                                                    .overflow_hidden()
-                                                    .whitespace_nowrap()
-                                                    .child(self.tr("set.import_adm.desc")),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .px(px(spacing::MD))
-                                    .py(px(spacing::XXS))
-                                    .rounded_full()
-                                    .bg(rgb(pal.surface_alt))
-                                    .border_1()
-                                    .border_color(rgb(if has_adm_file {
-                                        pal.ok
-                                    } else {
-                                        pal.border
-                                    }))
-                                    .text_xs()
-                                    .text_color(rgb(if has_adm_file {
-                                        pal.ok
-                                    } else {
-                                        pal.muted
-                                    }))
-                                    .child(if has_adm_file {
-                                        self.tr("set.import_adm.found_hint")
-                                    } else {
-                                        self.tr("set.import_adm.none_hint")
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(spacing::MD))
-                            .px(px(spacing::LG))
-                            .py(px(spacing::SM))
-                            .rounded_md()
-                            .bg(rgb(pal.surface_alt))
-                            .border_1()
-                            .border_color(rgb(pal.border))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_xs()
-                                    .text_color(rgb(pal.muted))
-                                    .child(adm_path_label),
-                            )
-                            .when_some(adm_preview_label, |d, lbl| {
-                                d.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(pal.text))
-                                        .flex_shrink_0()
-                                        .child(lbl),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(spacing::MD))
-                            .child(
-                                Checkbox::new("set-adm-sched")
-                                    .label(self.tr("welcome.cat.schedule"))
-                                    .checked(self.adm.selection.schedule_and_location)
-                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                        this.adm.selection.schedule_and_location = *v;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Checkbox::new("set-adm-areas")
-                                    .label(self.tr("welcome.cat.areas"))
-                                    .checked(self.adm.selection.system_areas)
-                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                        this.adm.selection.system_areas = *v;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Checkbox::new("set-adm-wp")
-                                    .label(self.tr("welcome.cat.wallpapers"))
-                                    .checked(self.adm.selection.wallpapers_and_cursors)
-                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                        this.adm.selection.wallpapers_and_cursors = *v;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Checkbox::new("set-adm-accent")
-                                    .label(self.tr("welcome.cat.accent"))
-                                    .checked(self.adm.selection.accent_colors)
-                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                        this.adm.selection.accent_colors = *v;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Checkbox::new("set-adm-cond")
-                                    .label(self.tr("welcome.cat.conditions"))
-                                    .checked(self.adm.selection.conditions)
-                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                        this.adm.selection.conditions = *v;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Checkbox::new("set-adm-hk")
-                                    .label(self.tr("welcome.cat.hotkeys"))
-                                    .checked(self.adm.selection.hotkeys)
-                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                        this.adm.selection.hotkeys = *v;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Checkbox::new("set-adm-scr")
-                                    .label(self.tr("welcome.cat.scripts"))
-                                    .checked(self.adm.selection.scripts)
-                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                        this.adm.selection.scripts = *v;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Checkbox::new("set-adm-disable")
-                                    .label(self.tr("welcome.cat.disable_adm"))
-                                    .checked(self.adm.selection.disable_adm_autostart)
-                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                        this.adm.selection.disable_adm_autostart = *v;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .when_some(self.adm.notice.clone(), |d, notice| {
-                        let tone = if self.adm.notice_is_error {
-                            pal.danger
-                        } else {
-                            pal.ok
-                        };
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(tone))
-                                .child(truncate_text_end(&notice, 96)),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(spacing::SM))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(spacing::SM))
-                                    .child(
-                                        Button::new("set-adm-redetect")
-                                            .small()
-                                            .icon(Icon::new(IconName::RefreshCw))
-                                            .label(self.tr("set.import_adm.redetect"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.refresh_adm_detection_async(cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("set-adm-pick-file")
-                                            .small()
-                                            .icon(Icon::new(IconName::FileCode))
-                                            .label(self.tr("welcome.browse_file"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.pick_adm_config_file(cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("set-adm-pick-dir")
-                                            .small()
-                                            .icon(Icon::new(IconName::FolderOpen))
-                                            .label(self.tr("welcome.browse_folder"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.pick_adm_folder(cx);
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                Button::new("set-adm-run")
-                                    .small()
-                                    .primary()
-                                    .disabled(!has_adm_file)
-                                    .icon(Icon::new(IconName::Download))
-                                    .label(self.tr("set.import_adm.import_btn"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.apply_adm_import(false, window, cx);
-                                    })),
-                            ),
-                    ),
-            )
             .child(
                 div()
                     .pt(px(spacing::MD))

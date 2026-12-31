@@ -15,6 +15,13 @@ use ocasum_core::config::{ThemeMode, hex_to_u32, load_daemon_status, truncate_te
 use std::path::PathBuf;
 use std::rc::Rc;
 
+fn luminance_u32(color: u32) -> f32 {
+    let r = ((color >> 16) & 0xFF) as f32 / 255.0;
+    let g = ((color >> 8) & 0xFF) as f32 / 255.0;
+    let b = (color & 0xFF) as f32 / 255.0;
+    0.299 * r + 0.587 * g + 0.114 * b
+}
+
 pub fn eclipse_logo_mark(size_px: f32) -> impl IntoElement {
     let scale = size_px / sizes::TITLEBAR_ICON;
     div()
@@ -88,6 +95,80 @@ impl OcasumApp {
                     .shadow_lg()
                     .child(wheel.clone())
             })
+    }
+
+    pub(crate) fn render_wheel_plus_button(
+        id: impl Into<ElementId> + Clone,
+        hex: &str,
+        is_custom: bool,
+        disabled: bool,
+        wheel: Entity<ColorWheelView>,
+        pal: &UiPalette,
+    ) -> impl IntoElement {
+        let card_bg = pal.card_bg;
+        let border = pal.border;
+        let text_c = pal.text;
+        let surface_alt = pal.surface_alt;
+        let pop_id = id.clone().into();
+        let preview_u32 = hex_to_u32(hex);
+
+        if disabled {
+            return div()
+                .id(id)
+                .size(px(sizes::SWATCH_MD))
+                .rounded_md()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(surface_alt))
+                .border_1()
+                .border_color(rgb(border))
+                .child(
+                    Icon::new(IconName::Plus)
+                        .size(px(sizes::ICON_MD))
+                        .text_color(rgb(pal.muted)),
+                )
+                .into_any_element();
+        }
+
+        let trigger = Button::new(id)
+            .xsmall()
+            .w(px(sizes::SWATCH_MD))
+            .h(px(sizes::SWATCH_MD))
+            .p_0()
+            .rounded_md()
+            .bg(rgb(if is_custom { preview_u32 } else { surface_alt }))
+            .border_2()
+            .border_color(rgb(if is_custom { text_c } else { border }))
+            .child(
+                Icon::new(IconName::Plus)
+                    .size(px(sizes::ICON_MD))
+                    .text_color(rgb(if is_custom {
+                        if luminance_u32(preview_u32) > 0.55 {
+                            0x18181B
+                        } else {
+                            0xFFFFFF
+                        }
+                    } else {
+                        text_c
+                    })),
+            );
+
+        Popover::new(SharedString::from(format!("cpplus:{pop_id:?}")))
+            .appearance(false)
+            .overlay_closable(true)
+            .trigger(trigger)
+            .content(move |_, _, _| {
+                div()
+                    .p(px(spacing::XL))
+                    .rounded_lg()
+                    .bg(rgb(card_bg))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .shadow_lg()
+                    .child(wheel.clone())
+            })
+            .into_any_element()
     }
 
     pub(crate) fn dropdown_select(

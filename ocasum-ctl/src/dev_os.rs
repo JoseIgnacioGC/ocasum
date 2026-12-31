@@ -4,8 +4,8 @@ use ocasum_core::config::{
 };
 use ocasum_core::control::{ControlOp, daemon_pipe_name, send_request, ui_pipe_name};
 use ocasum_core::win32::{
-    broadcast_setting_change, list_cursor_schemes, query_reg_dword, query_reg_sz, set_reg_dword,
-    set_reg_sz, to_wide,
+    broadcast_setting_change, list_cursor_schemes, query_reg_binary, query_reg_dword,
+    query_reg_sz, set_reg_binary, set_reg_dword, set_reg_sz, to_wide,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -55,8 +55,14 @@ pub struct OsThemeSnapshot {
     pub dwm_color_prevalence: Option<u32>,
     pub dwm_accent_color: Option<u32>,
     pub dwm_colorization_color: Option<u32>,
+    #[serde(default)]
+    pub dwm_colorization_afterglow: Option<u32>,
     pub dwm_auto_colorization: Option<u32>,
     pub accent_color_menu: Option<u32>,
+    #[serde(default)]
+    pub start_color_menu: Option<u32>,
+    #[serde(default)]
+    pub accent_palette: Option<Vec<u8>>,
     pub lockscreen_use_light: Option<u32>,
     #[serde(default)]
     pub lockscreen_image: Option<String>,
@@ -132,8 +138,11 @@ pub fn read_os_state() -> OsThemeSnapshot {
         dwm_color_prevalence: query_reg_dword(DWM_KEY, "ColorPrevalence"),
         dwm_accent_color: query_reg_dword(DWM_KEY, "AccentColor"),
         dwm_colorization_color: query_reg_dword(DWM_KEY, "ColorizationColor"),
+        dwm_colorization_afterglow: query_reg_dword(DWM_KEY, "ColorizationAfterglow"),
         dwm_auto_colorization: query_reg_dword(DWM_KEY, "AutoColorization"),
         accent_color_menu: query_reg_dword(EXPLORER_ACCENT_KEY, "AccentColorMenu"),
+        start_color_menu: query_reg_dword(EXPLORER_ACCENT_KEY, "StartColorMenu"),
+        accent_palette: query_reg_binary(EXPLORER_ACCENT_KEY, "AccentPalette"),
         lockscreen_use_light: query_reg_dword(PERSONALIZE_KEY, "LockScreenUseLightTheme"),
         lockscreen_image: query_reg_sz(PERSONALIZE_KEY, "LockScreenImage"),
         touch_keyboard_theme: query_reg_dword(TABLETTIP_KEY, "Theme"),
@@ -198,11 +207,20 @@ pub fn restore_from_file(path: &Path) -> Result<Value> {
     if let Some(v) = os.dwm_colorization_color {
         let _ = set_reg_dword(DWM_KEY, "ColorizationColor", v);
     }
+    if let Some(v) = os.dwm_colorization_afterglow {
+        let _ = set_reg_dword(DWM_KEY, "ColorizationAfterglow", v);
+    }
     if let Some(v) = os.dwm_auto_colorization {
         let _ = set_reg_dword(DWM_KEY, "AutoColorization", v);
     }
     if let Some(v) = os.accent_color_menu {
         let _ = set_reg_dword(EXPLORER_ACCENT_KEY, "AccentColorMenu", v);
+    }
+    if let Some(v) = os.start_color_menu {
+        let _ = set_reg_dword(EXPLORER_ACCENT_KEY, "StartColorMenu", v);
+    }
+    if let Some(pal) = os.accent_palette.as_deref() {
+        let _ = set_reg_binary(EXPLORER_ACCENT_KEY, "AccentPalette", pal);
     }
     if let Some(v) = os.lockscreen_use_light {
         let _ = set_reg_dword(PERSONALIZE_KEY, "LockScreenUseLightTheme", v);

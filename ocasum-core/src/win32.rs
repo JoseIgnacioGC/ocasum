@@ -8,7 +8,7 @@ use std::process::Command;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::Registry::{
-    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_SZ, RegCloseKey,
+    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY, REG_DWORD, REG_SZ, RegCloseKey,
     RegCreateKeyW, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -272,6 +272,44 @@ pub fn set_reg_dword(subkey: &str, name: &str, val: u32) -> CoreResult<()> {
     if write_code != 0 {
         return Err(OcasumError::Registry {
             op: "set_dword",
+            key: format!("{subkey}\\{name}"),
+            code: write_code,
+        });
+    }
+    Ok(())
+}
+
+pub fn set_reg_binary(subkey: &str, name: &str, data: &[u8]) -> CoreResult<()> {
+    let subkey_w = to_wide(subkey);
+    let name_w = to_wide(name);
+    let mut hkey = null_mut();
+    // SAFETY: subkey_w is NUL-terminated UTF-16 and hkey is a valid stack output pointer.
+    let open_code = unsafe { RegCreateKeyW(HKEY_CURRENT_USER, subkey_w.as_ptr(), &mut hkey) };
+    if open_code != 0 {
+        return Err(OcasumError::Registry {
+            op: "create_key",
+            key: subkey.to_string(),
+            code: open_code,
+        });
+    }
+    // SAFETY: hkey is open and data slice remains valid for the synchronous write.
+    let write_code = unsafe {
+        RegSetValueExW(
+            hkey,
+            name_w.as_ptr(),
+            0,
+            REG_BINARY,
+            data.as_ptr(),
+            data.len() as u32,
+        )
+    };
+    // SAFETY: hkey was created successfully above.
+    unsafe {
+        RegCloseKey(hkey);
+    }
+    if write_code != 0 {
+        return Err(OcasumError::Registry {
+            op: "set_binary",
             key: format!("{subkey}\\{name}"),
             code: write_code,
         });

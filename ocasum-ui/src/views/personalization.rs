@@ -401,27 +401,172 @@ impl OcasumApp {
             )
     }
 
+    fn render_accent_panel(
+        &self,
+        light: bool,
+        pal: &UiPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active_hex = if light {
+            &self.cfg.light_accent_hex
+        } else {
+            &self.cfg.dark_accent_hex
+        };
+        let auto_accent = if light {
+            self.cfg.light_auto_accent
+        } else {
+            self.cfg.dark_auto_accent
+        };
+        let wheel = if light {
+            self.accent_wheel_light.clone()
+        } else {
+            self.accent_wheel_dark.clone()
+        };
+        let label = if light {
+            self.tr("pers.wp.light_mode")
+        } else {
+            self.tr("pers.wp.dark_mode")
+        };
+        let is_custom = !swatches::ACCENT
+            .iter()
+            .any(|hex| active_hex.eq_ignore_ascii_case(hex));
+        let swatches_dim = if auto_accent {
+            layout::DIMMED_OPACITY
+        } else {
+            1.0
+        };
+        let sw_id = if light {
+            "sw-auto-accent-light"
+        } else {
+            "sw-auto-accent-dark"
+        };
+        let plus_id = if light {
+            "accent-plus-light"
+        } else {
+            "accent-plus-dark"
+        };
+        let swatch_prefix = if light { "swatch-l" } else { "swatch-d" };
+        let hex_label = active_hex.clone();
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap(px(spacing::LG))
+            .p(px(spacing::XL))
+            .rounded_md()
+            .bg(rgb(pal.surface_alt))
+            .border_1()
+            .border_color(rgb(pal.border))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(spacing::SM))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(spacing::SM))
+                            .child(
+                                Icon::new(if light { IconName::Sun } else { IconName::Moon })
+                                    .size(px(sizes::ICON_MD))
+                                    .text_color(rgb(pal.accent)),
+                            )
+                            .child(div().text_sm().text_color(rgb(pal.text)).child(label)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(pal.muted))
+                            .child(hex_label),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(spacing::MD))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(pal.text))
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(self.tr("pers.accent.auto_short")),
+                    )
+                    .child(
+                        Switch::new(sw_id)
+                            .checked(auto_accent)
+                            .on_click(cx.listener(move |this, v: &bool, _, cx| {
+                                if light {
+                                    this.cfg.light_auto_accent = *v;
+                                } else {
+                                    this.cfg.dark_auto_accent = *v;
+                                }
+                                this.persist_and_sync();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(spacing::SM))
+                    .opacity(swatches_dim)
+                    .children(swatches::ACCENT.iter().enumerate().map(|(idx, hex)| {
+                        let hex_s = (*hex).to_string();
+                        let selected = active_hex.eq_ignore_ascii_case(hex);
+                        let el = div()
+                            .id((swatch_prefix, idx))
+                            .size(px(sizes::SWATCH_MD))
+                            .rounded_md()
+                            .bg(rgb(hex_to_u32(hex)))
+                            .border_2()
+                            .border_color(rgb(if selected && !auto_accent {
+                                pal.text
+                            } else {
+                                pal.border
+                            }));
+                        if auto_accent {
+                            el
+                        } else {
+                            el.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                if light {
+                                    this.cfg.light_accent_hex = hex_s.clone();
+                                    this.cfg.light_auto_accent = false;
+                                } else {
+                                    this.cfg.dark_accent_hex = hex_s.clone();
+                                    this.cfg.dark_auto_accent = false;
+                                }
+                                this.persist_and_sync();
+                                cx.notify();
+                            }))
+                        }
+                    }))
+                    .child(Self::render_wheel_plus_button(
+                        plus_id,
+                        active_hex,
+                        is_custom,
+                        auto_accent,
+                        wheel,
+                        pal,
+                    )),
+            )
+    }
+
     pub(crate) fn render_personalization(
         &self,
         pal: &UiPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let edit_dark = self.accent_edit_dark;
-        let active_hex = if edit_dark {
-            &self.cfg.dark_accent_hex
-        } else {
-            &self.cfg.light_accent_hex
-        };
-        let active_auto_accent = if edit_dark {
-            self.cfg.dark_auto_accent
-        } else {
-            self.cfg.light_auto_accent
-        };
-        let active_accent_wheel = if edit_dark {
-            self.accent_wheel_dark.clone()
-        } else {
-            self.accent_wheel_light.clone()
-        };
         let win_mode_opts: Vec<(String, bool, Option<PathBuf>)> = AreaBehavior::ALL
             .iter()
             .map(|b| (self.tr(b.i18n_key()), *b == self.cfg.windows_mode, None))
@@ -473,6 +618,11 @@ impl OcasumApp {
             layout::DIMMED_OPACITY
         };
         let cur_dim = if self.cfg.switch_cursors {
+            1.0
+        } else {
+            layout::DIMMED_OPACITY
+        };
+        let accent_dim = if self.cfg.switch_accent_color {
             1.0
         } else {
             layout::DIMMED_OPACITY
@@ -934,127 +1084,12 @@ impl OcasumApp {
                     .child(
                         div()
                             .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(spacing::SM))
-                            .child(
-                                Button::new("accent-tab-light")
-                                    .small()
-                                    .when(!edit_dark, |b| b.primary())
-                                    .label(self.tr("pers.accent.light_tab"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.accent_edit_dark = false;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("accent-tab-dark")
-                                    .small()
-                                    .when(edit_dark, |b| b.primary())
-                                    .label(self.tr("pers.accent.dark_tab"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.accent_edit_dark = true;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(pal.muted))
-                                    .ml(px(spacing::SM))
-                                    .child(format!(
-                                        "{}: {}",
-                                        self.tr("pers.accent.selected"),
-                                        active_hex
-                                    )),
-                            )
-                            .child(Self::render_wheel_popover(
-                                if edit_dark {
-                                    "accent-wheel-pop-d"
-                                } else {
-                                    "accent-wheel-pop-l"
-                                },
-                                self.tr("pers.accent.picker"),
-                                active_hex,
-                                active_accent_wheel,
-                                pal,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(spacing::LG))
-                            .py(px(spacing::SM))
-                            .px(px(spacing::LG))
-                            .rounded_md()
-                            .bg(rgb(pal.surface_alt))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(pal.text))
-                                            .child(if edit_dark {
-                                                self.tr("pers.accent.auto_dark")
-                                            } else {
-                                                self.tr("pers.accent.auto_light")
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(pal.muted))
-                                            .child(self.tr("pers.accent.auto_desc")),
-                                    ),
-                            )
-                            .child(
-                                Switch::new("sw-auto-accent")
-                                    .checked(active_auto_accent)
-                                    .on_click(cx.listener(move |this, v: &bool, _, cx| {
-                                        if edit_dark {
-                                            this.cfg.dark_auto_accent = *v;
-                                        } else {
-                                            this.cfg.light_auto_accent = *v;
-                                        }
-                                        this.persist_and_sync();
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(spacing::MD))
-                            .children(swatches::ACCENT.iter().enumerate().map(|(idx, hex)| {
-                                let hex_s = (*hex).to_string();
-                                let selected = active_hex.eq_ignore_ascii_case(hex);
-                                div()
-                                    .id(("swatch", idx))
-                                    .size(px(sizes::SWATCH_MD))
-                                    .rounded_md()
-                                    .bg(rgb(hex_to_u32(hex)))
-                                    .border_2()
-                                    .border_color(rgb(if selected { pal.text } else { pal.border }))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if this.accent_edit_dark {
-                                            this.cfg.dark_accent_hex = hex_s.clone();
-                                            this.cfg.dark_auto_accent = false;
-                                        } else {
-                                            this.cfg.light_accent_hex = hex_s.clone();
-                                            this.cfg.light_auto_accent = false;
-                                        }
-                                        this.persist_and_sync();
-                                        cx.notify();
-                                    }))
-                            })),
+                            .gap(px(spacing::XXL))
+                            .w_full()
+                            .min_w_0()
+                            .opacity(accent_dim)
+                            .child(self.render_accent_panel(true, pal, cx))
+                            .child(self.render_accent_panel(false, pal, cx)),
                     ),
             )
             .child(

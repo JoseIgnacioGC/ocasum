@@ -6,7 +6,8 @@ use ocasum_core::config::{
     update_daemon_status,
 };
 use ocasum_core::win32::{
-    broadcast_setting_change, current_windows_is_light, query_reg_sz, set_reg_dword, set_reg_sz,
+    broadcast_setting_change, current_windows_is_light, query_reg_sz, set_reg_binary,
+    set_reg_dword, set_reg_sz,
 };
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
@@ -149,18 +150,71 @@ fn apply_cursor_scheme(scheme_name: &str) {
     }
 }
 
+fn mix_channel(base: u8, target: u8, amount: f32) -> u8 {
+    let v = (base as f32) * (1.0 - amount) + (target as f32) * amount;
+    v.round().clamp(0.0, 255.0) as u8
+}
+
+fn mix_rgb(r: u8, g: u8, b: u8, tr: u8, tg: u8, tb: u8, amount: f32) -> (u8, u8, u8) {
+    (
+        mix_channel(r, tr, amount),
+        mix_channel(g, tg, amount),
+        mix_channel(b, tb, amount),
+    )
+}
+
+pub fn build_accent_palette(r: u8, g: u8, b: u8) -> [u8; 32] {
+    let shades: [(u8, u8, u8); 8] = [
+        mix_rgb(r, g, b, 255, 255, 255, 0.58),
+        mix_rgb(r, g, b, 255, 255, 255, 0.36),
+        mix_rgb(r, g, b, 255, 255, 255, 0.18),
+        (r, g, b),
+        mix_rgb(r, g, b, 0, 0, 0, 0.18),
+        mix_rgb(r, g, b, 0, 0, 0, 0.36),
+        mix_rgb(r, g, b, 0, 0, 0, 0.54),
+        (r, g, b),
+    ];
+    let mut out = [0u8; 32];
+    for (idx, (sr, sg, sb)) in shades.into_iter().enumerate() {
+        let base = idx * 4;
+        out[base] = sr;
+        out[base + 1] = sg;
+        out[base + 2] = sb;
+        out[base + 3] = 0;
+    }
+    out
+}
+
 fn apply_accent_color(hex: &str) {
     let Some((r, g, b)) = parse_hex_rgb(hex) else {
         return;
     };
     let abgr: u32 = 0xFF00_0000 | ((b as u32) << 16) | ((g as u32) << 8) | (r as u32);
     let argb: u32 = 0xC400_0000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+    let (dr, dg, db) = mix_rgb(r, g, b, 0, 0, 0, 0.18);
+    let start_abgr: u32 = 0xFF00_0000 | ((db as u32) << 16) | ((dg as u32) << 8) | (dr as u32);
+    let palette = build_accent_palette(r, g, b);
     let _ = set_reg_dword(r"Software\Microsoft\Windows\DWM", "AccentColor", abgr);
     let _ = set_reg_dword(r"Software\Microsoft\Windows\DWM", "ColorizationColor", argb);
+    let _ = set_reg_dword(
+        r"Software\Microsoft\Windows\DWM",
+        "ColorizationAfterglow",
+        argb,
+    );
     let _ = set_reg_dword(
         r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent",
         "AccentColorMenu",
         abgr,
+    );
+    let _ = set_reg_dword(
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent",
+        "StartColorMenu",
+        start_abgr,
+    );
+    let _ = set_reg_binary(
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent",
+        "AccentPalette",
+        &palette,
     );
 }
 
@@ -325,5 +379,188 @@ pub fn apply_mode(mode: ThemeMode, cfg: &Config, source: SwitchSource) -> bool {
     });
     tracing::info!(mode = mode.as_str(), source = source.as_str(), "applied theme mode");
     scripts::run_custom_scripts(mode, cfg, source);
+    defer_taskbar
+}
+
+fn slot_eq(
+    a: &ocasum_core::config::WallpaperSlot,
+    b: &ocasum_core::config::WallpaperSlot,
+) -> bool {
+    a.mode == b.mode
+        && a.path == b.path
+        && a.position == b.position
+        && a.solid_color.eq_ignore_ascii_case(&b.solid_color)
+}
+
+fn monitors_eq(
+    a: &[ocasum_core::config::MonitorWallpaper],
+    b: &[ocasum_core::config::MonitorWallpaper],
+) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            x.monitor_id == y.monitor_id
+                && x.light_path == y.light_path
+                && x.dark_path == y.dark_path
+        })
+}
+
+pub fn apply_visual_diff(mode: ThemeMode, prev: &Config, next: &Config) -> bool {
+    let personalize = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+    let mut need_broadcast = false;
+    let mut defer_taskbar = false;
+
+    let (prev_slot, next_slot) = match mode {
+        ThemeMode::Light => (&prev.light_wallpaper_slot, &next.light_wallpaper_slot),
+        ThemeMode::Dark => (&prev.dark_wallpaper_slot, &next.dark_wallpaper_slot),
+    };
+    let (prev_theme_path, next_theme_path) = match mode {
+        ThemeMode::Light => (&prev.light_theme_path, &next.light_theme_path),
+        ThemeMode::Dark => (&prev.dark_theme_path, &next.dark_theme_path),
+    };
+    if next.use_theme_files
+        && (!prev.use_theme_files || prev_theme_path != next_theme_path)
+    {
+        apply_theme_file(next_theme_path);
+    }
+
+    if prev.apps_mode != next.apps_mode
+        && let Some(v) = resolve_area_val(next.apps_mode, mode)
+    {
+        let _ = set_reg_dword(personalize, "AppsUseLightTheme", v);
+        need_broadcast = true;
+    }
+    if prev.windows_mode != next.windows_mode
+        && let Some(v) = resolve_area_val(next.windows_mode, mode)
+    {
+        let _ = set_reg_dword(personalize, "SystemUsesLightTheme", v);
+        need_broadcast = true;
+    }
+    if prev.accent_titlebar != next.accent_titlebar
+        || prev.accent_titlebar_dark_only != next.accent_titlebar_dark_only
+    {
+        if next.accent_titlebar {
+            let on = if next.accent_titlebar_dark_only {
+                mode == ThemeMode::Dark
+            } else {
+                mode == ThemeMode::Light
+            };
+            let _ = set_reg_dword(
+                r"Software\Microsoft\Windows\DWM",
+                "ColorPrevalence",
+                if on { 1 } else { 0 },
+            );
+        } else {
+            let _ = set_reg_dword(r"Software\Microsoft\Windows\DWM", "ColorPrevalence", 0);
+        }
+        need_broadcast = true;
+    }
+    if prev.accent_taskbar != next.accent_taskbar
+        || prev.accent_taskbar_dark_only != next.accent_taskbar_dark_only
+    {
+        if next.accent_taskbar {
+            if next.taskbar_switch_delay_ms > 0 {
+                defer_taskbar = true;
+            } else {
+                let on = if next.accent_taskbar_dark_only {
+                    mode == ThemeMode::Dark
+                } else {
+                    mode == ThemeMode::Light
+                };
+                let _ = set_reg_dword(personalize, "ColorPrevalence", if on { 1 } else { 0 });
+                need_broadcast = true;
+            }
+        } else {
+            let _ = set_reg_dword(personalize, "ColorPrevalence", 0);
+            need_broadcast = true;
+        }
+    }
+    if prev.switch_touch_keyboard != next.switch_touch_keyboard && next.switch_touch_keyboard {
+        let _ = set_reg_dword(
+            r"Software\Microsoft\TabletTip\1.7",
+            "Theme",
+            if mode == ThemeMode::Light { 1 } else { 0 },
+        );
+        need_broadcast = true;
+    }
+
+    let (prev_auto, next_auto) = match mode {
+        ThemeMode::Light => (prev.light_auto_accent, next.light_auto_accent),
+        ThemeMode::Dark => (prev.dark_auto_accent, next.dark_auto_accent),
+    };
+    let (prev_hex, next_hex) = match mode {
+        ThemeMode::Light => (&prev.light_accent_hex, &next.light_accent_hex),
+        ThemeMode::Dark => (&prev.dark_accent_hex, &next.dark_accent_hex),
+    };
+    if prev.switch_accent_color != next.switch_accent_color
+        || prev_auto != next_auto
+        || !prev_hex.eq_ignore_ascii_case(next_hex)
+    {
+        if next.switch_accent_color {
+            let _span =
+                tracing::info_span!(target: "ocasum::daemon::theme", "apply_accent").entered();
+            let _ = set_reg_dword(
+                r"Software\Microsoft\Windows\DWM",
+                "AutoColorization",
+                if next_auto { 1 } else { 0 },
+            );
+            if !next_auto {
+                apply_accent_color(next_hex);
+            }
+            need_broadcast = true;
+        } else if next_auto != prev_auto {
+            let _ = set_reg_dword(
+                r"Software\Microsoft\Windows\DWM",
+                "AutoColorization",
+                if next_auto { 1 } else { 0 },
+            );
+            need_broadcast = true;
+        }
+    }
+
+    let slot_changed = !slot_eq(prev_slot, next_slot);
+    if (prev.switch_lockscreen != next.switch_lockscreen && next.switch_lockscreen)
+        || (next.switch_lockscreen && slot_changed)
+    {
+        let _ = set_reg_dword(
+            personalize,
+            "LockScreenUseLightTheme",
+            if mode == ThemeMode::Light { 1 } else { 0 },
+        );
+        if next_slot.mode == WallpaperMode::Picture
+            && !next_slot.path.is_empty()
+            && Path::new(&next_slot.path).exists()
+        {
+            let _ = set_reg_sz(personalize, Some("LockScreenImage"), &next_slot.path);
+        }
+        need_broadcast = true;
+    }
+
+    if prev.dark_color_filter != next.dark_color_filter {
+        apply_grayscale_filter(next.dark_color_filter && mode == ThemeMode::Dark);
+    }
+
+    let wallpaper_changed = prev.switch_wallpaper != next.switch_wallpaper
+        || prev.per_monitor_wallpapers != next.per_monitor_wallpapers
+        || !monitors_eq(&prev.monitor_wallpapers, &next.monitor_wallpapers)
+        || slot_changed;
+    if next.switch_wallpaper && wallpaper_changed {
+        let _span =
+            tracing::info_span!(target: "ocasum::daemon::theme", "apply_wallpaper").entered();
+        wallpaper::apply_wallpaper_for_mode(mode, next, next_slot);
+    }
+
+    let (prev_cur, next_cur) = match mode {
+        ThemeMode::Light => (&prev.light_cursor_scheme, &next.light_cursor_scheme),
+        ThemeMode::Dark => (&prev.dark_cursor_scheme, &next.dark_cursor_scheme),
+    };
+    if next.switch_cursors && (prev.switch_cursors != next.switch_cursors || prev_cur != next_cur) {
+        let _span =
+            tracing::info_span!(target: "ocasum::daemon::theme", "apply_cursors").entered();
+        apply_cursor_scheme(next_cur);
+    }
+
+    if need_broadcast {
+        broadcast_theme_change();
+    }
     defer_taskbar
 }
