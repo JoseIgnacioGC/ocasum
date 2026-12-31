@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use tracing_appender::non_blocking::{NonBlocking, WorkerGuard};
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::Layer;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
@@ -137,26 +138,35 @@ fn ensure_initialized(file_stem: &str, json: bool) {
             let max_lvl = MAX_LEVEL.load(Ordering::Relaxed);
             max_lvl > LEVEL_OFF && metadata_level_u8(meta.level()) <= max_lvl
         });
+        #[cfg(feature = "dev-control")]
+        let perf_layer = {
+            crate::perf_log::init_perf_log(file_stem);
+            crate::perf_log::TimingLayer
+        };
         if json {
             let layer = tracing_subscriber::fmt::layer()
                 .json()
                 .flatten_event(true)
                 .with_ansi(false)
                 .with_target(true)
-                .with_writer(DynamicMakeWriter);
-            let _ = tracing_subscriber::registry()
-                .with(dyn_filter)
-                .with(layer)
-                .try_init();
+                .with_writer(DynamicMakeWriter)
+                .with_filter(dyn_filter);
+            let reg = tracing_subscriber::registry().with(layer);
+            #[cfg(feature = "dev-control")]
+            let _ = reg.with(perf_layer).try_init();
+            #[cfg(not(feature = "dev-control"))]
+            let _ = reg.try_init();
         } else {
             let layer = tracing_subscriber::fmt::layer()
                 .with_ansi(false)
                 .with_target(false)
-                .with_writer(DynamicMakeWriter);
-            let _ = tracing_subscriber::registry()
-                .with(dyn_filter)
-                .with(layer)
-                .try_init();
+                .with_writer(DynamicMakeWriter)
+                .with_filter(dyn_filter);
+            let reg = tracing_subscriber::registry().with(layer);
+            #[cfg(feature = "dev-control")]
+            let _ = reg.with(perf_layer).try_init();
+            #[cfg(not(feature = "dev-control"))]
+            let _ = reg.try_init();
         }
     });
 }
@@ -165,6 +175,12 @@ pub fn init(settings: LogSettings) {
     JSON_FORMAT.store(settings.json, Ordering::Relaxed);
     STDOUT_MIRROR.store(settings.stdout, Ordering::Relaxed);
     let eff = level_to_u8(settings.level);
+    #[cfg(feature = "dev-control")]
+    {
+        ensure_initialized(settings.file_stem, settings.json);
+        MAX_LEVEL.store(eff, Ordering::Relaxed);
+    }
+    #[cfg(not(feature = "dev-control"))]
     if (settings.enabled || settings.stdout) && eff > LEVEL_OFF {
         ensure_initialized(settings.file_stem, settings.json);
         MAX_LEVEL.store(eff, Ordering::Relaxed);

@@ -631,3 +631,68 @@ pub fn extract_exe_icon_bmp(exe_or_ico_path: &Path, out_bmp_path: &Path) -> Core
 
     result
 }
+
+pub fn current_user_sid_string() -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token = null_mut();
+    // SAFETY: GetCurrentProcess returns a pseudo-handle that does not need closing; token is valid on success.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return None;
+    }
+    let mut needed: u32 = 0;
+    // SAFETY: First call queries required buffer size with null pointer and zero length.
+    unsafe {
+        GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed);
+    }
+    if needed == 0 {
+        // SAFETY: token was successfully opened above.
+        unsafe {
+            CloseHandle(token);
+        }
+        return None;
+    }
+    let mut buf = vec![0u8; needed as usize];
+    // SAFETY: buf is allocated with at least `needed` bytes and properly lives for the call.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr() as *mut c_void,
+            needed,
+            &mut needed,
+        )
+    };
+    // SAFETY: token is no longer needed after GetTokenInformation.
+    unsafe {
+        CloseHandle(token);
+    }
+    if ok == 0 || buf.len() < std::mem::size_of::<TOKEN_USER>() {
+        return None;
+    }
+    // SAFETY: Windows writes a valid TOKEN_USER header at the start of buf when ok != 0.
+    let user = unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const TOKEN_USER) };
+    let mut sid_str_ptr: *mut u16 = null_mut();
+    // SAFETY: user.User.Sid points into buf which remains alive until after copying the string.
+    if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut sid_str_ptr) } == 0
+        || sid_str_ptr.is_null()
+    {
+        return None;
+    }
+    let mut len = 0usize;
+    // SAFETY: ConvertSidToStringSidW guarantees a NUL-terminated UTF-16 string.
+    unsafe {
+        while *sid_str_ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(sid_str_ptr, len);
+        let result = String::from_utf16_lossy(slice);
+        LocalFree(sid_str_ptr as *mut c_void);
+        Some(result)
+    }
+}

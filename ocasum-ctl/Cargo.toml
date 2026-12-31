@@ -1,0 +1,20 @@
+[package]
+name = "ocasum-ctl"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+ocasum-core = { version = "0.1.0", path = "../ocasum-core" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.158"
+toml = "1.2.3"
+tracing = "0.1.45"
+tracing-subscriber = "0.3.24"
+uiautomation = { version = "0.26.0", optional = true }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_SystemInformation"] }
+
+[features]
+uiautomation = ["dep:uiautomation"]
+dev-control = ["ocasum-core/dev-control", "dep:uiautomation"]

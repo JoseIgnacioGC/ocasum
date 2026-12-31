@@ -1,7 +1,12 @@
 #![windows_subsystem = "windows"]
 
+#[cfg(feature = "dhat-heap")]
+#[global_allocator]
+static ALLOC: dhat::Alloc = dhat::Alloc;
+
 mod cli;
 mod conditions;
+mod control_server;
 mod hotkeys;
 mod scripts;
 mod sensors;
@@ -77,6 +82,9 @@ struct DaemonState {
     msg_reset_auto: u32,
     msg_postpone: u32,
     msg_quit: u32,
+    msg_control: u32,
+    control_handle: Option<control_server::DaemonControlHandle>,
+    control_hub: Option<ocasum_core::control::EventHub>,
 }
 
 thread_local! {
@@ -210,7 +218,27 @@ fn apply_with_taskbar_timer(
         KillTimer(hwnd, TIMER_TASKBAR_ID);
     }
     state.pending_taskbar_mode = None;
-    let defer = theme::apply_mode(mode, &state.cfg, source);
+    let defer = {
+        let _span = tracing::info_span!(
+            target: "ocasum::daemon::theme",
+            "switch_theme",
+            mode = mode.as_str(),
+            source = source.as_str()
+        )
+        .entered();
+        theme::apply_mode(mode, &state.cfg, source)
+    };
+    if let Some(hub) = state.control_hub.as_ref() {
+        hub.publish(
+            "daemon",
+            "switch_finished",
+            serde_json::json!({
+                "mode": mode.as_str(),
+                "source": source.as_str(),
+                "deferred_taskbar": defer
+            }),
+        );
+    }
     if defer {
         state.pending_taskbar_mode = Some(mode);
         unsafe {
@@ -362,8 +390,12 @@ fn try_auto_apply(hwnd: HWND, state: &mut DaemonState, target: ThemeMode, source
     apply_with_taskbar_timer(hwnd, state, target, source);
 }
 
-fn resolve_als_debounced(state: &mut DaemonState) -> Option<ThemeMode> {
-    let reading = sensors::read_als_mode(&state.cfg)?;
+fn resolve_als_debounced(state: &mut DaemonState) -> (bool, Option<ThemeMode>) {
+    let Some(reading) = sensors::read_als_mode(&state.cfg) else {
+        state.als_candidate_mode = None;
+        state.als_candidate_count = 0;
+        return (false, None);
+    };
     if state.als_candidate_mode == Some(reading) {
         state.als_candidate_count = state.als_candidate_count.saturating_add(1);
     } else {
@@ -371,9 +403,9 @@ fn resolve_als_debounced(state: &mut DaemonState) -> Option<ThemeMode> {
         state.als_candidate_count = 1;
     }
     if state.als_candidate_count >= ALS_DEBOUNCE_SAMPLES {
-        Some(reading)
+        (true, Some(reading))
     } else {
-        None
+        (true, None)
     }
 }
 
@@ -394,23 +426,19 @@ fn evaluate_power_and_schedule(hwnd: HWND, state: &mut DaemonState, source: Swit
     if state.cfg.schedule_enabled {
         let target = if state.cfg.schedule_mode == ScheduleMode::AmbientSensor {
             match resolve_als_debounced(state) {
-                Some(m) => m,
-                None => {
-                    if sensors::read_als_mode(&state.cfg).is_some() {
-                        arm_schedule_timer(hwnd, &state.cfg);
-                        return;
-                    }
+                (_, Some(m)) => m,
+                (true, None) => {
+                    arm_schedule_timer(hwnd, &state.cfg);
+                    return;
+                }
+                (false, None) => {
                     solar::scheduled_mode_fallback(&state.cfg, sensors::cached_geo_coords(), None)
                 }
             }
         } else {
             state.als_candidate_mode = None;
             state.als_candidate_count = 0;
-            solar::scheduled_mode_fallback(
-                &state.cfg,
-                sensors::cached_geo_coords(),
-                sensors::read_als_mode(&state.cfg),
-            )
+            solar::scheduled_mode_fallback(&state.cfg, sensors::cached_geo_coords(), None)
         };
         try_auto_apply(hwnd, state, target, source);
         arm_schedule_timer(hwnd, &state.cfg);
@@ -456,8 +484,16 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    const WM_SETTINGCHANGE: u32 = 0x001A;
+    if msg == WM_SETTINGCHANGE {
+        // SAFETY: forward broadcast messages immediately without borrowing thread-local STATE to prevent re-entrant RefCell panics.
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
     let handled = STATE.with(|cell| {
-        let mut borrow = cell.borrow_mut();
+        let Ok(mut borrow) = cell.try_borrow_mut() else {
+            tracing::warn!(msg, "skipped re-entrant wnd_proc message while STATE is borrowed");
+            return false;
+        };
         let Some(state) = borrow.as_mut() else {
             return false;
         };
@@ -475,9 +511,6 @@ unsafe extern "system" fn wnd_proc(
                 disable_all_active_schedules_and_tasks(hwnd, state, true);
             } else {
                 let _ = sync_daemon_autostart(state.cfg.autostart, None);
-                thread::spawn(|| {
-                    sync_watchdog_task(false);
-                });
                 conditions::ensure_gpu_sampler(
                     state.cfg.skip_on_games && state.cfg.gpu_gaming_enabled,
                     state.cfg.gpu_sample_secs,
@@ -515,6 +548,17 @@ unsafe extern "system" fn wnd_proc(
         }
         if msg == state.msg_postpone {
             postpone_next(hwnd, state);
+            return true;
+        }
+        if msg == state.msg_control {
+            let pending = match state.control_handle.as_ref() {
+                Some(h) => h.drain(),
+                None => Vec::new(),
+            };
+            for item in pending {
+                let resp = control_server::handle_request(hwnd, state, item.req);
+                let _ = item.reply.send(resp);
+            }
             return true;
         }
         if msg == state.msg_quit {
@@ -790,6 +834,14 @@ fn handle_cli_actions(cli: &DaemonCli) -> bool {
     let hwnd = find_daemon_window();
     let mut cfg = load_config();
 
+    if cli.agent_manifest {
+        let manifest = control_server::build_manifest(cfg.automation_api);
+        print_stdout(
+            &serde_json::to_string_pretty(&manifest).unwrap_or_else(|_| String::from("{}")),
+        );
+        return true;
+    }
+
     if cli.reset_stats {
         match telemetry::reset_memory_stats() {
             Ok(()) => print_stdout("Cleared recorded memory telemetry history."),
@@ -972,6 +1024,8 @@ fn run_daemon(cli: DaemonCli, started_at: Instant) -> Result<()> {
         return Ok(());
     }
 
+    let _root_com = wallpaper::ComApartmentGuard::enter();
+
     let cfg = load_config();
     let resolved_level = cli.resolved_log_level(cfg.logging_enabled);
     logger::init(LogSettings {
@@ -1021,6 +1075,7 @@ fn run_daemon(cli: DaemonCli, started_at: Instant) -> Result<()> {
     let msg_reset_auto = unsafe { RegisterWindowMessageW(to_wide("OCASUM_RESET_AUTO").as_ptr()) };
     let msg_postpone = unsafe { RegisterWindowMessageW(to_wide("OCASUM_POSTPONE").as_ptr()) };
     let msg_quit = unsafe { RegisterWindowMessageW(to_wide("OCASUM_QUIT").as_ptr()) };
+    let msg_control = unsafe { RegisterWindowMessageW(to_wide("OCASUM_CONTROL_WAKE").as_ptr()) };
 
     let hinstance = unsafe { GetModuleHandleW(null()) };
     let cls_w = to_wide(WINDOW_CLASS);
@@ -1059,6 +1114,9 @@ fn run_daemon(cli: DaemonCli, started_at: Instant) -> Result<()> {
     };
     anyhow::ensure!(!hwnd.is_null(), "failed to create hidden daemon window");
 
+    let control_handle = control_server::DaemonControlHandle::start(hwnd, msg_control);
+    let control_hub = control_handle.as_ref().map(|h| h.hub.clone());
+
     STATE.with(|cell| {
         let mut st = DaemonState {
             cfg,
@@ -1081,6 +1139,9 @@ fn run_daemon(cli: DaemonCli, started_at: Instant) -> Result<()> {
             msg_reset_auto,
             msg_postpone,
             msg_quit,
+            msg_control,
+            control_handle,
+            control_hub,
         };
         hotkeys::update_hotkeys(hwnd, &st.cfg);
         tray::sync_tray(hwnd, st.cfg.show_tray_icon, &mut st.tray_visible);
@@ -1110,6 +1171,8 @@ fn run_daemon(cli: DaemonCli, started_at: Instant) -> Result<()> {
 }
 
 fn main() {
+    #[cfg(feature = "dhat-heap")]
+    let _dhat_profiler = dhat::Profiler::new_heap();
     let started_at = Instant::now();
     if env::args_os().len() > 1 {
         unsafe {

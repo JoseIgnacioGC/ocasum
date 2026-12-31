@@ -111,6 +111,19 @@ impl OcasumApp {
                         cx.notify();
                     })),
             ))
+            .child(self.setting_card(
+                pal,
+                IconName::Terminal,
+                self.tr("set.automation.title"),
+                self.tr("set.automation.desc"),
+                Switch::new("sw-automation-api")
+                    .checked(self.cfg.automation_api)
+                    .on_click(cx.listener(|this, v: &bool, _, cx| {
+                        this.cfg.automation_api = *v;
+                        this.persist_and_sync();
+                        cx.notify();
+                    })),
+            ))
             .child(
                 div()
                     .pt(px(spacing::MD))

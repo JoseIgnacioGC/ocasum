@@ -1,0 +1,537 @@
+{
+  "$defs": {
+    "AreaBehavior": {
+      "enum": [
+        "adapt",
+        "always_light",
+        "always_dark",
+        "disabled"
+      ],
+      "type": "string"
+    },
+    "CustomScript": {
+      "properties": {
+        "allowed_sources": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/SwitchSource"
+          },
+          "type": "array"
+        },
+        "args_dark": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "args_light": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "command": {
+          "default": "cmd",
+          "type": "string"
+        },
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "name": {
+          "default": "Custom Script",
+          "type": "string"
+        },
+        "timeout_secs": {
+          "default": 30,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "working_directory": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ForceMode": {
+      "enum": [
+        "no_force",
+        "light",
+        "dark"
+      ],
+      "type": "string"
+    },
+    "HotkeyBinding": {
+      "properties": {
+        "modifiers": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "vk": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "modifiers",
+        "vk"
+      ],
+      "type": "object"
+    },
+    "MonitorWallpaper": {
+      "properties": {
+        "dark_path": {
+          "default": "",
+          "type": "string"
+        },
+        "light_path": {
+          "default": "",
+          "type": "string"
+        },
+        "monitor_id": {
+          "default": "",
+          "type": "string"
+        },
+        "monitor_name": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ScheduleMode": {
+      "enum": [
+        "custom_time",
+        "coordinates",
+        "location_service",
+        "night_light",
+        "ambient_sensor"
+      ],
+      "type": "string"
+    },
+    "SwitchSource": {
+      "enum": [
+        "manual",
+        "schedule",
+        "battery",
+        "resume",
+        "hotkey"
+      ],
+      "type": "string"
+    },
+    "WallpaperMode": {
+      "enum": [
+        "picture",
+        "solid_color",
+        "spotlight"
+      ],
+      "type": "string"
+    },
+    "WallpaperPosition": {
+      "enum": [
+        "fill",
+        "fit",
+        "stretch",
+        "tile",
+        "center",
+        "span"
+      ],
+      "type": "string"
+    },
+    "WallpaperSlot": {
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/WallpaperMode",
+          "default": "picture"
+        },
+        "path": {
+          "default": "",
+          "type": "string"
+        },
+        "position": {
+          "$ref": "#/$defs/WallpaperPosition",
+          "default": "fill"
+        },
+        "solid_color": {
+          "default": "#141418",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "ac_resume_delay_secs": {
+      "default": 0,
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "accent_taskbar": {
+      "default": false,
+      "type": "boolean"
+    },
+    "accent_taskbar_dark_only": {
+      "default": true,
+      "type": "boolean"
+    },
+    "accent_titlebar": {
+      "default": false,
+      "type": "boolean"
+    },
+    "accent_titlebar_dark_only": {
+      "default": true,
+      "type": "boolean"
+    },
+    "als_lux_threshold": {
+      "default": 150,
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "apps_mode": {
+      "$ref": "#/$defs/AreaBehavior",
+      "default": "adapt"
+    },
+    "automation_api": {
+      "default": true,
+      "type": "boolean"
+    },
+    "autostart": {
+      "default": true,
+      "type": "boolean"
+    },
+    "dark_accent_hex": {
+      "default": "#F97316",
+      "type": "string"
+    },
+    "dark_auto_accent": {
+      "default": false,
+      "type": "boolean"
+    },
+    "dark_color_filter": {
+      "default": false,
+      "type": "boolean"
+    },
+    "dark_cursor_scheme": {
+      "default": "W11 Tail Cursor Dark Free by Jepri Creations",
+      "type": "string"
+    },
+    "dark_hour": {
+      "default": 18,
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "dark_minute": {
+      "default": 0,
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "dark_on_battery": {
+      "default": false,
+      "type": "boolean"
+    },
+    "dark_on_energy_saver": {
+      "default": false,
+      "type": "boolean"
+    },
+    "dark_theme_path": {
+      "default": "",
+      "type": "string"
+    },
+    "dark_wallpaper_slot": {
+      "$ref": "#/$defs/WallpaperSlot",
+      "default": {
+        "mode": "picture",
+        "path": "C:\\Users\\tkdgi\\Pictures\\Saved Pictures\\image-8.png",
+        "position": "fill",
+        "solid_color": "#141418"
+      }
+    },
+    "force_dark_hotkeys": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/HotkeyBinding"
+      },
+      "type": "array"
+    },
+    "force_light_hotkeys": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/HotkeyBinding"
+      },
+      "type": "array"
+    },
+    "force_mode": {
+      "$ref": "#/$defs/ForceMode",
+      "default": "no_force"
+    },
+    "gpu_gaming_enabled": {
+      "default": false,
+      "type": "boolean"
+    },
+    "gpu_sample_secs": {
+      "default": 5,
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "gpu_threshold_percent": {
+      "default": 30,
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "hotkey_enabled": {
+      "default": false,
+      "type": "boolean"
+    },
+    "idle_threshold_min": {
+      "default": 5,
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "language": {
+      "default": "auto",
+      "type": "string"
+    },
+    "latitude": {
+      "default": -33.4489,
+      "format": "double",
+      "type": "number"
+    },
+    "light_accent_hex": {
+      "default": "#EA580C",
+      "type": "string"
+    },
+    "light_auto_accent": {
+      "default": false,
+      "type": "boolean"
+    },
+    "light_cursor_scheme": {
+      "default": "W11 Tail Cursor Light Free by Jepri Creations",
+      "type": "string"
+    },
+    "light_hour": {
+      "default": 11,
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "light_minute": {
+      "default": 0,
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "light_theme_path": {
+      "default": "",
+      "type": "string"
+    },
+    "light_wallpaper_slot": {
+      "$ref": "#/$defs/WallpaperSlot",
+      "default": {
+        "mode": "picture",
+        "path": "C:\\Users\\tkdgi\\Pictures\\Saved Pictures\\image-4.png",
+        "position": "fill",
+        "solid_color": "#F5F5F7"
+      }
+    },
+    "logging_enabled": {
+      "default": false,
+      "type": "boolean"
+    },
+    "longitude": {
+      "default": -70.6693,
+      "format": "double",
+      "type": "number"
+    },
+    "monitor_wallpapers": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/MonitorWallpaper"
+      },
+      "type": "array"
+    },
+    "notify_before_switch": {
+      "default": false,
+      "type": "boolean"
+    },
+    "notify_grace_min": {
+      "default": 5,
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "onboarding_completed": {
+      "default": false,
+      "type": "boolean"
+    },
+    "pause_on_rdp": {
+      "default": false,
+      "type": "boolean"
+    },
+    "pause_toggle_hotkeys": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/HotkeyBinding"
+      },
+      "type": "array"
+    },
+    "paused": {
+      "default": false,
+      "type": "boolean"
+    },
+    "per_monitor_wallpapers": {
+      "default": false,
+      "type": "boolean"
+    },
+    "postpone_hotkeys": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/HotkeyBinding"
+      },
+      "type": "array"
+    },
+    "postpone_hours": {
+      "default": 0,
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "postpone_minutes": {
+      "default": 15,
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "postponed_until_epoch": {
+      "default": 0,
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "process_block_list": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "require_idle": {
+      "default": false,
+      "type": "boolean"
+    },
+    "reset_auto_hotkeys": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/HotkeyBinding"
+      },
+      "type": "array"
+    },
+    "schedule_enabled": {
+      "default": true,
+      "type": "boolean"
+    },
+    "schedule_mode": {
+      "$ref": "#/$defs/ScheduleMode",
+      "default": "custom_time"
+    },
+    "schema_version": {
+      "default": 2,
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "scripts": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/CustomScript"
+      },
+      "type": "array"
+    },
+    "scripts_enabled": {
+      "default": false,
+      "type": "boolean"
+    },
+    "show_tray_icon": {
+      "default": false,
+      "type": "boolean"
+    },
+    "skip_on_games": {
+      "default": false,
+      "type": "boolean"
+    },
+    "skip_on_processes": {
+      "default": false,
+      "type": "boolean"
+    },
+    "sunrise_offset_min": {
+      "default": 0,
+      "format": "int32",
+      "type": "integer"
+    },
+    "sunset_offset_min": {
+      "default": 0,
+      "format": "int32",
+      "type": "integer"
+    },
+    "switch_accent_color": {
+      "default": false,
+      "type": "boolean"
+    },
+    "switch_cursors": {
+      "default": true,
+      "type": "boolean"
+    },
+    "switch_lockscreen": {
+      "default": false,
+      "type": "boolean"
+    },
+    "switch_touch_keyboard": {
+      "default": false,
+      "type": "boolean"
+    },
+    "switch_wallpaper": {
+      "default": true,
+      "type": "boolean"
+    },
+    "taskbar_switch_delay_ms": {
+      "default": 1200,
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "toggle_hotkeys": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/HotkeyBinding"
+      },
+      "type": "array"
+    },
+    "use_theme_files": {
+      "default": false,
+      "type": "boolean"
+    },
+    "windows_mode": {
+      "$ref": "#/$defs/AreaBehavior",
+      "default": "adapt"
+    }
+  },
+  "title": "Config",
+  "type": "object"
+}

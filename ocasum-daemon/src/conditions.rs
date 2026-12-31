@@ -42,16 +42,30 @@ pub fn is_postponed(cfg: &Config) -> bool {
 }
 
 pub fn is_remote_session() -> bool {
+    #[cfg(feature = "dev-control")]
+    if let Some(v) = simulated_rdp() {
+        return v;
+    }
+    // SAFETY: GetSystemMetrics has no preconditions.
     unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
 }
 
 pub fn is_fullscreen_or_game() -> bool {
+    #[cfg(feature = "dev-control")]
+    if let Some(v) = simulated_fullscreen() {
+        return v;
+    }
     let mut state: i32 = 0;
+    // SAFETY: state is a valid mutable stack integer for the output parameter.
     let hr = unsafe { SHQueryUserNotificationState(&mut state) };
     hr == 0 && (state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN)
 }
 
 pub fn gpu_utilization_percent() -> u32 {
+    #[cfg(feature = "dev-control")]
+    if let Some(v) = simulated_gpu_percent() {
+        return v;
+    }
     GPU_UTIL_PERCENT.load(Ordering::Relaxed)
 }
 
@@ -244,19 +258,30 @@ pub fn is_blocked_process_running(list: &[String]) -> bool {
 }
 
 pub fn idle_minutes() -> u32 {
+    #[cfg(feature = "dev-control")]
+    if let Some(v) = simulated_idle_minutes() {
+        return v;
+    }
     let mut lii = LASTINPUTINFO {
         cbSize: size_of::<LASTINPUTINFO>() as u32,
         dwTime: 0,
     };
+    // SAFETY: cbSize is initialized to the exact size of LASTINPUTINFO.
     if unsafe { GetLastInputInfo(&mut lii) } == 0 {
         return 0;
     }
+    // SAFETY: GetTickCount has no preconditions.
     let now = unsafe { GetTickCount() };
     now.wrapping_sub(lii.dwTime) / 60_000
 }
 
 pub fn is_on_ac_power() -> bool {
+    #[cfg(feature = "dev-control")]
+    if let Some(v) = simulated_on_ac() {
+        return v;
+    }
     let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+    // SAFETY: status is a valid stack buffer of type SYSTEM_POWER_STATUS.
     if unsafe { GetSystemPowerStatus(&mut status) } == 0 {
         return true;
     }
@@ -264,17 +289,148 @@ pub fn is_on_ac_power() -> bool {
 }
 
 pub fn power_forces_dark(cfg: &Config) -> bool {
+    #[cfg(feature = "dev-control")]
+    {
+        if cfg.dark_on_energy_saver && simulated_energy_saver() == Some(true) {
+            return true;
+        }
+        if cfg.dark_on_battery && simulated_on_ac() == Some(false) {
+            return true;
+        }
+        if simulated_energy_saver().is_some() && simulated_on_ac().is_some() {
+            return false;
+        }
+    }
     let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+    // SAFETY: status is a valid stack buffer of type SYSTEM_POWER_STATUS.
     if unsafe { GetSystemPowerStatus(&mut status) } == 0 {
         return false;
     }
-    if cfg.dark_on_energy_saver && status.SystemStatusFlag == 1 {
+    if cfg.dark_on_energy_saver
+        && {
+            #[cfg(feature = "dev-control")]
+            {
+                simulated_energy_saver().unwrap_or(status.SystemStatusFlag == 1)
+            }
+            #[cfg(not(feature = "dev-control"))]
+            {
+                status.SystemStatusFlag == 1
+            }
+        }
+    {
         return true;
     }
-    if cfg.dark_on_battery && status.ACLineStatus == 0 {
+    if cfg.dark_on_battery
+        && {
+            #[cfg(feature = "dev-control")]
+            {
+                !simulated_on_ac().unwrap_or(status.ACLineStatus != 0)
+            }
+            #[cfg(not(feature = "dev-control"))]
+            {
+                status.ACLineStatus == 0
+            }
+        }
+    {
         return true;
     }
     false
+}
+
+#[cfg(feature = "dev-control")]
+#[derive(Default, Clone, serde::Serialize)]
+pub struct SimulatedState {
+    pub on_ac: Option<bool>,
+    pub energy_saver: Option<bool>,
+    pub rdp: Option<bool>,
+    pub fullscreen: Option<bool>,
+    pub gpu_percent: Option<u32>,
+    pub idle_minutes: Option<u32>,
+    pub als_lux: Option<f32>,
+}
+
+#[cfg(feature = "dev-control")]
+static SIM_STATE: std::sync::Mutex<SimulatedState> = std::sync::Mutex::new(SimulatedState {
+    on_ac: None,
+    energy_saver: None,
+    rdp: None,
+    fullscreen: None,
+    gpu_percent: None,
+    idle_minutes: None,
+    als_lux: None,
+});
+
+#[cfg(feature = "dev-control")]
+fn sim_lock() -> std::sync::MutexGuard<'static, SimulatedState> {
+    match SIM_STATE.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
+}
+
+#[cfg(feature = "dev-control")]
+pub fn set_simulated_on_ac(v: Option<bool>) {
+    sim_lock().on_ac = v;
+}
+#[cfg(feature = "dev-control")]
+pub fn set_simulated_energy_saver(v: Option<bool>) {
+    sim_lock().energy_saver = v;
+}
+#[cfg(feature = "dev-control")]
+pub fn set_simulated_rdp(v: Option<bool>) {
+    sim_lock().rdp = v;
+}
+#[cfg(feature = "dev-control")]
+pub fn set_simulated_fullscreen(v: Option<bool>) {
+    sim_lock().fullscreen = v;
+}
+#[cfg(feature = "dev-control")]
+pub fn set_simulated_gpu_percent(v: Option<u32>) {
+    sim_lock().gpu_percent = v;
+}
+#[cfg(feature = "dev-control")]
+pub fn set_simulated_idle_minutes(v: Option<u32>) {
+    sim_lock().idle_minutes = v;
+}
+#[cfg(feature = "dev-control")]
+pub fn set_simulated_als_lux(v: Option<f32>) {
+    sim_lock().als_lux = v;
+}
+#[cfg(feature = "dev-control")]
+pub fn clear_simulated() {
+    *sim_lock() = SimulatedState::default();
+}
+#[cfg(feature = "dev-control")]
+pub fn simulated_on_ac() -> Option<bool> {
+    sim_lock().on_ac
+}
+#[cfg(feature = "dev-control")]
+pub fn simulated_energy_saver() -> Option<bool> {
+    sim_lock().energy_saver
+}
+#[cfg(feature = "dev-control")]
+pub fn simulated_rdp() -> Option<bool> {
+    sim_lock().rdp
+}
+#[cfg(feature = "dev-control")]
+pub fn simulated_fullscreen() -> Option<bool> {
+    sim_lock().fullscreen
+}
+#[cfg(feature = "dev-control")]
+pub fn simulated_gpu_percent() -> Option<u32> {
+    sim_lock().gpu_percent
+}
+#[cfg(feature = "dev-control")]
+pub fn simulated_idle_minutes() -> Option<u32> {
+    sim_lock().idle_minutes
+}
+#[cfg(feature = "dev-control")]
+pub fn simulated_als_lux() -> Option<f32> {
+    sim_lock().als_lux
+}
+#[cfg(feature = "dev-control")]
+pub fn simulated_snapshot() -> SimulatedState {
+    sim_lock().clone()
 }
 
 pub fn should_block_for_runtime_conditions(cfg: &Config) -> bool {

@@ -400,6 +400,8 @@ pub struct OcasumApp {
     pub(crate) mem_log_enabled: bool,
     pub(crate) mem_interval_secs: u64,
     pub(crate) last_mem_sample: Instant,
+    pub(crate) control_rx: Option<std::sync::mpsc::Receiver<crate::control_server::UiPendingControl>>,
+    pub(crate) control_hub: Option<ocasum_core::control::EventHub>,
     #[cfg(debug_assertions)]
     pub(crate) dev_menu_open: bool,
 }
@@ -892,6 +894,11 @@ impl OcasumApp {
         });
 
         let needs_welcome = !cfg.onboarding_completed;
+        let ctl = crate::control_server::UiControlHandle::start();
+        let (control_rx, control_hub) = match ctl {
+            Some(h) => (Some(h.rx), Some(h.hub)),
+            None => (None, None),
+        };
         let last_config_mtime = config_mtime();
         let mut app = Self {
             cfg,
@@ -927,6 +934,8 @@ impl OcasumApp {
             mem_log_enabled,
             mem_interval_secs,
             last_mem_sample: Instant::now(),
+            control_rx,
+            control_hub,
             #[cfg(debug_assertions)]
             dev_menu_open: false,
         };
@@ -938,6 +947,7 @@ impl OcasumApp {
         if needs_welcome {
             app.refresh_adm_detection_async(cx);
         }
+        app.start_control_poller(cx);
         app
     }
 
@@ -1312,6 +1322,27 @@ impl OcasumApp {
         });
     }
 
+    fn start_control_poller(&self, cx: &mut Context<Self>) {
+        if self.control_rx.is_none() {
+            return;
+        }
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(25))
+                .await;
+            let keep = this
+                .update(cx, |app, cx| {
+                    let _ = crate::control_server::poll_ui_control(app, None, cx);
+                    true
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
+            }
+        })
+        .detach();
+    }
+
     pub fn start_live_ticker(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
@@ -1536,9 +1567,7 @@ impl OcasumApp {
         }
         self.last_config_mtime = config_mtime();
         if self.cfg.paused {
-            if ipc::is_daemon_running() {
-                ipc::send_ipc("OCASUM_QUIT");
-            }
+            let _ = ipc::reload_daemon_if_running();
             self.service_state = ServiceState::Paused;
             self.service_ram_mb = None;
         } else {

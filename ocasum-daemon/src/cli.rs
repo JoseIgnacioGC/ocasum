@@ -28,9 +28,12 @@ impl From<CliLogLevel> for LevelFilter {
 #[command(
     name = "ocasum-daemon",
     version = env!("OCASUM_VERSION"),
-    about = "Ocasum background theme service and telemetry CLI"
+    about = "Ocasum background theme service (use 'ocasum-ctl agent-manifest --json' for agent contract)"
 )]
 pub struct DaemonCli {
+    #[arg(long, help = "Print deterministic JSON agent manifest and exit")]
+    pub agent_manifest: bool,
+
     #[arg(long, help = "Toggle current Light/Dark mode")]
     pub toggle: bool,
 

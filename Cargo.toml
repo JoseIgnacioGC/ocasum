@@ -1,10 +1,24 @@
 [workspace]
 resolver = "2"
 members = [
-    "ocasum-core",
+    "ocasum-core", "ocasum-ctl",
     "ocasum-daemon",
     "ocasum-ui",
 ]
+
+[profile.dev]
+debug = "line-tables-only"
+incremental = true
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.profiling]
+inherits = "release"
+lto = "off"
+debug = "line-tables-only"
+strip = "none"
 
 [profile.release]
 lto = "thin"

@@ -5,7 +5,10 @@ edition = "2024"
 
 [dependencies]
 backtrace = "0.3.77"
+dhat = { version = "0.3.3", optional = true }
+interprocess = "2.4.11"
 jiff = "1.1.1"
+schemars = "1.2.3"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 serde_yaml_ng = "0.10.0"
@@ -14,4 +17,10 @@ toml = "1.2.3"
 tracing = "0.1.45"
 tracing-appender = "0.2.6"
 tracing-subscriber = { version = "0.3.24", features = ["fmt", "time", "env-filter", "json"] }
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_System_SystemInformation"] }
+widestring = "1.2.1"
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_System_SystemInformation", "Win32_Security", "Win32_Security_Authorization"] }
+
+[features]
+dhat = ["dep:dhat"]
+dhat-heap = ["dep:dhat"]
+dev-control = []

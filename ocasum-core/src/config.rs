@@ -1,5 +1,6 @@
 use crate::error::{CoreResult, OcasumError};
 use crate::win32::current_windows_is_light;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs::{self, File};
@@ -19,7 +20,7 @@ pub const FALLBACK_ACCENT: u32 = 0xF97316;
 
 static STATUS_LOCK: Mutex<()> = Mutex::new(());
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeMode {
     Light,
@@ -64,7 +65,7 @@ impl ServiceState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ForceMode {
     #[default]
@@ -85,7 +86,7 @@ impl ForceMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SwitchSource {
     Manual,
@@ -125,7 +126,7 @@ impl SwitchSource {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ScheduleMode {
     CustomTime,
@@ -165,7 +166,7 @@ impl ScheduleMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AreaBehavior {
     Adapt,
@@ -192,7 +193,7 @@ impl AreaBehavior {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WallpaperMode {
     Picture,
@@ -216,7 +217,7 @@ impl WallpaperMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WallpaperPosition {
     Fill,
@@ -249,7 +250,7 @@ impl WallpaperPosition {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct WallpaperSlot {
     pub mode: WallpaperMode,
@@ -269,7 +270,7 @@ impl Default for WallpaperSlot {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct MonitorWallpaper {
     pub monitor_id: String,
@@ -303,7 +304,11 @@ fn default_als_lux_threshold() -> u32 {
     150
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn default_automation_api() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct CustomScript {
     pub name: String,
@@ -332,7 +337,7 @@ impl Default for CustomScript {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HotkeyBinding {
     pub modifiers: u32,
     pub vk: u32,
@@ -370,12 +375,14 @@ impl Default for DaemonStatus {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Config {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     pub onboarding_completed: bool,
+    #[serde(default = "default_automation_api")]
+    pub automation_api: bool,
     pub paused: bool,
     #[serde(default = "default_language")]
     pub language: String,
@@ -456,6 +463,7 @@ impl Default for Config {
         Self {
             schema_version: CURRENT_SCHEMA_VERSION,
             onboarding_completed: false,
+            automation_api: default_automation_api(),
             paused: false,
             language: default_language(),
             logging_enabled: false,
@@ -690,6 +698,11 @@ pub fn hotkey_binding_label(binding: HotkeyBinding) -> String {
 }
 
 pub fn app_data_dir() -> PathBuf {
+    if let Some(custom) = env::var_os("OCASUM_DATA_DIR")
+        && !custom.is_empty()
+    {
+        return PathBuf::from(custom);
+    }
     env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
@@ -1155,4 +1168,53 @@ pub fn export_anonymized_diagnostics(cfg: &Config, runtime_version: &str) -> Cor
     let path = diagnostics_path();
     atomic_write(&path, &text)?;
     Ok(path)
+}
+
+pub fn config_json_schema() -> serde_json::Value {
+    let schema = schemars::schema_for!(Config);
+    serde_json::to_value(schema).unwrap_or_else(|_| serde_json::json!({}))
+}
+
+fn merge_json_checked(
+    target: &mut serde_json::Value,
+    patch: &serde_json::Value,
+    path: &str,
+) -> CoreResult<()> {
+    let (Some(dst), Some(src)) = (target.as_object_mut(), patch.as_object()) else {
+        return Err(OcasumError::ConfigValidation(format!(
+            "expected JSON object at '{path}'"
+        )));
+    };
+    for (k, v) in src {
+        let field_path = if path.is_empty() {
+            k.clone()
+        } else {
+            format!("{path}.{k}")
+        };
+        let Some(existing) = dst.get_mut(k) else {
+            return Err(OcasumError::ConfigValidation(format!(
+                "unknown config field '{field_path}'"
+            )));
+        };
+        if v.is_object() && existing.is_object() {
+            merge_json_checked(existing, v, &field_path)?;
+        } else {
+            *existing = v.clone();
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_config_json_patch(current: &Config, patch: &serde_json::Value) -> CoreResult<Config> {
+    if !patch.is_object() {
+        return Err(OcasumError::ConfigValidation(String::from(
+            "patch must be a JSON object",
+        )));
+    }
+    let mut base = serde_json::to_value(current)
+        .map_err(|e| OcasumError::ConfigValidation(e.to_string()))?;
+    merge_json_checked(&mut base, patch, "")?;
+    let next: Config = serde_json::from_value(base)
+        .map_err(|e| OcasumError::ConfigValidation(e.to_string()))?;
+    Ok(next.sanitized())
 }

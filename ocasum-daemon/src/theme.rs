@@ -13,6 +13,8 @@ use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 use std::ptr::null_mut;
+use std::sync::OnceLock;
+use std::sync::mpsc::{SyncSender, sync_channel};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::core::{BSTR, GUID, HRESULT, IUnknown, Interface};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -66,7 +68,25 @@ pub fn current_mode() -> ThemeMode {
 }
 
 fn broadcast_theme_change() {
-    broadcast_setting_change("ImmersiveColorSet");
+    static BROADCAST_TX: OnceLock<SyncSender<&'static str>> = OnceLock::new();
+    let tx = BROADCAST_TX.get_or_init(|| {
+        let (tx, rx) = sync_channel::<&'static str>(2);
+        let _ = std::thread::Builder::new()
+            .name(String::from("theme-broadcast"))
+            .spawn(move || {
+                while let Ok(area) = rx.recv() {
+                    let _span = tracing::info_span!(
+                        target: "ocasum::daemon::theme",
+                        "broadcast_theme",
+                        area
+                    )
+                    .entered();
+                    broadcast_setting_change(area);
+                }
+            });
+        tx
+    });
+    let _ = tx.try_send("ImmersiveColorSet");
 }
 
 fn apply_theme_file_com(path: &str) -> bool {
@@ -134,8 +154,9 @@ fn apply_accent_color(hex: &str) {
         return;
     };
     let abgr: u32 = 0xFF00_0000 | ((b as u32) << 16) | ((g as u32) << 8) | (r as u32);
+    let argb: u32 = 0xC400_0000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
     let _ = set_reg_dword(r"Software\Microsoft\Windows\DWM", "AccentColor", abgr);
-    let _ = set_reg_dword(r"Software\Microsoft\Windows\DWM", "ColorizationColor", abgr);
+    let _ = set_reg_dword(r"Software\Microsoft\Windows\DWM", "ColorizationColor", argb);
     let _ = set_reg_dword(
         r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent",
         "AccentColorMenu",
@@ -239,6 +260,7 @@ pub fn apply_mode(mode: ThemeMode, cfg: &Config, source: SwitchSource) -> bool {
         ThemeMode::Dark => cfg.dark_auto_accent,
     };
     if cfg.switch_accent_color {
+        let _span = tracing::info_span!(target: "ocasum::daemon::theme", "apply_accent").entered();
         let _ = set_reg_dword(
             r"Software\Microsoft\Windows\DWM",
             "AutoColorization",
@@ -277,10 +299,8 @@ pub fn apply_mode(mode: ThemeMode, cfg: &Config, source: SwitchSource) -> bool {
     if cfg.dark_color_filter {
         apply_grayscale_filter(mode == ThemeMode::Dark);
     }
-    if changed_theme {
-        broadcast_theme_change();
-    }
     if cfg.switch_wallpaper {
+        let _span = tracing::info_span!(target: "ocasum::daemon::theme", "apply_wallpaper").entered();
         let slot = match mode {
             ThemeMode::Light => &cfg.light_wallpaper_slot,
             ThemeMode::Dark => &cfg.dark_wallpaper_slot,
@@ -288,11 +308,15 @@ pub fn apply_mode(mode: ThemeMode, cfg: &Config, source: SwitchSource) -> bool {
         wallpaper::apply_wallpaper_for_mode(mode, cfg, slot);
     }
     if cfg.switch_cursors {
+        let _span = tracing::info_span!(target: "ocasum::daemon::theme", "apply_cursors").entered();
         let scheme = match mode {
             ThemeMode::Light => &cfg.light_cursor_scheme,
             ThemeMode::Dark => &cfg.dark_cursor_scheme,
         };
         apply_cursor_scheme(scheme);
+    }
+    if changed_theme {
+        broadcast_theme_change();
     }
     let now = conditions::now_unix_secs();
     let _ = update_daemon_status(env!("OCASUM_VERSION"), |st| {

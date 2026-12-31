@@ -104,6 +104,10 @@ pub fn cached_geo_coords() -> Option<(f64, f64)> {
 }
 
 pub fn read_als_lux() -> Option<f32> {
+    #[cfg(feature = "dev-control")]
+    if let Some(lux) = conditions::simulated_als_lux() {
+        return Some(lux);
+    }
     let _com = ComApartmentGuard::enter();
     let sensor = LightSensor::GetDefault().ok()?;
     let reading = sensor.GetCurrentReading().ok()?;

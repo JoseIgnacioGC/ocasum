@@ -1,5 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(feature = "dhat-heap")]
+#[global_allocator]
+static ALLOC: dhat::Alloc = dhat::Alloc;
+
 rust_i18n::i18n!("locales", fallback = "en-US");
 
 mod app;
@@ -7,6 +11,7 @@ mod assets;
 mod chrome;
 mod cli;
 mod color_wheel;
+mod control_server;
 mod cursor_preview;
 mod hot_bridge;
 mod hot_views;
@@ -235,6 +240,8 @@ fn run_app() -> anyhow::Result<()> {
 }
 
 fn main() {
+    #[cfg(feature = "dhat-heap")]
+    let _dhat_profiler = dhat::Profiler::new_heap();
     if let Err(err) = run_app() {
         if let Some(clap_err) = err.downcast_ref::<clap::Error>() {
             let code = clap_err.exit_code();

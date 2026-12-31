@@ -35,6 +35,12 @@ pub enum OcasumError {
 
     #[error("external command '{command}' failed: {reason}")]
     CommandFailed { command: String, reason: String },
+
+    #[error("config validation failed: {0}")]
+    ConfigValidation(String),
+
+    #[error("control IPC failed: {0}")]
+    Control(String),
 }
 
 pub type CoreResult<T> = std::result::Result<T, OcasumError>;
