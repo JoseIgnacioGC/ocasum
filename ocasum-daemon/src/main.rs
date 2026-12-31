@@ -52,13 +52,54 @@ const TIMER_TELEMETRY_ID: usize = 5;
 const DEFAULT_MEM_PASSIVE_SECS: u64 = 1800;
 const DEFAULT_MEM_VERBOSE_SECS: u64 = 60;
 const WM_TIMECHANGE: u32 = 0x001E;
+const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
+const WTS_SESSION_UNLOCK: usize = 0x8;
+const NOTIFY_FOR_THIS_SESSION: u32 = 0;
+const DEVICE_NOTIFY_WINDOW_HANDLE: u32 = 0;
 const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 const PBT_APMPOWERSTATUSCHANGE: usize = 0x000A;
+const PBT_POWERSETTINGCHANGE: usize = 0x8013;
 const ALS_DEBOUNCE_SAMPLES: u8 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WinGuid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+const GUID_CONSOLE_DISPLAY_STATE: WinGuid = WinGuid {
+    data1: 0x6FE6_9556,
+    data2: 0x704A,
+    data3: 0x47A0,
+    data4: [0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47],
+};
+
+#[repr(C)]
+struct PowerBroadcastSetting {
+    power_setting: WinGuid,
+    data_length: u32,
+    data: [u8; 1],
+}
 
 unsafe extern "system" {
     fn AttachConsole(dw_process_id: u32) -> i32;
+    fn RegisterPowerSettingNotification(
+        h_recipient: HWND,
+        power_setting_guid: *const WinGuid,
+        flags: u32,
+    ) -> *mut std::ffi::c_void;
+    fn UnregisterPowerSettingNotification(handle: *mut std::ffi::c_void) -> i32;
+}
+
+#[link(name = "wtsapi32")]
+unsafe extern "system" {
+    fn WTSRegisterSessionNotification(hwnd: HWND, dw_flags: u32) -> i32;
+    fn WTSUnRegisterSessionNotification(hwnd: HWND) -> i32;
 }
 
 struct DaemonState {
@@ -83,6 +124,7 @@ struct DaemonState {
     msg_postpone: u32,
     msg_quit: u32,
     msg_control: u32,
+    power_notify_handle: usize,
     control_handle: Option<control_server::DaemonControlHandle>,
     control_hub: Option<ocasum_core::control::EventHub>,
 }
@@ -253,11 +295,80 @@ fn apply_with_taskbar_timer(
     }
 }
 
+fn save_notify_state(target: Option<ThemeMode>, due_epoch: u64) {
+    let target_str = target.map(|m| String::from(m.as_str())).unwrap_or_default();
+    let _ = update_daemon_status(env!("OCASUM_VERSION"), |st| {
+        st.notify_deferred_target = target_str;
+        st.notify_due_epoch = if target.is_some() { due_epoch } else { 0 };
+    });
+}
+
+fn unregister_system_notifications(hwnd: HWND, state: &mut DaemonState) {
+    if state.power_notify_handle != 0 {
+        let h = state.power_notify_handle as *mut std::ffi::c_void;
+        state.power_notify_handle = 0;
+        // SAFETY: handle was returned by RegisterPowerSettingNotification and cleared once.
+        unsafe {
+            UnregisterPowerSettingNotification(h);
+        }
+    }
+    // SAFETY: hwnd is the daemon's own top-level window registered via WTSRegisterSessionNotification.
+    unsafe {
+        WTSUnRegisterSessionNotification(hwnd);
+    }
+}
+
+fn schedule_taskbar_if_deferred(hwnd: HWND, state: &mut DaemonState, mode: ThemeMode, defer: bool) {
+    if defer {
+        state.pending_taskbar_mode = Some(mode);
+        // SAFETY: hwnd is valid and TIMER_TASKBAR_ID is a constant timer ID.
+        unsafe {
+            SetTimer(
+                hwnd,
+                TIMER_TASKBAR_ID,
+                state.cfg.taskbar_switch_delay_ms,
+                None,
+            );
+        }
+    }
+}
+
+fn arm_override_timer(hwnd: HWND, cfg: &Config) {
+    unsafe {
+        KillTimer(hwnd, TIMER_SCHEDULE_ID);
+    }
+    if cfg.paused || cfg.manual_override_until_epoch == 0 {
+        return;
+    }
+    let now = conditions::now_unix_secs();
+    let rem_secs = cfg.manual_override_until_epoch.saturating_sub(now).max(1);
+    let ms = (rem_secs.min(86_400) as u32)
+        .saturating_mul(1000)
+        .saturating_add(500);
+    unsafe {
+        SetTimer(hwnd, TIMER_SCHEDULE_ID, ms, None);
+    }
+}
+
 fn apply_forced(hwnd: HWND, state: &mut DaemonState, mode: ThemeMode, source: SwitchSource) {
     state.cfg.force_mode = match mode {
         ThemeMode::Light => ForceMode::Light,
         ThemeMode::Dark => ForceMode::Dark,
     };
+    if state.cfg.schedule_enabled
+        && matches!(source, SwitchSource::Manual | SwitchSource::Hotkey)
+    {
+        let now = conditions::now_unix_secs();
+        let ms = solar::ms_until_next_transition(
+            &state.cfg,
+            sensors::cached_geo_coords(),
+            now,
+        );
+        let delta_secs = ((ms as u64).div_ceil(1000)).max(1);
+        state.cfg.manual_override_until_epoch = now.saturating_add(delta_secs);
+    } else {
+        state.cfg.manual_override_until_epoch = 0;
+    }
     if let Err(e) = save_config(&state.cfg) {
         let msg = e.to_string();
         tracing::error!(error = %msg, "save_config failed in apply_forced");
@@ -265,6 +376,8 @@ fn apply_forced(hwnd: HWND, state: &mut DaemonState, mode: ThemeMode, source: Sw
     }
     state.pending_auto_target = None;
     state.notify_deferred_target = None;
+    state.notify_due_epoch = 0;
+    save_notify_state(None, 0);
     state.als_candidate_mode = None;
     state.als_candidate_count = 0;
     unsafe {
@@ -273,6 +386,9 @@ fn apply_forced(hwnd: HWND, state: &mut DaemonState, mode: ThemeMode, source: Sw
         KillTimer(hwnd, TIMER_AC_RESUME_ID);
     }
     apply_with_taskbar_timer(hwnd, state, mode, source);
+    if state.cfg.manual_override_until_epoch > 0 {
+        arm_override_timer(hwnd, &state.cfg);
+    }
 }
 
 fn postpone_next(hwnd: HWND, state: &mut DaemonState) {
@@ -317,7 +433,13 @@ fn arm_schedule_timer(hwnd: HWND, cfg: &Config) {
     }
 }
 
-fn try_auto_apply(hwnd: HWND, state: &mut DaemonState, target: ThemeMode, source: SwitchSource) {
+fn try_auto_apply(
+    hwnd: HWND,
+    state: &mut DaemonState,
+    target: ThemeMode,
+    source: SwitchSource,
+    catch_up_ignore_idle: bool,
+) {
     if state.cfg.paused || state.cfg.force_mode != ForceMode::NoForce {
         return;
     }
@@ -330,7 +452,14 @@ fn try_auto_apply(hwnd: HWND, state: &mut DaemonState, target: ThemeMode, source
         arm_schedule_timer(hwnd, &state.cfg);
         return;
     }
-    if conditions::should_block_for_runtime_conditions(&state.cfg) {
+    let blocked = if catch_up_ignore_idle && state.cfg.require_idle {
+        let mut tmp = state.cfg.clone();
+        tmp.require_idle = false;
+        conditions::should_block_for_runtime_conditions(&tmp)
+    } else {
+        conditions::should_block_for_runtime_conditions(&state.cfg)
+    };
+    if blocked {
         state.pending_auto_target = Some(target);
         state.pending_auto_source = source;
         unsafe {
@@ -340,7 +469,11 @@ fn try_auto_apply(hwnd: HWND, state: &mut DaemonState, target: ThemeMode, source
     }
     state.pending_auto_target = None;
     if theme::current_mode() == target {
-        state.notify_deferred_target = None;
+        if state.notify_deferred_target.is_some() {
+            state.notify_deferred_target = None;
+            state.notify_due_epoch = 0;
+            save_notify_state(None, 0);
+        }
         if !(state.cfg.schedule_enabled
             && !state.cfg.paused
             && is_polling_schedule(state.cfg.schedule_mode))
@@ -349,6 +482,8 @@ fn try_auto_apply(hwnd: HWND, state: &mut DaemonState, target: ThemeMode, source
                 KillTimer(hwnd, TIMER_CONDITION_ID);
             }
         }
+        let (_, defer) = theme::reconcile_state(target, &state.cfg);
+        schedule_taskbar_if_deferred(hwnd, state, target, defer);
         return;
     }
     if state.cfg.notify_before_switch && state.cfg.notify_grace_min > 0 {
@@ -361,11 +496,14 @@ fn try_auto_apply(hwnd: HWND, state: &mut DaemonState, target: ThemeMode, source
                 return;
             }
             state.notify_deferred_target = None;
+            state.notify_due_epoch = 0;
+            save_notify_state(None, 0);
         } else {
+            let due = now.saturating_add((state.cfg.notify_grace_min as u64).saturating_mul(60));
             state.notify_deferred_target = Some(target);
             state.notify_deferred_source = source;
-            state.notify_due_epoch =
-                now.saturating_add((state.cfg.notify_grace_min as u64).saturating_mul(60));
+            state.notify_due_epoch = due;
+            save_notify_state(Some(target), due);
             show_pre_switch_toast(state.cfg.notify_grace_min);
             tracing::info!(
                 target = target.as_str(),
@@ -377,8 +515,10 @@ fn try_auto_apply(hwnd: HWND, state: &mut DaemonState, target: ThemeMode, source
             }
             return;
         }
-    } else {
+    } else if state.notify_deferred_target.is_some() {
         state.notify_deferred_target = None;
+        state.notify_due_epoch = 0;
+        save_notify_state(None, 0);
     }
     if !(state.cfg.schedule_enabled
         && !state.cfg.paused
@@ -410,9 +550,36 @@ fn resolve_als_debounced(state: &mut DaemonState) -> (bool, Option<ThemeMode>) {
     }
 }
 
-fn evaluate_power_and_schedule(hwnd: HWND, state: &mut DaemonState, source: SwitchSource) {
-    if state.cfg.paused || state.cfg.force_mode != ForceMode::NoForce {
+fn evaluate_power_and_schedule(
+    hwnd: HWND,
+    state: &mut DaemonState,
+    source: SwitchSource,
+    catch_up_ignore_idle: bool,
+) {
+    if state.cfg.paused {
         return;
+    }
+    if state.cfg.force_mode != ForceMode::NoForce {
+        let now = conditions::now_unix_secs();
+        if state.cfg.manual_override_until_epoch > 0 && now >= state.cfg.manual_override_until_epoch
+        {
+            tracing::info!("manual override expired; resuming schedule");
+            state.cfg.force_mode = ForceMode::NoForce;
+            state.cfg.manual_override_until_epoch = 0;
+            let _ = save_config(&state.cfg);
+        } else {
+            let forced_mode = match state.cfg.force_mode {
+                ForceMode::Light => ThemeMode::Light,
+                ForceMode::Dark => ThemeMode::Dark,
+                ForceMode::NoForce => theme::current_mode(),
+            };
+            let (_, defer) = theme::reconcile_state(forced_mode, &state.cfg);
+            schedule_taskbar_if_deferred(hwnd, state, forced_mode, defer);
+            if state.cfg.manual_override_until_epoch > 0 {
+                arm_override_timer(hwnd, &state.cfg);
+            }
+            return;
+        }
     }
     sensors::refresh_geolocation_if_needed(&state.cfg);
     if conditions::power_forces_dark(&state.cfg) {
@@ -420,7 +587,7 @@ fn evaluate_power_and_schedule(hwnd: HWND, state: &mut DaemonState, source: Swit
             SwitchSource::Resume => SwitchSource::Resume,
             _ => SwitchSource::Battery,
         };
-        try_auto_apply(hwnd, state, ThemeMode::Dark, eff_source);
+        try_auto_apply(hwnd, state, ThemeMode::Dark, eff_source, catch_up_ignore_idle);
         arm_schedule_timer(hwnd, &state.cfg);
         return;
     }
@@ -441,21 +608,28 @@ fn evaluate_power_and_schedule(hwnd: HWND, state: &mut DaemonState, source: Swit
             state.als_candidate_count = 0;
             solar::scheduled_mode_fallback(&state.cfg, sensors::cached_geo_coords(), None)
         };
-        try_auto_apply(hwnd, state, target, source);
+        try_auto_apply(hwnd, state, target, source, catch_up_ignore_idle);
         arm_schedule_timer(hwnd, &state.cfg);
+    } else {
+        let cur = theme::current_mode();
+        let (_, defer) = theme::reconcile_state(cur, &state.cfg);
+        schedule_taskbar_if_deferred(hwnd, state, cur, defer);
     }
 }
 
 fn reset_to_auto(hwnd: HWND, state: &mut DaemonState) {
     state.cfg.force_mode = ForceMode::NoForce;
+    state.cfg.manual_override_until_epoch = 0;
     state.notify_deferred_target = None;
+    state.notify_due_epoch = 0;
+    save_notify_state(None, 0);
     if let Err(e) = save_config(&state.cfg) {
         let msg = e.to_string();
         tracing::error!(error = %msg, "save_config failed in reset_to_auto");
         let _ = update_daemon_status(env!("OCASUM_VERSION"), |st| st.last_error = msg);
     }
     tracing::info!("reset force_mode to auto");
-    evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule);
+    evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule, false);
 }
 
 fn toggle_paused(hwnd: HWND, state: &mut DaemonState) {
@@ -476,7 +650,7 @@ fn toggle_paused(hwnd: HWND, state: &mut DaemonState) {
         hotkeys::update_hotkeys(hwnd, &state.cfg);
         tray::sync_tray(hwnd, state.cfg.show_tray_icon, &mut state.tray_visible);
         tracing::info!("daemon resumed");
-        evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule);
+        evaluate_power_and_schedule(hwnd, state, SwitchSource::Resume, true);
     }
 }
 
@@ -556,20 +730,10 @@ unsafe extern "system" fn wnd_proc(
                     }
                 } else {
                     let prev_mode = theme::current_mode();
-                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule);
+                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule, false);
                     if theme::current_mode() == prev_mode {
                         let defer = theme::apply_visual_diff(prev_mode, &prev_cfg, &state.cfg);
-                        if defer {
-                            state.pending_taskbar_mode = Some(prev_mode);
-                            unsafe {
-                                SetTimer(
-                                    hwnd,
-                                    TIMER_TASKBAR_ID,
-                                    state.cfg.taskbar_switch_delay_ms,
-                                    None,
-                                );
-                            }
-                        }
+                        schedule_taskbar_if_deferred(hwnd, state, prev_mode, defer);
                     }
                 }
             }
@@ -614,6 +778,7 @@ unsafe extern "system" fn wnd_proc(
             unsafe {
                 KillTimer(hwnd, TIMER_TELEMETRY_ID);
             }
+            unregister_system_notifications(hwnd, state);
             tray::remove_tray(hwnd, &mut state.tray_visible);
             unsafe {
                 PostQuitMessage(0);
@@ -659,22 +824,22 @@ unsafe extern "system" fn wnd_proc(
                 }
             }
             WM_TIMER if wparam == TIMER_SCHEDULE_ID => {
-                evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule);
+                evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule, false);
                 true
             }
             WM_TIMER if wparam == TIMER_CONDITION_ID => {
                 if let Some(target) = state.notify_deferred_target {
                     let source = state.notify_deferred_source;
-                    try_auto_apply(hwnd, state, target, source);
+                    try_auto_apply(hwnd, state, target, source, false);
                 } else if let Some(target) = state.pending_auto_target {
                     let source = state.pending_auto_source;
-                    try_auto_apply(hwnd, state, target, source);
+                    try_auto_apply(hwnd, state, target, source, false);
                 } else if state.cfg.schedule_enabled
                     && !state.cfg.paused
                     && state.cfg.force_mode == ForceMode::NoForce
                     && is_polling_schedule(state.cfg.schedule_mode)
                 {
-                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule);
+                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule, false);
                 } else {
                     unsafe {
                         KillTimer(hwnd, TIMER_CONDITION_ID);
@@ -695,7 +860,7 @@ unsafe extern "system" fn wnd_proc(
                 unsafe {
                     KillTimer(hwnd, TIMER_AC_RESUME_ID);
                 }
-                evaluate_power_and_schedule(hwnd, state, SwitchSource::Battery);
+                evaluate_power_and_schedule(hwnd, state, SwitchSource::Battery, false);
                 true
             }
             WM_TIMER if wparam == TIMER_TELEMETRY_ID => {
@@ -704,15 +869,38 @@ unsafe extern "system" fn wnd_proc(
             }
             WM_TIMECHANGE => {
                 tracing::info!("system clock or timezone changed; re-evaluating schedule");
-                if !state.cfg.paused && state.cfg.force_mode == ForceMode::NoForce {
-                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule);
+                if !state.cfg.paused {
+                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule, true);
                 }
                 true
             }
-            WM_POWERBROADCAST if wparam == PBT_APMRESUMEAUTOMATIC => {
+            WM_WTSSESSION_CHANGE if wparam == WTS_SESSION_UNLOCK => {
+                tracing::info!("session unlocked; reconciling schedule and Windows theme");
+                if !state.cfg.paused {
+                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Resume, true);
+                }
+                true
+            }
+            WM_POWERBROADCAST
+                if wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND =>
+            {
                 state.last_on_ac = conditions::is_on_ac_power();
-                if !state.cfg.paused && state.cfg.force_mode == ForceMode::NoForce {
-                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Resume);
+                if !state.cfg.paused {
+                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Resume, true);
+                }
+                true
+            }
+            WM_POWERBROADCAST if wparam == PBT_POWERSETTINGCHANGE && lparam != 0 => {
+                // SAFETY: lparam points to a PowerBroadcastSetting valid for the duration of WM_POWERBROADCAST.
+                let setting = unsafe { &*(lparam as *const PowerBroadcastSetting) };
+                if setting.power_setting == GUID_CONSOLE_DISPLAY_STATE
+                    && setting.data_length >= 1
+                    && setting.data[0] != 0
+                {
+                    tracing::info!("console display turned on; reconciling schedule and theme");
+                    if !state.cfg.paused {
+                        evaluate_power_and_schedule(hwnd, state, SwitchSource::Resume, true);
+                    }
                 }
                 true
             }
@@ -741,7 +929,7 @@ unsafe extern "system" fn wnd_proc(
                     unsafe {
                         KillTimer(hwnd, TIMER_AC_RESUME_ID);
                     }
-                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Battery);
+                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Battery, false);
                 }
                 true
             }
@@ -766,6 +954,7 @@ unsafe extern "system" fn wnd_proc(
                         unsafe {
                             KillTimer(hwnd, TIMER_TELEMETRY_ID);
                         }
+                        unregister_system_notifications(hwnd, state);
                         tray::remove_tray(hwnd, &mut state.tray_visible);
                         unsafe {
                             PostQuitMessage(0);
@@ -780,6 +969,7 @@ unsafe extern "system" fn wnd_proc(
                 unsafe {
                     KillTimer(hwnd, TIMER_TELEMETRY_ID);
                 }
+                unregister_system_notifications(hwnd, state);
                 tray::remove_tray(hwnd, &mut state.tray_visible);
                 unsafe {
                     PostQuitMessage(0);
@@ -1162,6 +1352,29 @@ fn run_daemon(cli: DaemonCli, started_at: Instant) -> Result<()> {
 
     let control_handle = control_server::DaemonControlHandle::start(hwnd, msg_control);
     let control_hub = control_handle.as_ref().map(|h| h.hub.clone());
+    // SAFETY: hwnd is a valid top-level window alive until WM_DESTROY; GUID is static.
+    let power_notify_handle = unsafe {
+        RegisterPowerSettingNotification(
+            hwnd,
+            &GUID_CONSOLE_DISPLAY_STATE,
+            DEVICE_NOTIFY_WINDOW_HANDLE,
+        )
+    } as usize;
+    // SAFETY: hwnd is valid for the current session.
+    unsafe {
+        WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+    }
+    let saved_status = load_daemon_status(env!("OCASUM_VERSION"));
+    let restored_notify_target = match saved_status.notify_deferred_target.as_str() {
+        "light" => Some(ThemeMode::Light),
+        "dark" => Some(ThemeMode::Dark),
+        _ => None,
+    };
+    let restored_notify_due = if restored_notify_target.is_some() {
+        saved_status.notify_due_epoch
+    } else {
+        0
+    };
 
     STATE.with(|cell| {
         let mut st = DaemonState {
@@ -1173,9 +1386,9 @@ fn run_daemon(cli: DaemonCli, started_at: Instant) -> Result<()> {
             pending_auto_target: None,
             pending_auto_source: SwitchSource::Schedule,
             pending_taskbar_mode: None,
-            notify_deferred_target: None,
+            notify_deferred_target: restored_notify_target,
             notify_deferred_source: SwitchSource::Schedule,
-            notify_due_epoch: 0,
+            notify_due_epoch: restored_notify_due,
             als_candidate_mode: None,
             als_candidate_count: 0,
             msg_reload,
@@ -1186,13 +1399,14 @@ fn run_daemon(cli: DaemonCli, started_at: Instant) -> Result<()> {
             msg_postpone,
             msg_quit,
             msg_control,
+            power_notify_handle,
             control_handle,
             control_hub,
         };
         hotkeys::update_hotkeys(hwnd, &st.cfg);
         tray::sync_tray(hwnd, st.cfg.show_tray_icon && !st.cfg.paused, &mut st.tray_visible);
         if !st.cfg.paused {
-            evaluate_power_and_schedule(hwnd, &mut st, SwitchSource::Schedule);
+            evaluate_power_and_schedule(hwnd, &mut st, SwitchSource::Resume, true);
         }
         record_telemetry_sample(&st, "startup");
         if st.mem_log_enabled {

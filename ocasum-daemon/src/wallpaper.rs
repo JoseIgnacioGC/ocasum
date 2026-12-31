@@ -14,8 +14,27 @@ use windows::Win32::UI::Shell::{
 use windows::core::PCWSTR;
 use windows_sys::Win32::Graphics::Gdi::COLOR_DESKTOP;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SystemParametersInfoW,
+    SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
+    SystemParametersInfoW,
 };
+
+pub fn read_current_desktop_wallpaper() -> String {
+    let mut buf = [0u16; 512];
+    // SAFETY: buf is valid writable memory of 512 UTF-16 code units.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETDESKWALLPAPER,
+            buf.len() as u32,
+            buf.as_mut_ptr() as *mut c_void,
+            0,
+        )
+    };
+    if ok == 0 {
+        return String::new();
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
 
 pub struct ComApartmentGuard {
     should_uninit: bool,

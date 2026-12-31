@@ -86,6 +86,25 @@ unsafe extern "system" {
         usage: u32,
     ) -> i32;
     fn DeleteObject(ho: *mut c_void) -> i32;
+    fn GetLocaleInfoEx(
+        lp_locale_name: *const u16,
+        lc_type: u32,
+        lp_lc_data: *mut u16,
+        cch_data: i32,
+    ) -> i32;
+}
+
+const LOCALE_ITIME: u32 = 0x0000_0023;
+
+pub fn system_uses_24h_time() -> bool {
+    let mut buf = [0u16; 8];
+    // SAFETY: null lp_locale_name queries LOCALE_NAME_USER_DEFAULT; buf holds 8 UTF-16 code units.
+    let n = unsafe { GetLocaleInfoEx(null(), LOCALE_ITIME, buf.as_mut_ptr(), buf.len() as i32) };
+    if n <= 1 {
+        return true;
+    }
+    let s = String::from_utf16_lossy(&buf[..(n as usize - 1)]);
+    s.trim() != "0"
 }
 
 pub fn to_wide(s: &str) -> Vec<u16> {

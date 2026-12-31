@@ -198,7 +198,7 @@ pub fn handle_request(hwnd: HWND, state: &mut DaemonState, req: ControlRequest) 
                 crate::hotkeys::update_hotkeys(hwnd, &state.cfg);
                 if state.cfg.force_mode == ForceMode::NoForce {
                     let before_mode = theme::current_mode();
-                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule);
+                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule, false);
                     if theme::current_mode() == before_mode {
                         let _ = theme::apply_visual_diff(before_mode, &prev_cfg, &state.cfg);
                     }
@@ -209,6 +209,9 @@ pub fn handle_request(hwnd: HWND, state: &mut DaemonState, req: ControlRequest) 
                         ForceMode::NoForce => theme::current_mode(),
                     };
                     let _ = theme::apply_visual_diff(active_mode, &prev_cfg, &state.cfg);
+                    if state.cfg.manual_override_until_epoch > 0 {
+                        crate::arm_override_timer(hwnd, &state.cfg);
+                    }
                 }
             }
             if let Some(hub) = state.control_hub.as_ref() {
@@ -281,7 +284,7 @@ pub fn handle_request(hwnd: HWND, state: &mut DaemonState, req: ControlRequest) 
                     crate::hotkeys::update_hotkeys(hwnd, &state.cfg);
                     if state.cfg.force_mode == ForceMode::NoForce {
                         let before_mode = theme::current_mode();
-                        evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule);
+                        evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule, false);
                         if theme::current_mode() == before_mode {
                             let _ = theme::apply_visual_diff(before_mode, &prev_cfg, &state.cfg);
                         }
@@ -292,6 +295,9 @@ pub fn handle_request(hwnd: HWND, state: &mut DaemonState, req: ControlRequest) 
                             ForceMode::NoForce => theme::current_mode(),
                         };
                         let _ = theme::apply_visual_diff(active_mode, &prev_cfg, &state.cfg);
+                        if state.cfg.manual_override_until_epoch > 0 {
+                            crate::arm_override_timer(hwnd, &state.cfg);
+                        }
                     }
                 }
                 ControlResponse::ok(id, json!({ "action": "reload" }))
@@ -380,48 +386,57 @@ pub fn handle_request(hwnd: HWND, state: &mut DaemonState, req: ControlRequest) 
                 "battery" => {
                     conditions::set_simulated_on_ac(Some(false));
                     state.last_on_ac = false;
-                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Battery);
+                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Battery, false);
                 }
                 "ac" => {
                     conditions::set_simulated_on_ac(Some(true));
                     state.last_on_ac = true;
-                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Battery);
+                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Battery, false);
                 }
                 "energy_saver" => {
                     let on = value.as_ref().and_then(|v| v.as_bool()).unwrap_or(true);
                     conditions::set_simulated_energy_saver(Some(on));
-                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Battery);
+                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Battery, false);
                 }
                 "rdp" => {
                     let on = value.as_ref().and_then(|v| v.as_bool()).unwrap_or(true);
                     conditions::set_simulated_rdp(Some(on));
-                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule);
+                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule, false);
                 }
                 "fullscreen" => {
                     let on = value.as_ref().and_then(|v| v.as_bool()).unwrap_or(true);
                     conditions::set_simulated_fullscreen(Some(on));
-                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule);
+                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule, false);
                 }
                 "gpu_load" => {
                     let pct = value.as_ref().and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                     conditions::set_simulated_gpu_percent(Some(pct));
-                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule);
+                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule, false);
                 }
                 "idle_min" => {
                     let mins = value.as_ref().and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                     conditions::set_simulated_idle_minutes(Some(mins));
-                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule);
+                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule, false);
                 }
                 "als_lux" => {
                     let lux = value.as_ref().and_then(|v| v.as_f64()).map(|x| x as f32);
                     conditions::set_simulated_als_lux(lux);
-                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule);
+                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule, false);
                 }
                 "time_tick" => {
-                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule);
+                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule, false);
                 }
-                "resume" => {
-                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Resume);
+                "resume" | "resume_suspend" | "display_on" | "session_unlock" | "time_change" => {
+                    evaluate_power_and_schedule(hwnd, state, SwitchSource::Resume, true);
+                }
+                "reconcile" => {
+                    let cur = match state.cfg.force_mode {
+                        ForceMode::Light => ThemeMode::Light,
+                        ForceMode::Dark => ThemeMode::Dark,
+                        ForceMode::NoForce => theme::current_mode(),
+                    };
+                    let (changed, _) = theme::reconcile_state(cur, &state.cfg);
+                    msg = format!("reconciled={changed}");
                 }
                 "clear" => {
                     conditions::clear_simulated();

@@ -21,7 +21,7 @@ use ocasum_core::config::{
     Config, DaemonStatus, HotkeyBinding, MonitorWallpaper, ServiceState, ThemeMode, WallpaperMode,
     app_data_dir, config_mtime, current_windows_mode, load_config, load_daemon_status, save_config,
 };
-use ocasum_core::win32::{list_cursor_schemes, sync_daemon_autostart};
+use ocasum_core::win32::{list_cursor_schemes, sync_daemon_autostart, system_uses_24h_time};
 use ocasum_core::{logger, telemetry};
 use rfd::FileDialog;
 use std::collections::HashMap;
@@ -503,6 +503,7 @@ pub struct OcasumApp {
     pub(crate) diag_notice: Option<String>,
     pub(crate) show_uninstall_modal: bool,
     pub(crate) show_adm_import_modal: bool,
+    pub(crate) use_24h_time: bool,
     pub(crate) last_config_mtime: Option<SystemTime>,
     pub(crate) pending_input_sync: bool,
     pub(crate) update_status: UpdateStatus,
@@ -1037,6 +1038,7 @@ impl OcasumApp {
             diag_notice: None,
             show_uninstall_modal: false,
             show_adm_import_modal: false,
+            use_24h_time: system_uses_24h_time(),
             last_config_mtime,
             pending_input_sync: false,
             update_status: UpdateStatus::Idle,

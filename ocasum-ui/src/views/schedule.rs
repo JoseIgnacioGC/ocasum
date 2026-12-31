@@ -106,7 +106,15 @@ impl OcasumApp {
                     .child(self.clickable_numeric(
                         id_h,
                         h_field,
-                        format!("{hour:02}"),
+                        if self.use_24h_time {
+                            format!("{hour:02}")
+                        } else {
+                            let h12 = match hour % 12 {
+                                0 => 12,
+                                v => v,
+                            };
+                            format!("{h12:02}")
+                        },
                         h_in,
                         sizes::INPUT_TIME_W,
                         cx,
@@ -119,7 +127,16 @@ impl OcasumApp {
                         m_in,
                         sizes::INPUT_TIME_W,
                         cx,
-                    )),
+                    ))
+                    .when(!self.use_24h_time, |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(pal.muted))
+                                .pl(px(spacing::XXS))
+                                .child(if hour < 12 { "AM" } else { "PM" }),
+                        )
+                    }),
             )
             .child(
                 Button::new(btn_p)
@@ -219,6 +236,7 @@ impl OcasumApp {
                     cx,
                     |this, idx, _| {
                         this.cfg.force_mode = ForceMode::ALL[idx];
+                        this.cfg.manual_override_until_epoch = 0;
                         this.persist_and_sync();
                     },
                 ),

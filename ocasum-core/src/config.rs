@@ -359,6 +359,10 @@ pub struct DaemonStatus {
     pub last_error: String,
     pub detected_monitors: Vec<(String, String)>,
     pub version: String,
+    #[serde(default)]
+    pub notify_deferred_target: String,
+    #[serde(default)]
+    pub notify_due_epoch: u64,
 }
 
 impl Default for DaemonStatus {
@@ -371,6 +375,8 @@ impl Default for DaemonStatus {
             last_error: String::new(),
             detected_monitors: Vec::new(),
             version: String::from(env!("CARGO_PKG_VERSION")),
+            notify_deferred_target: String::new(),
+            notify_due_epoch: 0,
         }
     }
 }
@@ -388,6 +394,8 @@ pub struct Config {
     pub language: String,
     pub logging_enabled: bool,
     pub force_mode: ForceMode,
+    #[serde(default)]
+    pub manual_override_until_epoch: u64,
     pub pause_on_rdp: bool,
     pub schedule_enabled: bool,
     pub schedule_mode: ScheduleMode,
@@ -468,6 +476,7 @@ impl Default for Config {
             language: default_language(),
             logging_enabled: false,
             force_mode: ForceMode::NoForce,
+            manual_override_until_epoch: 0,
             pause_on_rdp: false,
             schedule_enabled: true,
             schedule_mode: ScheduleMode::CustomTime,
