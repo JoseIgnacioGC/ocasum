@@ -242,7 +242,6 @@ pub fn handle_ui_request(
                     "service_state": format!("{:?}", app.service_state),
                     "service_ram_mb": app.service_ram_mb,
                     "daemon_status": app.daemon_status,
-                    "accent_edit_dark": app.accent_edit_dark,
                     "editing_field": app.editing_field.map(|f| format!("{f:?}")),
                     "pending_input_sync": app.pending_input_sync,
                     "show_uninstall_modal": app.show_uninstall_modal,

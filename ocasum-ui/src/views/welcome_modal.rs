@@ -1,6 +1,6 @@
 use crate::app::OcasumApp;
 use crate::palettes::UiPalette;
-use crate::tokens::{sizes, spacing};
+use crate::tokens::spacing;
 use gpui::{Context, ObjectFit, div, img, prelude::*, px, rgb};
 use gpui_component::Icon;
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -25,31 +25,20 @@ impl OcasumApp {
             .flex()
             .items_center()
             .justify_center()
-            .size(px(44.0))
+            .size(px(48.0))
             .flex_shrink_0()
             .rounded_lg()
             .bg(rgb(pal.surface_alt))
             .border_1()
             .border_color(rgb(pal.border))
             .when_some(adm_icon, |d, p| {
-                d.child(img(p).size(px(28.0)).object_fit(ObjectFit::Contain))
+                d.child(img(p).size(px(30.0)).object_fit(ObjectFit::Contain))
             })
             .when(!has_icon, |d| {
                 d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(spacing::XXS))
-                        .child(
-                            Icon::new(IconName::Sun)
-                                .size(px(sizes::ICON_MD))
-                                .text_color(rgb(pal.warn)),
-                        )
-                        .child(
-                            Icon::new(IconName::Moon)
-                                .size(px(sizes::ICON_MD))
-                                .text_color(rgb(pal.muted)),
-                        ),
+                    Icon::new(IconName::Contrast)
+                        .size(px(24.0))
+                        .text_color(rgb(pal.muted)),
                 )
             })
     }
@@ -100,9 +89,14 @@ impl OcasumApp {
         } else {
             self.tr("set.import_adm.desc")
         };
-        let cancel_label = self.tr("common.cancel");
+        let show_secondary_btn = has_config || !is_welcome;
+        let secondary_label = if is_welcome {
+            self.tr("welcome.start_clean")
+        } else {
+            self.tr("common.cancel")
+        };
         let primary_label = if is_welcome && !has_config {
-            self.tr("welcome.get_started")
+            self.tr("welcome.just_start")
         } else {
             self.tr("set.import_adm.import_confirm")
         };
@@ -152,28 +146,32 @@ impl OcasumApp {
                     .child(
                         div()
                             .flex()
+                            .flex_col()
                             .items_center()
-                            .gap(px(spacing::XL))
-                            .child(self.render_adm_icon_box(pal))
+                            .gap(px(spacing::MD))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
+                                    .items_center()
                                     .gap(px(spacing::XXS))
                                     .min_w_0()
                                     .child(
                                         div()
                                             .text_lg()
+                                            .text_center()
                                             .text_color(rgb(pal.text))
                                             .child(title),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
+                                            .text_center()
                                             .text_color(rgb(pal.muted))
                                             .child(subtitle),
                                     ),
-                            ),
+                            )
+                            .child(self.render_adm_icon_box(pal)),
                     )
                     .child(
                         div()
@@ -312,19 +310,21 @@ impl OcasumApp {
                                     .items_center()
                                     .gap(px(spacing::SM))
                                     .flex_shrink_0()
-                                    .child(
-                                        Button::new((id_pfx, 91usize))
-                                            .small()
-                                            .label(cancel_label)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if is_welcome {
-                                                    this.finish_welcome_without_import();
-                                                } else {
-                                                    this.show_adm_import_modal = false;
-                                                }
-                                                cx.notify();
-                                            })),
-                                    )
+                                    .when(show_secondary_btn, |d| {
+                                        d.child(
+                                            Button::new((id_pfx, 91usize))
+                                                .small()
+                                                .label(secondary_label)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if is_welcome {
+                                                        this.finish_welcome_without_import();
+                                                    } else {
+                                                        this.show_adm_import_modal = false;
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    })
                                     .child(
                                         Button::new((id_pfx, 92usize))
                                             .small()

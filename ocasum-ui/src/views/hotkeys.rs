@@ -5,7 +5,10 @@ use gpui::{Context, SharedString, div, prelude::*, px, rgb};
 use gpui_component::Icon;
 use gpui_component::switch::Switch;
 use gpui_kit_assets::IconName;
-use ocasum_core::config::{hotkey_binding_label, modifiers_preview_label, truncate_text_end};
+use ocasum_core::config::{
+    HotkeyBinding, hotkey_binding_label, modifiers_preview_label, truncate_text_end,
+};
+use std::collections::BTreeMap;
 
 impl OcasumApp {
     fn render_hotkey_row(
@@ -202,12 +205,38 @@ impl OcasumApp {
             .child(right_items)
     }
 
+    fn compute_internal_conflicts(&self) -> Vec<String> {
+        let mut by_key: BTreeMap<(u32, u32), Vec<(HotkeyBinding, String)>> = BTreeMap::new();
+        for action in HotkeyAction::ALL {
+            let action_label = self.tr(action.i18n_key());
+            for binding in self.hotkeys(action) {
+                if binding.vk == 0 {
+                    continue;
+                }
+                by_key
+                    .entry((binding.modifiers, binding.vk))
+                    .or_default()
+                    .push((*binding, action_label.clone()));
+            }
+        }
+        let mut out = Vec::new();
+        for entries in by_key.into_values() {
+            if entries.len() > 1 {
+                let key_lbl = hotkey_binding_label(entries[0].0);
+                let names: Vec<String> = entries.into_iter().map(|(_, n)| n).collect();
+                out.push(format!("{key_lbl} — {}", names.join(", ")));
+            }
+        }
+        out
+    }
+
     pub(crate) fn render_hotkeys(&self, pal: &UiPalette, cx: &mut Context<Self>) -> impl IntoElement {
         let hint = if self.recording_target.is_some() {
             self.tr("hk.hint.recording")
         } else {
             self.tr("hk.hint.idle")
         };
+        let internal_conflicts = self.compute_internal_conflicts();
 
         let mut list = div()
             .flex()
@@ -248,13 +277,25 @@ impl OcasumApp {
             .when(!self.daemon_status.hotkey_conflicts.is_empty(), |d| {
                 d.child(self.render_banner(
                     pal,
-                    pal.warn,
+                    pal.danger,
                     format!(
                         "{} ({})",
-                        self.tr("hk.conflict.title"),
+                        self.tr("hk.conflict.external_title"),
                         self.daemon_status.hotkey_conflicts.len()
                     ),
                     &self.daemon_status.hotkey_conflicts,
+                ))
+            })
+            .when(!internal_conflicts.is_empty(), |d| {
+                d.child(self.render_banner(
+                    pal,
+                    pal.warn,
+                    format!(
+                        "{} ({})",
+                        self.tr("hk.conflict.internal_title"),
+                        internal_conflicts.len()
+                    ),
+                    &internal_conflicts,
                 ))
             })
             .child(list)

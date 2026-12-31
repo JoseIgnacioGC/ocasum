@@ -7,10 +7,11 @@ use crate::palettes::{UiPalette, sync_gpui_component_theme};
 use crate::tokens::{layout, radii, sizes, spacing};
 use crate::updater::{UpdateCheckOutcome, UpdateEvent, UpdateStatus};
 use gpui::{
-    App, Context, Entity, MouseDownEvent, MouseMoveEvent, SharedString, Subscription, Window, div,
-    prelude::*, px, rgb,
+    App, Context, Entity, Focusable, MouseDownEvent, MouseMoveEvent, SharedString, Subscription,
+    Window, div, prelude::*, px, rgb,
 };
-use gpui_component::input::{InputEvent, InputState};
+use gpui_component::Sizable as _;
+use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_kit_assets::IconName;
 use ocasum_core::adm_import::{
     AdmDetection, AdmImportSelection, AdmImportSummary, detect_adm_installation,
@@ -179,11 +180,38 @@ pub struct RecordingTarget {
 
 type ColorChangeHandler = Rc<dyn Fn(String, bool, &mut App)>;
 
+fn is_valid_hex_partial(s: &str) -> bool {
+    let trimmed = s.trim();
+    let rest = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    rest.len() <= 6 && rest.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn normalize_complete_hex(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    let rest = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if rest.len() == 6 && rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(rest.to_ascii_uppercase())
+    } else if rest.len() == 3 && rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut out = String::with_capacity(6);
+        for ch in rest.chars() {
+            let up = ch.to_ascii_uppercase();
+            out.push(up);
+            out.push(up);
+        }
+        Some(out)
+    } else {
+        None
+    }
+}
+
 pub struct ColorWheelView {
     id: SharedString,
     state: WheelPickerState,
     border_color: u32,
     text_color: u32,
+    editing_hex: bool,
+    hex_input: Option<Entity<InputState>>,
+    _hex_sub: Option<Subscription>,
     on_change: ColorChangeHandler,
 }
 
@@ -200,6 +228,9 @@ impl ColorWheelView {
             state: WheelPickerState::new(hex),
             border_color,
             text_color,
+            editing_hex: false,
+            hex_input: None,
+            _hex_sub: None,
             on_change: Rc::new(on_change),
         }
     }
@@ -208,6 +239,57 @@ impl ColorWheelView {
         self.state.sync_from_hex(hex);
         self.border_color = border_color;
         self.text_color = text_color;
+    }
+
+    fn ensure_hex_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        if let Some(existing) = self.hex_input.as_ref() {
+            return existing.clone();
+        }
+        let initial = self.state.hsv.to_hex().trim_start_matches('#').to_string();
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(initial)
+                .validate(|s, _| is_valid_hex_partial(s))
+        });
+        let sub = cx.subscribe_in(&input, window, |this, state, event, window, cx| match event {
+            InputEvent::Change => {
+                let raw = state.read(cx).value().to_string();
+                let trimmed = raw.trim();
+                let stripped = trimmed.strip_prefix('#').unwrap_or(trimmed);
+                let upper = stripped.to_ascii_uppercase();
+                if raw != upper {
+                    state.update(cx, |s, cx| s.set_value(upper.clone(), window, cx));
+                }
+                if upper.len() == 6 && upper.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    let full = format!("#{upper}");
+                    this.state.sync_from_hex(&full);
+                    let cb = this.on_change.clone();
+                    cb(full, false, cx);
+                    cx.notify();
+                }
+            }
+            InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                let raw = state.read(cx).value().to_string();
+                if let Some(norm) = normalize_complete_hex(&raw) {
+                    let full = format!("#{norm}");
+                    this.state.sync_from_hex(&full);
+                    if raw != norm {
+                        state.update(cx, |s, cx| s.set_value(norm, window, cx));
+                    }
+                    let cb = this.on_change.clone();
+                    cb(full, true, cx);
+                } else {
+                    let fallback = this.state.hsv.to_hex().trim_start_matches('#').to_string();
+                    state.update(cx, |s, cx| s.set_value(fallback, window, cx));
+                }
+                this.editing_hex = false;
+                cx.notify();
+            }
+            InputEvent::Focus => {}
+        });
+        self.hex_input = Some(input.clone());
+        self._hex_sub = Some(sub);
+        input
     }
 
     fn local_coords(&self, pos: gpui::Point<gpui::Pixels>) -> Option<(f32, f32)> {
@@ -221,6 +303,7 @@ impl ColorWheelView {
         if let Some((lx, ly)) = self.local_coords(ev.position)
             && let Some(target) = self.state.hit_target(lx, ly)
         {
+            self.editing_hex = false;
             self.state.dragging = Some(target);
             self.state.apply_drag(target, lx, ly);
             let hex = self.state.hsv.to_hex();
@@ -254,11 +337,45 @@ impl ColorWheelView {
 
 impl Render for ColorWheelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let hex = self.state.hsv.to_hex();
+        let hex_digits = self.state.hsv.to_hex().trim_start_matches('#').to_string();
         let preview_u32 = self.state.hsv.to_u32();
         let border_c = self.border_color;
         let text_c = self.text_color;
         let id = self.id.clone();
+
+        let value_el = if self.editing_hex
+            && let Some(input) = self.hex_input.as_ref()
+        {
+            div()
+                .w(px(78.0))
+                .flex_shrink_0()
+                .child(Input::new(input).xsmall())
+                .into_any_element()
+        } else {
+            let digits_for_edit = hex_digits.clone();
+            div()
+                .id(SharedString::from(format!("hex-btn:{id:?}")))
+                .min_w(px(64.0))
+                .px(px(spacing::SM))
+                .py(px(spacing::XXS))
+                .rounded(px(radii::SM))
+                .border_1()
+                .border_color(rgb(border_c))
+                .cursor_text()
+                .text_left()
+                .text_xs()
+                .text_color(rgb(text_c))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let input = this.ensure_hex_input(window, cx);
+                    input.update(cx, |s, cx| s.set_value(digits_for_edit.clone(), window, cx));
+                    this.editing_hex = true;
+                    let fh = input.read(cx).focus_handle(cx);
+                    window.focus(&fh, cx);
+                    cx.notify();
+                }))
+                .child(hex_digits)
+                .into_any_element()
+        };
 
         div()
             .flex()
@@ -276,9 +393,11 @@ impl Render for ColorWheelView {
             ))
             .child(
                 div()
+                    .w_full()
                     .flex()
                     .items_center()
-                    .gap(px(spacing::MD))
+                    .justify_start()
+                    .gap(px(spacing::SM))
                     .child(
                         div()
                             .size(px(sizes::SWATCH_SM))
@@ -287,7 +406,8 @@ impl Render for ColorWheelView {
                             .border_1()
                             .border_color(rgb(border_c)),
                     )
-                    .child(div().text_xs().text_color(rgb(text_c)).child(hex)),
+                    .child(div().text_xs().text_color(rgb(text_c)).child("#"))
+                    .child(value_el),
             )
     }
 }
@@ -376,7 +496,6 @@ pub struct OcasumApp {
     pub(crate) cursor_schemes: Vec<String>,
     pub(crate) cursor_strip_cache: HashMap<(String, bool), PathBuf>,
     pub(crate) cursor_arrow_cache: HashMap<String, PathBuf>,
-    pub(crate) accent_edit_dark: bool,
     pub(crate) hovered_hotkey_row: Option<HotkeyAction>,
     pub(crate) recording_target: Option<RecordingTarget>,
     pub(crate) recording_modifiers: u32,
@@ -911,7 +1030,6 @@ impl OcasumApp {
             cursor_schemes,
             cursor_strip_cache,
             cursor_arrow_cache,
-            accent_edit_dark: mode == ThemeMode::Dark,
             hovered_hotkey_row: None,
             recording_target: None,
             recording_modifiers: 0,
