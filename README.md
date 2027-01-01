@@ -2,13 +2,13 @@
 
 # Ocasum
 
-A lightweight Windows app that switches between light and dark mode on a schedule with very low background resource usage.
+A lightweight Windows app that switches light/dark mode, screen brightness, and Night Light warmth on a schedule with very low background resource usage.
 
 <p align="center">
   <img src="assets/ocasum-badge.png" alt="Ocasum" width="84">
 </p>
 
-Ocasum is an open-source theme switcher for Windows 10 and 11 inspired by [Auto Dark Mode](https://github.com/AutoDarkMode/Windows-Auto-Night-Mode), built for zero-friction migration with lower background memory usage. It manages wallpapers, mouse cursors, accent colors, hotkeys, and custom scripts without keeping a heavy runtime alive in the background.
+Ocasum is an open-source desktop switcher for Windows 10 and 11 inspired by [Auto Dark Mode](https://github.com/AutoDarkMode/Windows-Auto-Night-Mode), built for zero-friction migration with lower background memory usage. It manages monitor brightness, Windows Night Light color temperature, wallpapers, mouse cursors, accent colors, hotkeys, and custom scripts without keeping a heavy runtime alive in the background.
 
 ## Download
 
@@ -27,9 +27,12 @@ Ocasum is an open-source theme switcher for Windows 10 and 11 inspired by [Auto 
 
 ![Ocasum Personalization](assets/screenshot-personalization.png)
 
-- **Schedules**
+- **Monitor brightness control**
+- **Windows Night Light (screen warmth)**
+- **Schedules (including 24-hour display schedules)**
 - **Desktop wallpapers and per-monitor images**
 - **Solid color backgrounds**
+- **Lock screen background**
 - **Mouse pointer schemes**
 - **Accent colors**
 - **Switch conditions**
