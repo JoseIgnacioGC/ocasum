@@ -53,13 +53,6 @@ Ocasum is an open-source desktop switcher for Windows 10 and 11 inspired by [Aut
 | 60s `ModuleTimer` polling loop | Kernel `SetTimer` transition sleep | Scheduled modes sleep until the exact switch timestamp instead of waking all modules every minute. |
 | Managed `.NET` wrappers and YAML | Direct Win32/COM calls and TOML | Calls `SystemParametersInfoW`, `SendMessageTimeoutW`, and `IDesktopWallpaper` directly with lower allocation overhead. |
 
-## Code signing policy
-
-Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) (application pending; existing releases are not yet signed).
-
-- **Committers, reviewers, and approvers:** [JoseIgnacioGC](https://github.com/JoseIgnacioGC)
-- **Privacy policy:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. Update checks query the GitHub Releases API only when triggered by the user.
-
 ## License
 
 [MIT](LICENSE)
