@@ -2,99 +2,22 @@ use crate::error::{CoreResult, OcasumError};
 use std::env;
 use std::ffi::c_void;
 use std::fs;
-use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::Command;
 use std::ptr::{null, null_mut};
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Globalization::{GetLocaleInfoEx, LOCALE_ITIME};
+use windows_sys::Win32::Graphics::Gdi::{
+    BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
+    GetObjectW, ReleaseDC,
+};
 use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY, REG_DWORD, REG_SZ, RegCloseKey,
     RegCreateKeyW, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
+use windows_sys::Win32::UI::Shell::ExtractIconExW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
+    DestroyIcon, GetIconInfo, HICON, HWND_BROADCAST, ICONINFO, SMTO_ABORTIFHUNG,
+    SendMessageTimeoutW, WM_SETTINGCHANGE,
 };
-
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const WATCHDOG_TASK_NAME: &str = r"\Ocasum\OcasumDaemon";
-
-#[repr(C)]
-#[derive(Default)]
-struct IconInfo {
-    f_icon: i32,
-    x_hotspot: u32,
-    y_hotspot: u32,
-    hbm_mask: *mut c_void,
-    hbm_color: *mut c_void,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct Bitmap {
-    bm_type: i32,
-    bm_width: i32,
-    bm_height: i32,
-    bm_width_bytes: i32,
-    bm_planes: u16,
-    bm_bits_pixel: u16,
-    bm_bits: *mut c_void,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct BitmapInfoHeader {
-    bi_size: u32,
-    bi_width: i32,
-    bi_height: i32,
-    bi_planes: u16,
-    bi_bit_count: u16,
-    bi_compression: u32,
-    bi_size_image: u32,
-    bi_xpels_per_meter: i32,
-    bi_ypels_per_meter: i32,
-    bi_clr_used: u32,
-    bi_clr_important: u32,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct BitmapInfo {
-    bmi_header: BitmapInfoHeader,
-    bmi_colors: [u32; 1],
-}
-
-unsafe extern "system" {
-    fn ExtractIconExW(
-        lpsz_file: *const u16,
-        n_icon_index: i32,
-        phicon_large: *mut *mut c_void,
-        phicon_small: *mut *mut c_void,
-        n_icons: u32,
-    ) -> u32;
-    fn DestroyIcon(h_icon: *mut c_void) -> i32;
-    fn GetIconInfo(h_icon: *mut c_void, piconinfo: *mut IconInfo) -> i32;
-    fn GetObjectW(h: *mut c_void, c: i32, pv: *mut c_void) -> i32;
-    fn GetDC(hwnd: HWND) -> *mut c_void;
-    fn ReleaseDC(hwnd: HWND, hdc: *mut c_void) -> i32;
-    fn GetDIBits(
-        hdc: *mut c_void,
-        hbm: *mut c_void,
-        start: u32,
-        c_lines: u32,
-        lpv_bits: *mut c_void,
-        lpbmi: *mut BitmapInfo,
-        usage: u32,
-    ) -> i32;
-    fn DeleteObject(ho: *mut c_void) -> i32;
-    fn GetLocaleInfoEx(
-        lp_locale_name: *const u16,
-        lc_type: u32,
-        lp_lc_data: *mut u16,
-        cch_data: i32,
-    ) -> i32;
-}
-
-const LOCALE_ITIME: u32 = 0x0000_0023;
 
 pub fn system_uses_24h_time() -> bool {
     let mut buf = [0u16; 8];
@@ -451,17 +374,6 @@ pub fn sync_daemon_autostart(enabled: bool, daemon_exe: Option<&Path>) -> CoreRe
     }
 }
 
-pub fn sync_watchdog_task(enabled: bool) {
-    if !enabled {
-        for name in [WATCHDOG_TASK_NAME, "OcasumDaemon"] {
-            let _ = Command::new("schtasks.exe")
-                .args(["/Delete", "/TN", name, "/F"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-        }
-    }
-}
-
 pub fn broadcast_setting_change(area: &str) {
     let param = to_wide(area);
     let mut res: usize = 0;
@@ -567,65 +479,76 @@ pub fn extract_exe_icon_bmp(exe_or_ico_path: &Path, out_bmp_path: &Path) -> Core
         return Ok(false);
     }
     let path_w = to_wide(&exe_or_ico_path.to_string_lossy());
-    let mut large_icon: *mut c_void = null_mut();
+    let mut large_icon: HICON = null_mut();
+    // SAFETY: path_w is NUL-terminated UTF-16 and large_icon is a valid output pointer.
     let count = unsafe { ExtractIconExW(path_w.as_ptr(), 0, &mut large_icon, null_mut(), 1) };
     if count == 0 || large_icon.is_null() {
         return Ok(false);
     }
 
-    let mut info = IconInfo::default();
+    // SAFETY: ICONINFO is plain-old-data with valid zeroed state before GetIconInfo fills it.
+    let mut info: ICONINFO = unsafe { std::mem::zeroed() };
+    // SAFETY: large_icon is a valid HICON returned by ExtractIconExW.
     let got_info = unsafe { GetIconInfo(large_icon, &mut info) };
     if got_info == 0 {
+        // SAFETY: balances ExtractIconExW above.
         unsafe {
             DestroyIcon(large_icon);
         }
         return Ok(false);
     }
 
-    let hbm = if !info.hbm_color.is_null() {
-        info.hbm_color
+    let hbm = if !info.hbmColor.is_null() {
+        info.hbmColor
     } else {
-        info.hbm_mask
+        info.hbmMask
     };
 
     let result = (|| -> CoreResult<bool> {
         if hbm.is_null() {
             return Ok(false);
         }
-        let mut bmp = Bitmap::default();
+        // SAFETY: BITMAP is plain-old-data filled by GetObjectW.
+        let mut bmp: BITMAP = unsafe { std::mem::zeroed() };
+        // SAFETY: hbm is a valid HBITMAP owned by info until DeleteObject below.
         let bytes_got = unsafe {
             GetObjectW(
                 hbm,
-                std::mem::size_of::<Bitmap>() as i32,
-                &mut bmp as *mut Bitmap as *mut c_void,
+                std::mem::size_of::<BITMAP>() as i32,
+                &mut bmp as *mut BITMAP as *mut c_void,
             )
         };
-        if bytes_got == 0 || bmp.bm_width <= 0 || bmp.bm_height <= 0 {
+        if bytes_got == 0 || bmp.bmWidth <= 0 || bmp.bmHeight <= 0 {
             return Ok(false);
         }
 
-        let w = bmp.bm_width;
-        let h = bmp.bm_height;
+        let w = bmp.bmWidth;
+        let h = bmp.bmHeight;
         let pixel_bytes = (w as usize) * (h as usize) * 4;
         let mut pixels = vec![0u8; pixel_bytes];
-        let mut bi = BitmapInfo {
-            bmi_header: BitmapInfoHeader {
-                bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
-                bi_width: w,
-                bi_height: h,
-                bi_planes: 1,
-                bi_bit_count: 32,
-                bi_compression: 0,
-                bi_size_image: pixel_bytes as u32,
-                ..Default::default()
+        let mut bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: pixel_bytes as u32,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
             },
-            bmi_colors: [0],
+            bmiColors: [unsafe { std::mem::zeroed() }],
         };
 
+        // SAFETY: null HWND acquires the screen DC.
         let hdc = unsafe { GetDC(null_mut()) };
         if hdc.is_null() {
             return Ok(false);
         }
+        // SAFETY: pixels buffer matches bi.bmiHeader dimensions and bit count.
         let lines = unsafe {
             GetDIBits(
                 hdc,
@@ -634,9 +557,10 @@ pub fn extract_exe_icon_bmp(exe_or_ico_path: &Path, out_bmp_path: &Path) -> Core
                 h as u32,
                 pixels.as_mut_ptr() as *mut c_void,
                 &mut bi,
-                0,
+                DIB_RGB_COLORS,
             )
         };
+        // SAFETY: balances GetDC(null_mut()) above.
         unsafe {
             ReleaseDC(null_mut(), hdc);
         }
@@ -676,12 +600,13 @@ pub fn extract_exe_icon_bmp(exe_or_ico_path: &Path, out_bmp_path: &Path) -> Core
         Ok(true)
     })();
 
+    // SAFETY: releases the GDI bitmaps created by GetIconInfo and icon from ExtractIconExW.
     unsafe {
-        if !info.hbm_mask.is_null() {
-            DeleteObject(info.hbm_mask);
+        if !info.hbmMask.is_null() {
+            DeleteObject(info.hbmMask);
         }
-        if !info.hbm_color.is_null() {
-            DeleteObject(info.hbm_color);
+        if !info.hbmColor.is_null() {
+            DeleteObject(info.hbmColor);
         }
         DestroyIcon(large_icon);
     }

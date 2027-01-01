@@ -109,7 +109,7 @@ impl OcasumApp {
                 div()
                     .relative()
                     .w_full()
-                    .h(px(layout::WALLPAPER_PREVIEW_HEIGHT))
+                    .aspect_ratio(16.0 / 9.0)
                     .rounded_md()
                     .overflow_hidden()
                     .border_1()
@@ -302,11 +302,12 @@ impl OcasumApp {
         } else {
             &self.cfg.dark_wallpaper_slot
         };
-        let (label, nl_on, kelvin, brightness, temp_slider, br_slider) = if light {
+        let (label, nl_on, kelvin, br_on, brightness, temp_slider, br_slider) = if light {
             (
                 self.tr("pers.wp.light_mode"),
                 self.cfg.light_night_light_on,
                 self.cfg.light_night_light_kelvin.clamp(1200, 6500),
+                self.cfg.light_brightness_on,
                 self.cfg.light_brightness.min(100),
                 &self.display_sliders.temp_light,
                 &self.display_sliders.br_light,
@@ -316,13 +317,14 @@ impl OcasumApp {
                 self.tr("pers.wp.dark_mode"),
                 self.cfg.dark_night_light_on,
                 self.cfg.dark_night_light_kelvin.clamp(1200, 6500),
+                self.cfg.dark_brightness_on,
                 self.cfg.dark_brightness.min(100),
                 &self.display_sliders.temp_dark,
                 &self.display_sliders.br_dark,
             )
         };
         let br_supported = self.daemon_status.brightness_supported;
-        let br_active = br_supported && self.cfg.switch_brightness;
+        let br_active = br_supported && br_on;
         let path_exists = !slot.path.is_empty() && PathBuf::from(&slot.path).exists();
         let solid_u32 = hex_to_u32(&slot.solid_color);
         let is_picture = slot.mode == WallpaperMode::Picture;
@@ -340,13 +342,13 @@ impl OcasumApp {
         } else {
             self.tr("pers.display.nl_off")
         };
-        let br_badge = if self.cfg.switch_brightness {
+        let br_badge = if br_on {
             format!("{brightness}%")
         } else {
             self.tr("pers.display.nl_off")
         };
         let k_dim = if nl_on { 1.0 } else { layout::DIMMED_OPACITY };
-        let b_dim = if self.cfg.switch_brightness {
+        let b_dim = if br_on {
             1.0
         } else {
             layout::DIMMED_OPACITY
@@ -382,7 +384,7 @@ impl OcasumApp {
                 div()
                     .relative()
                     .w_full()
-                    .h(px(116.0))
+                    .aspect_ratio(16.0 / 9.0)
                     .rounded_md()
                     .overflow_hidden()
                     .border_1()
@@ -451,7 +453,7 @@ impl OcasumApp {
                                         .child(
                                             Icon::new(IconName::Sun)
                                                 .size(px(sizes::ICON_XS))
-                                                .text_color(rgb(if self.cfg.switch_brightness {
+                                                .text_color(rgb(if br_on {
                                                     0xFDE047
                                                 } else {
                                                     0xD4D4D8
@@ -522,9 +524,13 @@ impl OcasumApp {
                                 )
                                 .child(
                                     Switch::new(sw_br_id)
-                                        .checked(self.cfg.switch_brightness)
-                                        .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                            this.cfg.switch_brightness = *v;
+                                        .checked(br_on)
+                                        .on_click(cx.listener(move |this, v: &bool, _, cx| {
+                                            if light {
+                                                this.cfg.light_brightness_on = *v;
+                                            } else {
+                                                this.cfg.dark_brightness_on = *v;
+                                            }
                                             this.persist_and_sync();
                                             cx.notify();
                                         })),
@@ -539,11 +545,129 @@ impl OcasumApp {
                                 .child(
                                     Slider::new(br_slider)
                                         .horizontal()
-                                        .disabled(!self.cfg.switch_brightness),
+                                        .disabled(!br_on),
                                 ),
                         ),
                 )
             })
+    }
+
+    fn render_display_three_step_switch(
+        &self,
+        pal: &UiPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let step: u8 = if !self.cfg.switch_display {
+            0
+        } else if !self.cfg.display_advanced_enabled {
+            1
+        } else {
+            2
+        };
+        let fill_color = match step {
+            0 => pal.surface_alt,
+            1 => pal.text,
+            _ => pal.accent,
+        };
+        let fill_w = match step {
+            0 => 0.0,
+            1 => 43.0,
+            _ => 62.0,
+        };
+        let thumb_bg = match step {
+            0 => pal.muted,
+            1 => pal.card_bg,
+            _ => 0xFFFFFF,
+        };
+        let thumb_x = match step {
+            0 => 2.0,
+            1 => 22.0,
+            _ => 42.0,
+        };
+
+        div()
+            .relative()
+            .w(px(64.0))
+            .h(px(24.0))
+            .rounded_full()
+            .bg(rgb(pal.surface_alt))
+            .border_1()
+            .border_color(rgb(pal.border))
+            .overflow_hidden()
+            .flex_shrink_0()
+            .when(fill_w > 0.0, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(fill_w))
+                        .rounded_full()
+                        .bg(rgb(fill_color)),
+                )
+            })
+            .child(
+                div()
+                    .absolute()
+                    .top(px(2.0))
+                    .left(px(thumb_x))
+                    .size(px(18.0))
+                    .rounded_full()
+                    .bg(rgb(thumb_bg))
+                    .shadow_sm(),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .w_full()
+                    .h_full()
+                    .child(
+                        div()
+                            .id("disp-3step-off")
+                            .flex_1()
+                            .h_full()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cfg.switch_display = false;
+                                this.persist_and_sync();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("disp-3step-normal")
+                            .flex_1()
+                            .h_full()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cfg.switch_display = true;
+                                this.cfg.display_advanced_enabled = false;
+                                this.persist_and_sync();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("disp-3step-adv")
+                            .flex_1()
+                            .h_full()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cfg.switch_display = true;
+                                this.cfg.display_advanced_enabled = true;
+                                if this.cfg.display_steps.is_empty() {
+                                    this.cfg.display_steps =
+                                        ocasum_core::config::default_display_steps();
+                                    this.selected_display_step = Some(0);
+                                }
+                                this.sync_pin_controls(window, cx);
+                                this.persist_and_sync();
+                                cx.notify();
+                            })),
+                    ),
+            )
     }
 
     fn render_display_card(
@@ -552,12 +676,7 @@ impl OcasumApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let adv_on = self.cfg.display_advanced_enabled;
-        let presets_dim = if !self.cfg.switch_display || adv_on {
-            layout::DIMMED_OPACITY
-        } else {
-            1.0
-        };
-        let footer_dim = if self.cfg.switch_display {
+        let body_dim = if self.cfg.switch_display {
             1.0
         } else {
             layout::DIMMED_OPACITY
@@ -569,7 +688,6 @@ impl OcasumApp {
             .gap(px(spacing::XL))
             .w_full()
             .min_w_0()
-            .overflow_hidden()
             .p(px(spacing::XXL))
             .rounded_lg()
             .bg(rgb(pal.card_bg))
@@ -600,14 +718,28 @@ impl OcasumApp {
                                     .flex_col()
                                     .gap(px(spacing::XXS))
                                     .min_w_0()
-                                    .overflow_hidden()
                                     .child(
                                         div()
-                                            .text_sm()
-                                            .text_color(rgb(pal.text))
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .child(self.tr("pers.display.title")),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(spacing::SM))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(rgb(pal.text))
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .child(self.tr("pers.display.title")),
+                                            )
+                                            .when(self.cfg.switch_display && adv_on, |d| {
+                                                d.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(rgb(pal.muted))
+                                                        .opacity(0.65)
+                                                        .child(self.tr("pers.display.adv_badge")),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         div()
@@ -619,96 +751,28 @@ impl OcasumApp {
                                     ),
                             ),
                     )
-                    .child(
-                        Switch::new("sw-display")
-                            .checked(self.cfg.switch_display)
-                            .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                this.cfg.switch_display = *v;
-                                this.persist_and_sync();
-                                cx.notify();
-                            })),
-                    ),
+                    .child(self.render_display_three_step_switch(pal, cx)),
             )
-            .when(self.cfg.switch_display && adv_on, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(spacing::MD))
-                        .p(px(spacing::MD))
-                        .rounded_md()
-                        .bg(rgb(pal.surface_alt))
-                        .border_1()
-                        .border_color(rgb(pal.border))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(spacing::MD))
-                                .min_w_0()
-                                .child(
-                                    Switch::new("sw-display-adv-inline")
-                                        .checked(true)
-                                        .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                            this.cfg.display_advanced_enabled = *v;
-                                            this.persist_and_sync();
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(pal.muted))
-                                        .child(self.tr("pers.display.adv_active_banner")),
-                                ),
-                        )
-                        .child(
-                            Button::new("btn-display-adv-edit")
-                                .small()
-                                .icon(Icon::new(IconName::SlidersHorizontal))
-                                .label(self.tr("pers.display.edit_adv_btn"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.sync_pin_controls(window, cx);
-                                    this.show_display_advanced_modal = true;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
             .child(
                 div()
-                    .flex()
-                    .gap(px(spacing::XXXL))
                     .w_full()
                     .min_w_0()
-                    .opacity(presets_dim)
-                    .child(self.render_display_panel(true, pal, cx))
-                    .child(self.render_display_panel(false, pal, cx)),
+                    .opacity(body_dim)
+                    .when(!adv_on, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .gap(px(spacing::XXXL))
+                                .w_full()
+                                .min_w_0()
+                                .child(self.render_display_panel(true, pal, cx))
+                                .child(self.render_display_panel(false, pal, cx)),
+                        )
+                    })
+                    .when(adv_on, |d| {
+                        d.child(self.render_display_advanced_inline(pal, cx))
+                    }),
             )
-            .when(!adv_on, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .pt(px(spacing::LG))
-                        .border_t_1()
-                        .border_color(rgb(pal.border))
-                        .opacity(footer_dim)
-                        .child(
-                            Button::new("btn-display-adv")
-                                .small()
-                                .icon(Icon::new(IconName::SlidersHorizontal))
-                                .label(self.tr("pers.display.adv_btn"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.sync_pin_controls(window, cx);
-                                    this.show_display_advanced_modal = true;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
     }
 
     fn render_cursor_panel(
@@ -779,7 +843,7 @@ impl OcasumApp {
                     .items_center()
                     .justify_center()
                     .w_full()
-                    .h(px(layout::CURSOR_PREVIEW_HEIGHT))
+                    .aspect_ratio(16.0 / 9.0)
                     .rounded_md()
                     .overflow_hidden()
                     .border_1()

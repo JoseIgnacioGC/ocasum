@@ -518,7 +518,6 @@ pub struct OcasumApp {
     pub(crate) diag_notice: Option<String>,
     pub(crate) show_uninstall_modal: bool,
     pub(crate) show_adm_import_modal: bool,
-    pub(crate) show_display_advanced_modal: bool,
     pub(crate) selected_display_step: Option<usize>,
     pub(crate) dragging_pin_idx: Option<usize>,
     pub(crate) timeline_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -570,6 +569,16 @@ fn make_int_input(
             .default_value(initial)
             .validate(|s, _| is_valid_int(s))
     })
+}
+
+pub(crate) fn kelvin_to_slider(kelvin: u16) -> f32 {
+    (6500u16.saturating_sub(kelvin.clamp(1200, 6500))) as f32
+}
+
+pub(crate) fn slider_to_kelvin(val: f32) -> u16 {
+    (6500.0 - val.clamp(0.0, 5300.0))
+        .round()
+        .clamp(1200.0, 6500.0) as u16
 }
 
 fn make_slider(
@@ -848,22 +857,22 @@ impl OcasumApp {
 
         let display_sliders = DisplaySliders {
             temp_light: make_slider(
-                1200.0,
-                6500.0,
+                0.0,
+                5300.0,
                 50.0,
-                cfg.light_night_light_kelvin as f32,
+                kelvin_to_slider(cfg.light_night_light_kelvin),
                 cx,
             ),
             temp_dark: make_slider(
-                1200.0,
-                6500.0,
+                0.0,
+                5300.0,
                 50.0,
-                cfg.dark_night_light_kelvin as f32,
+                kelvin_to_slider(cfg.dark_night_light_kelvin),
                 cx,
             ),
             br_light: make_slider(0.0, 100.0, 1.0, cfg.light_brightness as f32, cx),
             br_dark: make_slider(0.0, 100.0, 1.0, cfg.dark_brightness as f32, cx),
-            pin_temp: make_slider(1200.0, 6500.0, 50.0, init_pin_k as f32, cx),
+            pin_temp: make_slider(0.0, 5300.0, 50.0, kelvin_to_slider(init_pin_k), cx),
             pin_br: make_slider(0.0, 100.0, 1.0, init_pin_b as f32, cx),
         };
 
@@ -871,11 +880,11 @@ impl OcasumApp {
             cx.subscribe(&display_sliders.temp_light, |this, _, event: &SliderEvent, cx| {
                 match event {
                     SliderEvent::Change(v) => {
-                        this.cfg.light_night_light_kelvin = v.end().round().clamp(1200.0, 6500.0) as u16;
+                        this.cfg.light_night_light_kelvin = slider_to_kelvin(v.end());
                         cx.notify();
                     }
                     SliderEvent::Release(v) => {
-                        this.cfg.light_night_light_kelvin = v.end().round().clamp(1200.0, 6500.0) as u16;
+                        this.cfg.light_night_light_kelvin = slider_to_kelvin(v.end());
                         this.persist_and_sync();
                         cx.notify();
                     }
@@ -884,11 +893,11 @@ impl OcasumApp {
             cx.subscribe(&display_sliders.temp_dark, |this, _, event: &SliderEvent, cx| {
                 match event {
                     SliderEvent::Change(v) => {
-                        this.cfg.dark_night_light_kelvin = v.end().round().clamp(1200.0, 6500.0) as u16;
+                        this.cfg.dark_night_light_kelvin = slider_to_kelvin(v.end());
                         cx.notify();
                     }
                     SliderEvent::Release(v) => {
-                        this.cfg.dark_night_light_kelvin = v.end().round().clamp(1200.0, 6500.0) as u16;
+                        this.cfg.dark_night_light_kelvin = slider_to_kelvin(v.end());
                         this.persist_and_sync();
                         cx.notify();
                     }
@@ -926,11 +935,11 @@ impl OcasumApp {
                 {
                     match event {
                         SliderEvent::Change(v) => {
-                            step.kelvin = v.end().round().clamp(1200.0, 6500.0) as u16;
+                            step.kelvin = slider_to_kelvin(v.end());
                             cx.notify();
                         }
                         SliderEvent::Release(v) => {
-                            step.kelvin = v.end().round().clamp(1200.0, 6500.0) as u16;
+                            step.kelvin = slider_to_kelvin(v.end());
                             this.persist_and_sync();
                             cx.notify();
                         }
@@ -1290,7 +1299,6 @@ impl OcasumApp {
             diag_notice: None,
             show_uninstall_modal: false,
             show_adm_import_modal: false,
-            show_display_advanced_modal: false,
             selected_display_step: init_pin_idx,
             dragging_pin_idx: None,
             timeline_bounds: Rc::new(Cell::new(None)),
@@ -1627,7 +1635,7 @@ impl OcasumApp {
         self.inputs.pin_minute.update(cx, |s, cx| s.set_value(mm, window, cx));
         self.display_sliders
             .pin_temp
-            .update(cx, |s, cx| s.set_value(step.kelvin as f32, window, cx));
+            .update(cx, |s, cx| s.set_value(kelvin_to_slider(step.kelvin), window, cx));
         self.display_sliders
             .pin_br
             .update(cx, |s, cx| s.set_value(step.brightness as f32, window, cx));
@@ -1699,8 +1707,8 @@ impl OcasumApp {
         for (entity, val) in pairs {
             entity.update(cx, |s, cx| s.set_value(val, window, cx));
         }
-        let lk = self.cfg.light_night_light_kelvin as f32;
-        let dk = self.cfg.dark_night_light_kelvin as f32;
+        let lk = kelvin_to_slider(self.cfg.light_night_light_kelvin);
+        let dk = kelvin_to_slider(self.cfg.dark_night_light_kelvin);
         let lb = self.cfg.light_brightness as f32;
         let db = self.cfg.dark_brightness as f32;
         self.display_sliders
@@ -2481,9 +2489,6 @@ impl Render for OcasumApp {
         let root_div = root_div.child(self.render_dev_overlay(&pal, cx));
 
         root_div
-            .when(self.show_display_advanced_modal, |d| {
-                d.child(self.render_display_advanced_modal(&pal, cx))
-            })
             .when(self.show_uninstall_modal, |d| {
                 d.child(self.render_uninstall_modal(&pal, cx))
             })

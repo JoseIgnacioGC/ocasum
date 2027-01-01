@@ -126,6 +126,11 @@ fn apply_wallpaper_position(pos: WallpaperPosition) {
 
 fn apply_spotlight(dw: Option<&IDesktopWallpaper>) {
     let _ = set_reg_dword(
+        r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
+        "SubscribedContent-338388Enabled",
+        1,
+    );
+    let _ = set_reg_dword(
         r"Software\Microsoft\Windows\CurrentVersion\Explorer\Wallpapers",
         "BackgroundType",
         3,
@@ -136,6 +141,7 @@ fn apply_spotlight(dw: Option<&IDesktopWallpaper>) {
         1,
     );
     if let Some(wallpaper) = dw {
+        // SAFETY: PCWSTR::null() advances the active slideshow on all monitors.
         unsafe {
             let _ = wallpaper.AdvanceSlideshow(PCWSTR::null(), DSD_FORWARD);
         }

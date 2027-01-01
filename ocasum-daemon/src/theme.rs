@@ -15,8 +15,12 @@ use std::path::Path;
 use std::process::Command;
 use std::ptr::null_mut;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+use windows::Win32::UI::Magnification::{
+    MAGCOLOREFFECT, MagInitialize, MagSetFullscreenColorEffect, MagUninitialize,
+};
 use windows::core::{BSTR, GUID, HRESULT, IUnknown, Interface};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     SPI_SETCURSORS, SPIF_SENDCHANGE, SystemParametersInfoW,
@@ -218,6 +222,83 @@ fn apply_accent_color(hex: &str) {
     );
 }
 
+fn apply_lockscreen_wallpaper(path: String) {
+    if path.is_empty() || !Path::new(&path).exists() {
+        return;
+    }
+    let cdm = r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager";
+    let _ = set_reg_dword(cdm, "RotatingLockScreenEnabled", 0);
+    let _ = set_reg_dword(cdm, "RotatingLockScreenOverlayEnabled", 0);
+    std::thread::spawn(move || {
+        use windows::Storage::StorageFile;
+        use windows::System::UserProfile::LockScreen;
+        use windows::Win32::Foundation::{S_FALSE, S_OK};
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+        use windows::core::HSTRING;
+
+        // SAFETY: matches CoUninitialize below when initialization succeeds on this worker thread.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let should_uninit = hr == S_OK || hr == S_FALSE;
+        let res = (|| -> windows::core::Result<()> {
+            let hpath = HSTRING::from(&path);
+            let file = StorageFile::GetFileFromPathAsync(&hpath)?.join()?;
+            LockScreen::SetImageFileAsync(&file)?.join()?;
+            Ok(())
+        })();
+        if let Err(err) = res {
+            tracing::warn!(error = %err, path = %path, "failed to set Windows lock screen image via WinRT");
+        } else {
+            tracing::info!(path = %path, "updated Windows lock screen image via WinRT");
+        }
+        if should_uninit {
+            // SAFETY: balances CoInitializeEx on this thread.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    });
+}
+
+fn current_lockscreen_image_path() -> Option<String> {
+    use windows::System::UserProfile::LockScreen;
+    LockScreen::OriginalImageFile()
+        .ok()
+        .and_then(|uri| uri.Path().ok())
+        .map(|s| s.to_string_lossy())
+}
+
+static MAG_INITIALIZED: AtomicBool = AtomicBool::new(false);
+
+const GRAYSCALE_EFFECT: MAGCOLOREFFECT = MAGCOLOREFFECT {
+    transform: [
+        0.2126, 0.2126, 0.2126, 0.0, 0.0,
+        0.7152, 0.7152, 0.7152, 0.0, 0.0,
+        0.0722, 0.0722, 0.0722, 0.0, 0.0,
+        0.0,    0.0,    0.0,    1.0, 0.0,
+        0.0,    0.0,    0.0,    0.0, 1.0,
+    ],
+};
+
+const IDENTITY_EFFECT: MAGCOLOREFFECT = MAGCOLOREFFECT {
+    transform: [
+        1.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 1.0,
+    ],
+};
+
+pub fn shutdown_grayscale_filter() {
+    if MAG_INITIALIZED.swap(false, Ordering::SeqCst) {
+        // SAFETY: MAG_INITIALIZED guarantees MagInitialize succeeded on this process.
+        unsafe {
+            let _ = MagSetFullscreenColorEffect(&IDENTITY_EFFECT);
+            let _ = MagUninitialize();
+        }
+    }
+}
+
 fn apply_grayscale_filter(active: bool) {
     let key = r"Software\Microsoft\ColorFiltering";
     let desired: u32 = if active { 1 } else { 0 };
@@ -226,6 +307,29 @@ fn apply_grayscale_filter(active: bool) {
     }
     if let Err(e) = set_reg_dword(key, "Active", desired) {
         tracing::warn!(error = %e, "failed to set ColorFiltering Active");
+    }
+    if active {
+        let ready = if MAG_INITIALIZED.load(Ordering::SeqCst) {
+            true
+        } else {
+            // SAFETY: initializes the Windows Magnification API for the current process.
+            let ok = unsafe { MagInitialize().as_bool() };
+            if ok {
+                MAG_INITIALIZED.store(true, Ordering::SeqCst);
+            }
+            ok
+        };
+        if ready {
+            // SAFETY: GRAYSCALE_EFFECT is a valid initialized MAGCOLOREFFECT matrix.
+            let applied = unsafe { MagSetFullscreenColorEffect(&GRAYSCALE_EFFECT).as_bool() };
+            if !applied {
+                tracing::warn!("MagSetFullscreenColorEffect failed to apply grayscale");
+            }
+        } else {
+            tracing::warn!("MagInitialize failed; falling back to ColorFiltering registry key");
+        }
+    } else {
+        shutdown_grayscale_filter();
     }
     broadcast_setting_change("ColorFiltering");
 }
@@ -333,11 +437,6 @@ pub fn apply_mode(mode: ThemeMode, cfg: &Config, source: SwitchSource) -> bool {
         changed_theme = true;
     }
     if cfg.switch_lockscreen {
-        let _ = set_reg_dword(
-            personalize,
-            "LockScreenUseLightTheme",
-            if mode == ThemeMode::Light { 1 } else { 0 },
-        );
         let slot = match mode {
             ThemeMode::Light => &cfg.light_wallpaper_slot,
             ThemeMode::Dark => &cfg.dark_wallpaper_slot,
@@ -347,8 +446,8 @@ pub fn apply_mode(mode: ThemeMode, cfg: &Config, source: SwitchSource) -> bool {
             && Path::new(&slot.path).exists()
         {
             let _ = set_reg_sz(personalize, Some("LockScreenImage"), &slot.path);
+            apply_lockscreen_wallpaper(slot.path.clone());
         }
-        changed_theme = true;
     }
     if cfg.dark_color_filter {
         apply_grayscale_filter(mode == ThemeMode::Dark);
@@ -518,21 +617,14 @@ pub fn apply_visual_diff(mode: ThemeMode, prev: &Config, next: &Config) -> bool 
     }
 
     let slot_changed = !slot_eq(prev_slot, next_slot);
-    if (prev.switch_lockscreen != next.switch_lockscreen && next.switch_lockscreen)
-        || (next.switch_lockscreen && slot_changed)
+    if ((prev.switch_lockscreen != next.switch_lockscreen && next.switch_lockscreen)
+        || (next.switch_lockscreen && slot_changed))
+        && next_slot.mode == WallpaperMode::Picture
+        && !next_slot.path.is_empty()
+        && Path::new(&next_slot.path).exists()
     {
-        let _ = set_reg_dword(
-            personalize,
-            "LockScreenUseLightTheme",
-            if mode == ThemeMode::Light { 1 } else { 0 },
-        );
-        if next_slot.mode == WallpaperMode::Picture
-            && !next_slot.path.is_empty()
-            && Path::new(&next_slot.path).exists()
-        {
-            let _ = set_reg_sz(personalize, Some("LockScreenImage"), &next_slot.path);
-        }
-        need_broadcast = true;
+        let _ = set_reg_sz(personalize, Some("LockScreenImage"), &next_slot.path);
+        apply_lockscreen_wallpaper(next_slot.path.clone());
     }
 
     if prev.dark_color_filter != next.dark_color_filter {
@@ -677,18 +769,20 @@ pub fn reconcile_state(mode: ThemeMode, cfg: &Config) -> (bool, bool) {
         ThemeMode::Light => &cfg.light_wallpaper_slot,
         ThemeMode::Dark => &cfg.dark_wallpaper_slot,
     };
-    if cfg.switch_lockscreen {
-        let exp = if mode == ThemeMode::Light { 1 } else { 0 };
-        if query_reg_dword(personalize, "LockScreenUseLightTheme") != Some(exp) {
-            let _ = set_reg_dword(personalize, "LockScreenUseLightTheme", exp);
-            changed = true;
-        }
-        if slot.mode == WallpaperMode::Picture
-            && !slot.path.is_empty()
-            && Path::new(&slot.path).exists()
-            && query_reg_sz(personalize, "LockScreenImage").as_deref() != Some(slot.path.as_str())
-        {
+    if cfg.switch_lockscreen
+        && slot.mode == WallpaperMode::Picture
+        && !slot.path.is_empty()
+        && Path::new(&slot.path).exists()
+    {
+        let reg_diff =
+            query_reg_sz(personalize, "LockScreenImage").as_deref() != Some(slot.path.as_str());
+        let cur_norm =
+            current_lockscreen_image_path().map(|p| p.replace('/', "\\").to_ascii_lowercase());
+        let exp_norm = slot.path.replace('/', "\\").to_ascii_lowercase();
+        let winrt_diff = cur_norm.as_deref() != Some(exp_norm.as_str());
+        if reg_diff || winrt_diff {
             let _ = set_reg_sz(personalize, Some("LockScreenImage"), &slot.path);
+            apply_lockscreen_wallpaper(slot.path.clone());
             changed = true;
         }
     }

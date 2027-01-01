@@ -8,41 +8,24 @@ use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 use std::time::Instant;
 use win_nightlight_lib::{ColorTemperature, Nightlight, Schedule, ScheduleMode};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LPARAM, RECT};
-use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
-
-const GENERIC_READ: u32 = 0x8000_0000;
-const GENERIC_WRITE: u32 = 0x4000_0000;
-const FILE_SHARE_READ: u32 = 0x0000_0001;
-const FILE_SHARE_WRITE: u32 = 0x0000_0002;
-const OPEN_EXISTING: u32 = 3;
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn CreateFileW(
-        lp_file_name: *const u16,
-        dw_desired_access: u32,
-        dw_share_mode: u32,
-        lp_security_attributes: *const c_void,
-        dw_creation_disposition: u32,
-        dw_flags_and_attributes: u32,
-        h_template_file: HANDLE,
-    ) -> HANDLE;
-    fn DeviceIoControl(
-        h_device: HANDLE,
-        dw_io_control_code: u32,
-        lp_in_buffer: *const c_void,
-        n_in_buffer_size: u32,
-        lp_out_buffer: *mut c_void,
-        n_out_buffer_size: u32,
-        lp_bytes_returned: *mut u32,
-        lp_overlapped: *mut c_void,
-    ) -> i32;
-}
+use windows::Win32::Devices::Display::{
+    DestroyPhysicalMonitors, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
+    GetPhysicalMonitorsFromHMONITOR, PHYSICAL_MONITOR, SetMonitorBrightness,
+};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows::Win32::System::IO::DeviceIoControl;
+use windows::core::PCWSTR;
+use windows_sys::Win32::Foundation::{LPARAM, RECT};
+use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR as SYS_HMONITOR};
 
 const IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS: u32 = 0x0023_0498;
 const IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS: u32 = 0x0023_049C;
 const DISPLAYPOLICY_BOTH: u8 = 3;
+const GENERIC_READ_WRITE: u32 = 0xC000_0000;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -52,36 +35,6 @@ struct DisplayBrightness {
     uc_dc_brightness: u8,
 }
 
-#[repr(C)]
-struct PhysicalMonitor {
-    h_physical_monitor: HANDLE,
-    sz_physical_monitor_description: [u16; 128],
-}
-
-#[link(name = "dxva2")]
-unsafe extern "system" {
-    fn GetNumberOfPhysicalMonitorsFromHMONITOR(
-        h_monitor: HMONITOR,
-        pdw_number_of_physical_monitors: *mut u32,
-    ) -> i32;
-    fn GetPhysicalMonitorsFromHMONITOR(
-        h_monitor: HMONITOR,
-        dw_physical_monitor_array_size: u32,
-        p_physical_monitor_array: *mut PhysicalMonitor,
-    ) -> i32;
-    fn GetMonitorBrightness(
-        h_monitor: HANDLE,
-        pdw_minimum_brightness: *mut u32,
-        pdw_current_brightness: *mut u32,
-        pdw_maximum_brightness: *mut u32,
-    ) -> i32;
-    fn SetMonitorBrightness(h_monitor: HANDLE, dw_new_brightness: u32) -> i32;
-    fn DestroyPhysicalMonitors(
-        dw_physical_monitor_array_size: u32,
-        p_physical_monitor_array: *const PhysicalMonitor,
-    ) -> i32;
-}
-
 fn nightlight() -> &'static Nightlight {
     static HANDLE: OnceLock<Nightlight> = OnceLock::new();
     HANDLE.get_or_init(|| Nightlight::new().with_startup_margin())
@@ -89,23 +42,19 @@ fn nightlight() -> &'static Nightlight {
 
 fn open_lcd_device() -> Option<HANDLE> {
     let path = to_wide(r"\\.\LCD");
-    // SAFETY: path is NUL-terminated UTF-16 and arguments request read/write access to the display device.
-    let h = unsafe {
+    // SAFETY: path is NUL-terminated UTF-16 and requests read/write access to the display device.
+    let res = unsafe {
         CreateFileW(
-            path.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
+            PCWSTR(path.as_ptr()),
+            GENERIC_READ_WRITE,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
-            null(),
+            None,
             OPEN_EXISTING,
-            0,
-            null_mut(),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
         )
     };
-    if h.is_null() || h == INVALID_HANDLE_VALUE {
-        None
-    } else {
-        Some(h)
-    }
+    res.ok().filter(|h| !h.is_invalid())
 }
 
 fn get_internal_brightness() -> Option<u8> {
@@ -113,23 +62,23 @@ fn get_internal_brightness() -> Option<u8> {
     let mut info = DisplayBrightness::default();
     let mut returned: u32 = 0;
     // SAFETY: info is valid writable memory matching DisplayBrightness size; h is a valid handle.
-    let ok = unsafe {
+    let res = unsafe {
         DeviceIoControl(
             h,
             IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS,
-            null(),
+            None,
             0,
-            &mut info as *mut DisplayBrightness as *mut c_void,
+            Some(&mut info as *mut DisplayBrightness as *mut c_void),
             size_of::<DisplayBrightness>() as u32,
-            &mut returned,
-            null_mut(),
+            Some(&mut returned),
+            None,
         )
     };
-    // SAFETY: h was returned by CreateFileW.
+    // SAFETY: h was opened by CreateFileW above.
     unsafe {
-        CloseHandle(h);
+        let _ = CloseHandle(h);
     }
-    if ok != 0 {
+    if res.is_ok() {
         Some(info.uc_ac_brightness.min(100))
     } else {
         None
@@ -148,34 +97,34 @@ fn set_internal_brightness(percent: u8) -> bool {
     };
     let mut returned: u32 = 0;
     // SAFETY: info is valid readable memory matching DisplayBrightness size; h is a valid handle.
-    let ok = unsafe {
+    let res = unsafe {
         DeviceIoControl(
             h,
             IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS,
-            &info as *const DisplayBrightness as *const c_void,
+            Some(&info as *const DisplayBrightness as *const c_void),
             size_of::<DisplayBrightness>() as u32,
-            null_mut(),
+            None,
             0,
-            &mut returned,
-            null_mut(),
+            Some(&mut returned),
+            None,
         )
     };
-    // SAFETY: h was returned by CreateFileW.
+    // SAFETY: h was opened by CreateFileW above.
     unsafe {
-        CloseHandle(h);
+        let _ = CloseHandle(h);
     }
-    ok != 0
+    res.is_ok()
 }
 
 unsafe extern "system" fn collect_hmonitors(
-    hmon: HMONITOR,
+    hmon: SYS_HMONITOR,
     _hdc: HDC,
     _rect: *mut RECT,
     lparam: LPARAM,
 ) -> i32 {
     // SAFETY: lparam is a valid mutable pointer to Vec<HMONITOR> for the duration of EnumDisplayMonitors.
     let list = unsafe { &mut *(lparam as *mut Vec<HMONITOR>) };
-    list.push(hmon);
+    list.push(HMONITOR(hmon));
     1
 }
 
@@ -197,17 +146,14 @@ fn get_ddcci_brightness() -> Option<u8> {
     for hmon in enum_hmonitors() {
         let mut count: u32 = 0;
         // SAFETY: count is a valid stack output parameter.
-        if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count) } == 0 || count == 0 {
+        if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count) }.is_err()
+            || count == 0
+        {
             continue;
         }
-        let mut mons: Vec<PhysicalMonitor> = (0..count)
-            .map(|_| PhysicalMonitor {
-                h_physical_monitor: null_mut(),
-                sz_physical_monitor_description: [0u16; 128],
-            })
-            .collect();
-        // SAFETY: mons has space for count PhysicalMonitor entries.
-        if unsafe { GetPhysicalMonitorsFromHMONITOR(hmon, count, mons.as_mut_ptr()) } == 0 {
+        let mut mons = vec![PHYSICAL_MONITOR::default(); count as usize];
+        // SAFETY: mons has space for count PHYSICAL_MONITOR entries.
+        if unsafe { GetPhysicalMonitorsFromHMONITOR(hmon, &mut mons) }.is_err() {
             continue;
         }
         let mut found = None;
@@ -215,8 +161,10 @@ fn get_ddcci_brightness() -> Option<u8> {
             let mut min_b: u32 = 0;
             let mut cur_b: u32 = 0;
             let mut max_b: u32 = 0;
-            // SAFETY: m.h_physical_monitor is owned by mons until DestroyPhysicalMonitors below.
-            if unsafe { GetMonitorBrightness(m.h_physical_monitor, &mut min_b, &mut cur_b, &mut max_b) } != 0
+            // SAFETY: m.hPhysicalMonitor is owned by mons until DestroyPhysicalMonitors below.
+            if unsafe {
+                GetMonitorBrightness(m.hPhysicalMonitor, &mut min_b, &mut cur_b, &mut max_b)
+            } != 0
                 && max_b > min_b
             {
                 let pct = (((cur_b.saturating_sub(min_b)) as f32 / (max_b - min_b) as f32) * 100.0)
@@ -228,7 +176,7 @@ fn get_ddcci_brightness() -> Option<u8> {
         }
         // SAFETY: balances GetPhysicalMonitorsFromHMONITOR above.
         unsafe {
-            DestroyPhysicalMonitors(count, mons.as_ptr());
+            let _ = DestroyPhysicalMonitors(&mons);
         }
         if found.is_some() {
             return found;
@@ -243,37 +191,39 @@ fn set_ddcci_brightness(percent: u8) -> bool {
     for hmon in enum_hmonitors() {
         let mut count: u32 = 0;
         // SAFETY: count is a valid stack output parameter.
-        if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count) } == 0 || count == 0 {
+        if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count) }.is_err()
+            || count == 0
+        {
             continue;
         }
-        let mut mons: Vec<PhysicalMonitor> = (0..count)
-            .map(|_| PhysicalMonitor {
-                h_physical_monitor: null_mut(),
-                sz_physical_monitor_description: [0u16; 128],
-            })
-            .collect();
-        // SAFETY: mons has space for count PhysicalMonitor entries.
-        if unsafe { GetPhysicalMonitorsFromHMONITOR(hmon, count, mons.as_mut_ptr()) } == 0 {
+        let mut mons = vec![PHYSICAL_MONITOR::default(); count as usize];
+        // SAFETY: mons has space for count PHYSICAL_MONITOR entries.
+        if unsafe { GetPhysicalMonitorsFromHMONITOR(hmon, &mut mons) }.is_err() {
             continue;
         }
         for m in &mons {
             let mut min_b: u32 = 0;
             let mut cur_b: u32 = 0;
             let mut max_b: u32 = 0;
-            // SAFETY: m.h_physical_monitor is owned by mons until DestroyPhysicalMonitors below.
-            if unsafe { GetMonitorBrightness(m.h_physical_monitor, &mut min_b, &mut cur_b, &mut max_b) } != 0
+            // SAFETY: m.hPhysicalMonitor is owned by mons until DestroyPhysicalMonitors below.
+            if unsafe {
+                GetMonitorBrightness(m.hPhysicalMonitor, &mut min_b, &mut cur_b, &mut max_b)
+            } != 0
                 && max_b > min_b
             {
-                let target = min_b + (((max_b - min_b) as f32 * (p as f32 / 100.0)).round() as u32);
+                let target =
+                    min_b + (((max_b - min_b) as f32 * (p as f32 / 100.0)).round() as u32);
                 // SAFETY: target is clamped within [min_b, max_b].
-                if unsafe { SetMonitorBrightness(m.h_physical_monitor, target.clamp(min_b, max_b)) } != 0 {
+                if unsafe { SetMonitorBrightness(m.hPhysicalMonitor, target.clamp(min_b, max_b)) }
+                    != 0
+                {
                     updated = true;
                 }
             }
         }
         // SAFETY: balances GetPhysicalMonitorsFromHMONITOR above.
         unsafe {
-            DestroyPhysicalMonitors(count, mons.as_ptr());
+            let _ = DestroyPhysicalMonitors(&mons);
         }
     }
     updated
@@ -374,9 +324,9 @@ pub fn apply_display_for_state(
     }
     let t0 = Instant::now();
     let now_s = solar::now_seconds_of_day();
-    let (nl_on, kelvin, brightness, next_ms) = resolve_display_target(cfg, mode, now_s);
+    let (nl_on, kelvin, br_on, brightness, next_ms) = resolve_display_target(cfg, mode, now_s);
     let nl_changed = apply_night_light(nl_on, kelvin, force);
-    let br_changed = if cfg.switch_brightness {
+    let br_changed = if br_on {
         apply_brightness_all(brightness, force)
     } else {
         false

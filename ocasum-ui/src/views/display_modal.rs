@@ -33,7 +33,7 @@ impl OcasumApp {
             &self.cfg.light_wallpaper_slot
         };
         let br_supported = self.daemon_status.brightness_supported;
-        let br_active = br_supported && self.cfg.switch_brightness;
+        let br_active = br_supported && step.brightness_on;
         let kelvin = step.kelvin.clamp(1200, 6500);
         let nl_on = step.night_light_on;
         let brightness = step.brightness.min(100);
@@ -55,7 +55,7 @@ impl OcasumApp {
         } else {
             self.tr("pers.display.nl_off")
         };
-        let br_badge = if self.cfg.switch_brightness {
+        let br_badge = if step.brightness_on {
             format!("{brightness}%")
         } else {
             self.tr("pers.display.nl_off")
@@ -70,7 +70,7 @@ impl OcasumApp {
                 .relative()
                 .w(px(360.0))
                 .max_w_full()
-                .h(px(148.0))
+                .aspect_ratio(16.0 / 9.0)
                 .rounded_md()
                 .overflow_hidden()
                 .border_1()
@@ -139,7 +139,7 @@ impl OcasumApp {
                                     .child(
                                         Icon::new(IconName::Sun)
                                             .size(px(sizes::ICON_XS))
-                                            .text_color(rgb(if self.cfg.switch_brightness {
+                                            .text_color(rgb(if step.brightness_on {
                                                 0xFDE047
                                             } else {
                                                 0xD4D4D8
@@ -193,12 +193,13 @@ impl OcasumApp {
         let mut preview_cfg = self.cfg.clone();
         preview_cfg.display_advanced_enabled = true;
         let secs = (hour.min(23) as u32) * 3600 + (minute.min(59) as u32) * 60;
-        let (nl_on, kelvin, br, _) = resolve_display_target(&preview_cfg, self.mode, secs);
+        let (nl_on, kelvin, br_on, br, _) = resolve_display_target(&preview_cfg, self.mode, secs);
         self.cfg.display_steps.push(DisplayStep {
             hour: hour.min(23),
             minute: minute.min(59),
             night_light_on: nl_on,
             kelvin,
+            brightness_on: br_on,
             brightness: br,
         });
         self.selected_display_step = Some(self.cfg.display_steps.len() - 1);
@@ -270,12 +271,12 @@ impl OcasumApp {
     ) -> impl IntoElement {
         let mut preview_cfg = self.cfg.clone();
         preview_cfg.display_advanced_enabled = true;
-        let show_br = self.daemon_status.brightness_supported && self.cfg.switch_brightness;
+        let show_br = self.daemon_status.brightness_supported;
 
         let segments: Vec<_> = (0..48u32)
             .map(|slot| {
                 let secs = slot * 1800 + 900;
-                let (nl_on, kelvin, br, _) =
+                let (nl_on, kelvin, br_on, br, _) =
                     resolve_display_target(&preview_cfg, ThemeMode::Dark, secs);
                 let bg_u32 = if preview_cfg.display_steps.is_empty() {
                     pal.surface_alt
@@ -284,7 +285,7 @@ impl OcasumApp {
                 } else {
                     0xD4E4FF
                 };
-                let dim_alpha = if show_br && !preview_cfg.display_steps.is_empty() {
+                let dim_alpha = if show_br && br_on && !preview_cfg.display_steps.is_empty() {
                     (((100u8.saturating_sub(br)) as f32 / 100.0) * 150.0)
                         .round()
                         .clamp(0.0, 165.0) as u32
@@ -520,7 +521,7 @@ impl OcasumApp {
         let br_supported = self.daemon_status.brightness_supported;
         let nl_on = step.night_light_on;
         let k_dim = if nl_on { 1.0 } else { layout::DIMMED_OPACITY };
-        let b_dim = if self.cfg.switch_brightness {
+        let b_dim = if step.brightness_on {
             1.0
         } else {
             layout::DIMMED_OPACITY
@@ -719,11 +720,15 @@ impl OcasumApp {
                                         )
                                         .child(
                                             Switch::new("sw-pin-br")
-                                                .checked(self.cfg.switch_brightness)
-                                                .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                                    this.cfg.switch_brightness = *v;
-                                                    this.persist_and_sync();
-                                                    cx.notify();
+                                                .checked(step.brightness_on)
+                                                .on_click(cx.listener(move |this, v: &bool, _, cx| {
+                                                    if let Some(s) =
+                                                        this.cfg.display_steps.get_mut(orig_idx)
+                                                    {
+                                                        s.brightness_on = *v;
+                                                        this.persist_and_sync();
+                                                        cx.notify();
+                                                    }
                                                 })),
                                         ),
                                 )
@@ -736,7 +741,7 @@ impl OcasumApp {
                                         .child(
                                             Slider::new(&self.display_sliders.pin_br)
                                                 .horizontal()
-                                                .disabled(!self.cfg.switch_brightness),
+                                                .disabled(!step.brightness_on),
                                         ),
                                 ),
                         )
@@ -744,17 +749,11 @@ impl OcasumApp {
             )
     }
 
-    pub(crate) fn render_display_advanced_modal(
+    pub(crate) fn render_display_advanced_inline(
         &self,
         pal: &UiPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let adv_enabled = self.cfg.display_advanced_enabled;
-        let content_dim = if adv_enabled {
-            1.0
-        } else {
-            layout::DIMMED_OPACITY
-        };
         let selected_idx = self
             .selected_display_step
             .filter(|i| *i < self.cfg.display_steps.len())
@@ -762,280 +761,92 @@ impl OcasumApp {
         let selected_step = selected_idx.and_then(|i| self.cfg.display_steps.get(i));
 
         div()
-            .id("display-adv-overlay")
-            .absolute()
-            .inset_0()
-            .occlude()
             .flex()
-            .items_center()
-            .justify_center()
-            .p(px(spacing::XXXL))
+            .flex_col()
+            .gap(px(spacing::LG))
+            .w_full()
+            .min_w_0()
+            .when_some(selected_step, |d, step| {
+                d.child(self.render_selected_pin_preview(step, pal))
+            })
+            .child(self.render_pin_timeline(selected_idx, pal, cx))
+            .when_some(selected_idx.zip(selected_step), |d, (orig_idx, step)| {
+                d.child(self.render_selected_pin_editor(orig_idx, step, pal, cx))
+            })
+            .when(selected_step.is_none(), |d| {
+                d.child(
+                    div()
+                        .p(px(spacing::LG))
+                        .rounded_md()
+                        .bg(rgb(pal.surface_alt))
+                        .text_xs()
+                        .text_color(rgb(pal.muted))
+                        .child(self.tr("pers.display.steps_empty")),
+                )
+            })
             .child(
                 div()
-                    .id("display-adv-backdrop")
-                    .absolute()
-                    .inset_0()
-                    .bg(rgba(0x0000_00A8))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.dragging_pin_idx = None;
-                            this.show_display_advanced_modal = false;
-                            cx.notify();
-                        }),
-                    ),
-            )
-            .child(
-                div()
-                    .id("display-adv-dialog")
-                    .relative()
-                    .occlude()
-                    .w(px(680.0))
-                    .max_w_full()
-                    .h(px(600.0))
-                    .max_h(gpui::relative(0.92))
-                    .rounded_xl()
-                    .overflow_hidden()
-                    .bg(rgb(pal.card_bg))
-                    .border_1()
-                    .border_color(rgb(pal.border))
-                    .shadow_lg()
                     .flex()
                     .flex_col()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_mouse_up(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
+                    .gap(px(spacing::SM))
+                    .pt(px(spacing::MD))
+                    .border_t_1()
+                    .border_color(rgb(pal.border))
                     .child(
                         div()
-                            .flex_shrink_0()
-                            .px(px(22.0))
-                            .pt(px(18.0))
-                            .pb(px(12.0))
-                            .border_b_1()
-                            .border_color(rgb(pal.border))
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(spacing::MD))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(spacing::MD))
-                                    .child(
-                                        Icon::new(IconName::SlidersHorizontal)
-                                            .size(px(sizes::ICON_LG))
-                                            .text_color(rgb(pal.accent)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_base()
-                                            .text_color(rgb(pal.text))
-                                            .child(self.tr("pers.display.adv_title")),
-                                    ),
-                            )
-                            .child(
-                                Button::new("display-adv-x")
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(Icon::new(IconName::X))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.dragging_pin_idx = None;
-                                        this.show_display_advanced_modal = false;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("display-adv-scroll")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .px(px(22.0))
-                            .py(px(16.0))
-                            .flex()
-                            .flex_col()
                             .gap(px(spacing::LG))
                             .child(
                                 div()
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(spacing::LG))
-                                    .p(px(spacing::LG))
-                                    .rounded_md()
-                                    .bg(rgb(pal.surface_alt))
-                                    .border_1()
-                                    .border_color(rgb(pal.border))
+                                    .flex_col()
+                                    .gap(px(spacing::XXS))
                                     .child(
                                         div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(spacing::XXS))
-                                            .min_w_0()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(rgb(pal.text))
-                                                    .child(self.tr("pers.display.adv_enable_title")),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(rgb(pal.muted))
-                                                    .child(self.tr("pers.display.adv_enable_desc")),
-                                            ),
+                                            .text_sm()
+                                            .text_color(rgb(pal.text))
+                                            .child(self.tr("pers.display.smooth_title")),
                                     )
                                     .child(
-                                        Switch::new("sw-display-adv")
-                                            .checked(adv_enabled)
-                                            .on_click(cx.listener(|this, v: &bool, window, cx| {
-                                                this.cfg.display_advanced_enabled = *v;
-                                                if *v && this.cfg.display_steps.is_empty() {
-                                                    this.cfg.display_steps =
-                                                        default_display_steps();
-                                                    this.selected_display_step = Some(0);
-                                                }
-                                                this.sync_pin_controls(window, cx);
-                                                this.persist_and_sync();
-                                                cx.notify();
-                                            })),
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(pal.muted))
+                                            .child(self.tr("pers.display.smooth_desc")),
                                     ),
                             )
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(spacing::LG))
-                                    .opacity(content_dim)
-                                    .when_some(selected_step, |d, step| {
-                                        d.child(self.render_selected_pin_preview(step, pal))
-                                    })
-                                    .child(self.render_pin_timeline(selected_idx, pal, cx))
-                                    .when_some(
-                                        selected_idx.zip(selected_step),
-                                        |d, (orig_idx, step)| {
-                                            d.child(
-                                                self.render_selected_pin_editor(
-                                                    orig_idx, step, pal, cx,
-                                                ),
-                                            )
-                                        },
-                                    )
-                                    .when(selected_step.is_none(), |d| {
-                                        d.child(
-                                            div()
-                                                .p(px(spacing::LG))
-                                                .rounded_md()
-                                                .bg(rgb(pal.surface_alt))
-                                                .text_xs()
-                                                .text_color(rgb(pal.muted))
-                                                .child(self.tr("pers.display.steps_empty")),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(spacing::SM))
-                                            .pt(px(spacing::MD))
-                                            .border_t_1()
-                                            .border_color(rgb(pal.border))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .gap(px(spacing::LG))
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .flex_col()
-                                                            .gap(px(spacing::XXS))
-                                                            .child(
-                                                                div()
-                                                                    .text_sm()
-                                                                    .text_color(rgb(pal.text))
-                                                                    .child(self.tr(
-                                                                        "pers.display.smooth_title",
-                                                                    )),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .text_color(rgb(pal.muted))
-                                                                    .child(self.tr(
-                                                                        "pers.display.smooth_desc",
-                                                                    )),
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        Switch::new("sw-display-smooth")
-                                                            .checked(
-                                                                self.cfg.display_smooth_transition,
-                                                            )
-                                                            .on_click(cx.listener(
-                                                                |this, v: &bool, _, cx| {
-                                                                    this.cfg
-                                                                        .display_smooth_transition =
-                                                                        *v;
-                                                                    this.persist_and_sync();
-                                                                    cx.notify();
-                                                                },
-                                                            )),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(spacing::MD))
-                                                    .p(px(spacing::MD))
-                                                    .rounded_md()
-                                                    .bg(rgba(0xF59E_0B18))
-                                                    .border_1()
-                                                    .border_color(rgb(pal.warn))
-                                                    .child(
-                                                        Icon::new(IconName::TriangleAlert)
-                                                            .size(px(sizes::ICON_BASE))
-                                                            .text_color(rgb(pal.warn))
-                                                            .flex_shrink_0(),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(rgb(pal.text))
-                                                            .child(self.tr(
-                                                                "pers.display.smooth_warning",
-                                                            )),
-                                                    ),
-                                            ),
-                                    ),
+                                Switch::new("sw-display-smooth")
+                                    .checked(self.cfg.display_smooth_transition)
+                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                        this.cfg.display_smooth_transition = *v;
+                                        this.persist_and_sync();
+                                        cx.notify();
+                                    })),
                             ),
                     )
                     .child(
                         div()
-                            .flex_shrink_0()
-                            .px(px(22.0))
-                            .py(px(12.0))
-                            .border_t_1()
-                            .border_color(rgb(pal.border))
                             .flex()
-                            .justify_end()
+                            .items_center()
+                            .gap(px(spacing::MD))
+                            .p(px(spacing::MD))
+                            .rounded_md()
+                            .bg(rgba(0xF59E_0B18))
+                            .border_1()
+                            .border_color(rgb(pal.warn))
                             .child(
-                                Button::new("display-adv-done")
-                                    .small()
-                                    .primary()
-                                    .label(self.tr("pers.display.done"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.dragging_pin_idx = None;
-                                        this.show_display_advanced_modal = false;
-                                        cx.notify();
-                                    })),
+                                Icon::new(IconName::TriangleAlert)
+                                    .size(px(sizes::ICON_BASE))
+                                    .text_color(rgb(pal.warn))
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(pal.text))
+                                    .child(self.tr("pers.display.smooth_warning")),
                             ),
                     ),
             )

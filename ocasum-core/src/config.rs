@@ -320,6 +320,10 @@ fn default_dark_nl_on() -> bool {
     true
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_light_brightness() -> u8 {
     85
 }
@@ -335,6 +339,8 @@ pub struct DisplayStep {
     pub minute: u8,
     pub night_light_on: bool,
     pub kelvin: u16,
+    #[serde(default = "default_true")]
+    pub brightness_on: bool,
     pub brightness: u8,
 }
 
@@ -345,6 +351,7 @@ impl Default for DisplayStep {
             minute: 0,
             night_light_on: true,
             kelvin: 3400,
+            brightness_on: true,
             brightness: 50,
         }
     }
@@ -357,6 +364,7 @@ pub fn default_display_steps() -> Vec<DisplayStep> {
             minute: 0,
             night_light_on: false,
             kelvin: 6500,
+            brightness_on: true,
             brightness: 85,
         },
         DisplayStep {
@@ -364,6 +372,7 @@ pub fn default_display_steps() -> Vec<DisplayStep> {
             minute: 0,
             night_light_on: true,
             kelvin: 4200,
+            brightness_on: true,
             brightness: 60,
         },
         DisplayStep {
@@ -371,6 +380,7 @@ pub fn default_display_steps() -> Vec<DisplayStep> {
             minute: 30,
             night_light_on: true,
             kelvin: 2400,
+            brightness_on: true,
             brightness: 35,
         },
     ]
@@ -413,18 +423,20 @@ pub fn resolve_display_target(
     cfg: &Config,
     mode: ThemeMode,
     now_secs_of_day: u32,
-) -> (bool, u16, u8, Option<u32>) {
+) -> (bool, u16, bool, u8, Option<u32>) {
     if !cfg.display_advanced_enabled || cfg.display_steps.is_empty() {
         return match mode {
             ThemeMode::Light => (
                 cfg.light_night_light_on,
                 cfg.light_night_light_kelvin.clamp(1200, 6500),
+                cfg.light_brightness_on,
                 cfg.light_brightness.min(100),
                 None,
             ),
             ThemeMode::Dark => (
                 cfg.dark_night_light_on,
                 cfg.dark_night_light_kelvin.clamp(1200, 6500),
+                cfg.dark_brightness_on,
                 cfg.dark_brightness.min(100),
                 None,
             ),
@@ -460,6 +472,7 @@ pub fn resolve_display_target(
         return (
             cur.night_light_on,
             cur.kelvin.clamp(1200, 6500),
+            cur.brightness_on,
             cur.brightness.min(100),
             Some(ms),
         );
@@ -490,11 +503,12 @@ pub fn resolve_display_target(
     };
     let interp_k = (k0 + (k1 - k0) * frac).round().clamp(1200.0, 6500.0) as u16;
     let interp_on = cur.night_light_on || next.night_light_on && interp_k < 6450;
+    let interp_br_on = cur.brightness_on || next.brightness_on;
     let b0 = cur.brightness.min(100) as f32;
     let b1 = next.brightness.min(100) as f32;
     let interp_b = (b0 + (b1 - b0) * frac).round().clamp(0.0, 100.0) as u8;
     let tick_ms = 60_000u32.min(secs_to_next.saturating_mul(1000).max(1000));
-    (interp_on, interp_k, interp_b, Some(tick_ms))
+    (interp_on, interp_k, interp_br_on, interp_b, Some(tick_ms))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -635,7 +649,9 @@ pub struct Config {
     #[serde(default = "default_dark_kelvin")]
     pub dark_night_light_kelvin: u16,
     #[serde(default)]
-    pub switch_brightness: bool,
+    pub light_brightness_on: bool,
+    #[serde(default)]
+    pub dark_brightness_on: bool,
     #[serde(default = "default_light_brightness")]
     pub light_brightness: u8,
     #[serde(default = "default_dark_brightness")]
@@ -742,7 +758,8 @@ impl Default for Config {
             light_night_light_kelvin: default_light_kelvin(),
             dark_night_light_on: default_dark_nl_on(),
             dark_night_light_kelvin: default_dark_kelvin(),
-            switch_brightness: false,
+            light_brightness_on: false,
+            dark_brightness_on: false,
             light_brightness: default_light_brightness(),
             dark_brightness: default_dark_brightness(),
             display_advanced_enabled: false,

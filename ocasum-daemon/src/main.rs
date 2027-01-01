@@ -25,7 +25,7 @@ use ocasum_core::config::{
 use ocasum_core::logger::{self, LogSettings};
 use ocasum_core::solar;
 use ocasum_core::telemetry;
-use ocasum_core::win32::{has_hkcu_run_entry, sync_daemon_autostart, sync_watchdog_task, to_wide};
+use ocasum_core::win32::{has_hkcu_run_entry, sync_daemon_autostart, to_wide};
 use serde::Serialize;
 use std::cell::RefCell;
 use std::env;
@@ -38,11 +38,17 @@ use tauri_winrt_notification::{Duration as ToastDuration, Toast};
 use tracing_subscriber::filter::LevelFilter;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Power::{
+    HPOWERNOTIFY, RegisterPowerSettingNotification, UnregisterPowerSettingNotification,
+};
+use windows_sys::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW,
-    GetWindowThreadProcessId, KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetTimer, TranslateMessage, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
-    WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DispatchMessageW, FindWindowW,
+    GetMessageW, GetWindowThreadProcessId, KillTimer, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SetTimer, TranslateMessage, WM_COMMAND, WM_DESTROY,
+    WM_HOTKEY, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 
 const TIMER_SCHEDULE_ID: usize = 1;
@@ -56,8 +62,6 @@ const DEFAULT_MEM_VERBOSE_SECS: u64 = 60;
 const WM_TIMECHANGE: u32 = 0x001E;
 const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
 const WTS_SESSION_UNLOCK: usize = 0x8;
-const NOTIFY_FOR_THIS_SESSION: u32 = 0;
-const DEVICE_NOTIFY_WINDOW_HANDLE: u32 = 0;
 const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
@@ -65,43 +69,55 @@ const PBT_APMPOWERSTATUSCHANGE: usize = 0x000A;
 const PBT_POWERSETTINGCHANGE: usize = 0x8013;
 const ALS_DEBOUNCE_SAMPLES: u8 = 2;
 
-#[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct WinGuid {
-    data1: u32,
-    data2: u16,
-    data3: u16,
-    data4: [u8; 8],
-}
-
-const GUID_CONSOLE_DISPLAY_STATE: WinGuid = WinGuid {
+const GUID_CONSOLE_DISPLAY_STATE: windows_sys::core::GUID = windows_sys::core::GUID {
     data1: 0x6FE6_9556,
     data2: 0x704A,
     data3: 0x47A0,
     data4: [0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47],
 };
 
+fn guid_eq(a: &windows_sys::core::GUID, b: &windows_sys::core::GUID) -> bool {
+    a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+}
+
 #[repr(C)]
 struct PowerBroadcastSetting {
-    power_setting: WinGuid,
+    power_setting: windows_sys::core::GUID,
     data_length: u32,
     data: [u8; 1],
 }
 
 unsafe extern "system" {
     fn AttachConsole(dw_process_id: u32) -> i32;
-    fn RegisterPowerSettingNotification(
-        h_recipient: HWND,
-        power_setting_guid: *const WinGuid,
-        flags: u32,
-    ) -> *mut std::ffi::c_void;
-    fn UnregisterPowerSettingNotification(handle: *mut std::ffi::c_void) -> i32;
 }
 
-#[link(name = "wtsapi32")]
-unsafe extern "system" {
-    fn WTSRegisterSessionNotification(hwnd: HWND, dw_flags: u32) -> i32;
-    fn WTSUnRegisterSessionNotification(hwnd: HWND) -> i32;
+fn delete_legacy_watchdog_tasks_com() {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::System::TaskScheduler::{ITaskService, TaskScheduler};
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::core::BSTR;
+
+    let _com = wallpaper::ComApartmentGuard::enter();
+    // SAFETY: TaskScheduler is a standard in-proc Windows COM class initialized on this apartment.
+    let service: ITaskService = match unsafe {
+        CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
+    } {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let empty = VARIANT::default();
+    // SAFETY: empty VARIANT connects to the local Task Scheduler service as current user.
+    if unsafe { service.Connect(&empty, &empty, &empty, &empty) }.is_err() {
+        return;
+    }
+    // SAFETY: deletes legacy watchdog task names if present; ignores not-found errors.
+    if let Ok(root) = unsafe { service.GetFolder(&BSTR::from("\\")) } {
+        let _ = unsafe { root.DeleteTask(&BSTR::from("OcasumDaemon"), 0) };
+    }
+    // SAFETY: removes legacy \Ocasum\OcasumDaemon task if present.
+    if let Ok(folder) = unsafe { service.GetFolder(&BSTR::from("\\Ocasum")) } {
+        let _ = unsafe { folder.DeleteTask(&BSTR::from("OcasumDaemon"), 0) };
+    }
 }
 
 struct DaemonState {
@@ -207,7 +223,7 @@ fn disable_all_active_schedules_and_tasks(
     }
     tray::remove_tray(hwnd, &mut state.tray_visible);
     thread::spawn(|| {
-        sync_watchdog_task(false);
+        delete_legacy_watchdog_tasks_com();
     });
     tracing::info!(
         paused = state.cfg.paused,
@@ -336,7 +352,7 @@ fn save_notify_state(target: Option<ThemeMode>, due_epoch: u64) {
 
 fn unregister_system_notifications(hwnd: HWND, state: &mut DaemonState) {
     if state.power_notify_handle != 0 {
-        let h = state.power_notify_handle as *mut std::ffi::c_void;
+        let h = state.power_notify_handle as HPOWERNOTIFY;
         state.power_notify_handle = 0;
         // SAFETY: handle was returned by RegisterPowerSettingNotification and cleared once.
         unsafe {
@@ -808,6 +824,7 @@ unsafe extern "system" fn wnd_proc(
         if msg == state.msg_quit {
             tracing::info!("daemon exiting");
             record_telemetry_sample(state, "shutdown");
+            theme::shutdown_grayscale_filter();
             disable_all_active_schedules_and_tasks(hwnd, state, false);
             unsafe {
                 KillTimer(hwnd, TIMER_TELEMETRY_ID);
@@ -934,7 +951,7 @@ unsafe extern "system" fn wnd_proc(
             WM_POWERBROADCAST if wparam == PBT_POWERSETTINGCHANGE && lparam != 0 => {
                 // SAFETY: lparam points to a PowerBroadcastSetting valid for the duration of WM_POWERBROADCAST.
                 let setting = unsafe { &*(lparam as *const PowerBroadcastSetting) };
-                if setting.power_setting == GUID_CONSOLE_DISPLAY_STATE
+                if guid_eq(&setting.power_setting, &GUID_CONSOLE_DISPLAY_STATE)
                     && setting.data_length >= 1
                     && setting.data[0] != 0
                 {
@@ -991,6 +1008,7 @@ unsafe extern "system" fn wnd_proc(
                     tray::MENU_QUIT => {
                         tracing::info!("daemon exiting from tray");
                         record_telemetry_sample(state, "tray_quit");
+                        theme::shutdown_grayscale_filter();
                         tray::close_open_ui();
                         disable_all_active_schedules_and_tasks(hwnd, state, false);
                         unsafe {
@@ -1007,6 +1025,7 @@ unsafe extern "system" fn wnd_proc(
                 true
             }
             WM_DESTROY => {
+                theme::shutdown_grayscale_filter();
                 disable_all_active_schedules_and_tasks(hwnd, state, false);
                 unsafe {
                     KillTimer(hwnd, TIMER_TELEMETRY_ID);
@@ -1249,7 +1268,7 @@ fn handle_cli_actions(cli: &DaemonCli) -> bool {
         cfg.paused = true;
         let _ = save_config(&cfg);
         let _ = sync_daemon_autostart(false, None);
-        sync_watchdog_task(false);
+        delete_legacy_watchdog_tasks_com();
         if !hwnd.is_null() {
             let m = unsafe { RegisterWindowMessageW(to_wide("OCASUM_RELOAD_CONFIG").as_ptr()) };
             unsafe { PostMessageW(hwnd, m, 0, 0) };
@@ -1288,7 +1307,7 @@ fn handle_cli_actions(cli: &DaemonCli) -> bool {
             let m = unsafe { RegisterWindowMessageW(to_wide("OCASUM_QUIT").as_ptr()) };
             unsafe { PostMessageW(hwnd, m, 0, 0) };
         }
-        sync_watchdog_task(false);
+        delete_legacy_watchdog_tasks_com();
         return true;
     }
     false
@@ -1333,11 +1352,11 @@ fn run_daemon(cli: DaemonCli, started_at: Instant) -> Result<()> {
 
     if cfg.paused {
         let _ = sync_daemon_autostart(false, None);
-        sync_watchdog_task(false);
+        delete_legacy_watchdog_tasks_com();
         conditions::ensure_gpu_sampler(false, cfg.gpu_sample_secs);
     } else {
         let _ = sync_daemon_autostart(cfg.autostart, None);
-        sync_watchdog_task(false);
+        delete_legacy_watchdog_tasks_com();
         conditions::ensure_gpu_sampler(
             cfg.skip_on_games && cfg.gpu_gaming_enabled,
             cfg.gpu_sample_secs,

@@ -30,8 +30,6 @@ pub mod colors {
     pub const MOCKUP_LINE_LIGHT: u32 = 0xCBD5E1;
     pub const MOCKUP_LINE_DARK: u32 = 0x334155;
 
-    pub const CURSOR_BG_LIGHT: (u8, u8, u8, u8) = (0xF3, 0xF2, 0xEE, 0xFF);
-    pub const CURSOR_BG_DARK: (u8, u8, u8, u8) = (0x16, 0x18, 0x1E, 0xFF);
     pub const CURSOR_BG_LIGHT_HEX: u32 = 0xF3F2EE;
     pub const CURSOR_BG_DARK_HEX: u32 = 0x16181E;
 
@@ -68,8 +66,6 @@ pub mod layout {
     pub const CONTENT_BOTTOM_PAD: f32 = 48.0;
     pub const DROPDOWN_MAX_WIDTH: f32 = 340.0;
     pub const DROPDOWN_MAX_HEIGHT: f32 = 280.0;
-    pub const WALLPAPER_PREVIEW_HEIGHT: f32 = 148.0;
-    pub const CURSOR_PREVIEW_HEIGHT: f32 = 78.0;
     pub const CURSOR_STRIP_HEIGHT: f32 = 68.0;
     pub const MOCKUP_WIDTH: f32 = 76.0;
     pub const MOCKUP_HEIGHT: f32 = 52.0;

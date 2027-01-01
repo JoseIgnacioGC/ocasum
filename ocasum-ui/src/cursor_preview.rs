@@ -1,4 +1,3 @@
-use crate::tokens::colors;
 use ocasum_core::config::app_data_dir;
 use ocasum_core::win32::{query_cursor_scheme_paths, to_wide};
 use std::collections::hash_map::DefaultHasher;
@@ -348,15 +347,11 @@ pub fn cursor_strip_preview(scheme_name: &str, light: bool) -> Option<PathBuf> {
     if chosen.is_empty() {
         return None;
     }
+    let _ = light;
     let fp = scheme_fingerprint(&all);
-    let (tag, bg) = if light {
-        ("strip_l", Some(colors::CURSOR_BG_LIGHT))
-    } else {
-        ("strip_d", Some(colors::CURSOR_BG_DARK))
-    };
     ensure_rendered(
         scheme_name,
-        tag,
+        "strip_alpha",
         &chosen,
         PreviewLayout {
             width: 260,
@@ -364,7 +359,7 @@ pub fn cursor_strip_preview(scheme_name: &str, light: bool) -> Option<PathBuf> {
             draw_size: 36,
             gap: 22,
         },
-        bg,
+        None,
         &fp,
     )
 }
