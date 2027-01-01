@@ -7,11 +7,12 @@ use crate::palettes::{UiPalette, sync_gpui_component_theme};
 use crate::tokens::{layout, radii, sizes, spacing};
 use crate::updater::{UpdateCheckOutcome, UpdateEvent, UpdateStatus};
 use gpui::{
-    App, Context, Entity, Focusable, MouseDownEvent, MouseMoveEvent, SharedString, Subscription,
-    Window, div, prelude::*, px, rgb,
+    App, Bounds, Context, Entity, Focusable, MouseDownEvent, MouseMoveEvent, Pixels, SharedString,
+    Subscription, Window, div, prelude::*, px, rgb,
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::slider::{SliderEvent, SliderState};
 use gpui_kit_assets::IconName;
 use ocasum_core::adm_import::{
     AdmDetection, AdmImportSelection, AdmImportSummary, detect_adm_installation,
@@ -24,6 +25,7 @@ use ocasum_core::config::{
 use ocasum_core::win32::{list_cursor_schemes, sync_daemon_autostart, system_uses_24h_time};
 use ocasum_core::{logger, telemetry};
 use rfd::FileDialog;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -430,7 +432,18 @@ pub struct NumericInputs {
     pub sunset_offset_min: Entity<InputState>,
     pub latitude: Entity<InputState>,
     pub longitude: Entity<InputState>,
+    pub pin_hour: Entity<InputState>,
+    pub pin_minute: Entity<InputState>,
     pub script_timeouts: Vec<Entity<InputState>>,
+}
+
+pub struct DisplaySliders {
+    pub temp_light: Entity<SliderState>,
+    pub temp_dark: Entity<SliderState>,
+    pub br_light: Entity<SliderState>,
+    pub br_dark: Entity<SliderState>,
+    pub pin_temp: Entity<SliderState>,
+    pub pin_br: Entity<SliderState>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -452,6 +465,8 @@ pub enum EditField {
     SunsetOffset,
     Latitude,
     Longitude,
+    PinHour,
+    PinMinute,
     ScriptTimeout(usize),
 }
 
@@ -504,6 +519,9 @@ pub struct OcasumApp {
     pub(crate) show_uninstall_modal: bool,
     pub(crate) show_adm_import_modal: bool,
     pub(crate) show_display_advanced_modal: bool,
+    pub(crate) selected_display_step: Option<usize>,
+    pub(crate) dragging_pin_idx: Option<usize>,
+    pub(crate) timeline_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(crate) use_24h_time: bool,
     pub(crate) last_config_mtime: Option<SystemTime>,
     pub(crate) pending_input_sync: bool,
@@ -511,7 +529,9 @@ pub struct OcasumApp {
     pub(crate) update_rx: Option<Receiver<UpdateEvent>>,
     pub(crate) editing_field: Option<EditField>,
     pub(crate) inputs: NumericInputs,
+    pub(crate) display_sliders: DisplaySliders,
     _input_subs: Vec<Subscription>,
+    _slider_subs: Vec<Subscription>,
     _script_subs: Vec<Subscription>,
     pub(crate) accent_wheel_light: Entity<ColorWheelView>,
     pub(crate) accent_wheel_dark: Entity<ColorWheelView>,
@@ -549,6 +569,22 @@ fn make_int_input(
         InputState::new(window, cx)
             .default_value(initial)
             .validate(|s, _| is_valid_int(s))
+    })
+}
+
+fn make_slider(
+    min: f32,
+    max: f32,
+    step: f32,
+    value: f32,
+    cx: &mut Context<OcasumApp>,
+) -> Entity<SliderState> {
+    cx.new(|_| {
+        SliderState::new()
+            .min(min)
+            .max(max)
+            .step(step)
+            .default_value(value.clamp(min, max))
     })
 }
 
@@ -772,6 +808,17 @@ impl OcasumApp {
             cursor_strip_cache.insert((cfg.dark_cursor_scheme.clone(), false), p);
         }
 
+        let init_pin_idx = if cfg.display_steps.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
+        let init_pin = init_pin_idx.and_then(|i| cfg.display_steps.get(i));
+        let init_pin_h = init_pin.map(|s| s.hour).unwrap_or(21);
+        let init_pin_m = init_pin.map(|s| s.minute).unwrap_or(0);
+        let init_pin_k = init_pin.map(|s| s.kelvin).unwrap_or(3400);
+        let init_pin_b = init_pin.map(|s| s.brightness).unwrap_or(50);
+
         let inputs = NumericInputs {
             light_hour: make_uint_input(format!("{:02}", cfg.light_hour), window, cx),
             light_minute: make_uint_input(format!("{:02}", cfg.light_minute), window, cx),
@@ -794,8 +841,120 @@ impl OcasumApp {
             sunset_offset_min: make_int_input(cfg.sunset_offset_min.to_string(), window, cx),
             latitude: make_float_input(format!("{:.2}", cfg.latitude), window, cx),
             longitude: make_float_input(format!("{:.2}", cfg.longitude), window, cx),
+            pin_hour: make_uint_input(format!("{init_pin_h:02}"), window, cx),
+            pin_minute: make_uint_input(format!("{init_pin_m:02}"), window, cx),
             script_timeouts: Vec::new(),
         };
+
+        let display_sliders = DisplaySliders {
+            temp_light: make_slider(
+                1200.0,
+                6500.0,
+                50.0,
+                cfg.light_night_light_kelvin as f32,
+                cx,
+            ),
+            temp_dark: make_slider(
+                1200.0,
+                6500.0,
+                50.0,
+                cfg.dark_night_light_kelvin as f32,
+                cx,
+            ),
+            br_light: make_slider(0.0, 100.0, 1.0, cfg.light_brightness as f32, cx),
+            br_dark: make_slider(0.0, 100.0, 1.0, cfg.dark_brightness as f32, cx),
+            pin_temp: make_slider(1200.0, 6500.0, 50.0, init_pin_k as f32, cx),
+            pin_br: make_slider(0.0, 100.0, 1.0, init_pin_b as f32, cx),
+        };
+
+        let slider_subs = vec![
+            cx.subscribe(&display_sliders.temp_light, |this, _, event: &SliderEvent, cx| {
+                match event {
+                    SliderEvent::Change(v) => {
+                        this.cfg.light_night_light_kelvin = v.end().round().clamp(1200.0, 6500.0) as u16;
+                        cx.notify();
+                    }
+                    SliderEvent::Release(v) => {
+                        this.cfg.light_night_light_kelvin = v.end().round().clamp(1200.0, 6500.0) as u16;
+                        this.persist_and_sync();
+                        cx.notify();
+                    }
+                }
+            }),
+            cx.subscribe(&display_sliders.temp_dark, |this, _, event: &SliderEvent, cx| {
+                match event {
+                    SliderEvent::Change(v) => {
+                        this.cfg.dark_night_light_kelvin = v.end().round().clamp(1200.0, 6500.0) as u16;
+                        cx.notify();
+                    }
+                    SliderEvent::Release(v) => {
+                        this.cfg.dark_night_light_kelvin = v.end().round().clamp(1200.0, 6500.0) as u16;
+                        this.persist_and_sync();
+                        cx.notify();
+                    }
+                }
+            }),
+            cx.subscribe(&display_sliders.br_light, |this, _, event: &SliderEvent, cx| {
+                match event {
+                    SliderEvent::Change(v) => {
+                        this.cfg.light_brightness = v.end().round().clamp(0.0, 100.0) as u8;
+                        cx.notify();
+                    }
+                    SliderEvent::Release(v) => {
+                        this.cfg.light_brightness = v.end().round().clamp(0.0, 100.0) as u8;
+                        this.persist_and_sync();
+                        cx.notify();
+                    }
+                }
+            }),
+            cx.subscribe(&display_sliders.br_dark, |this, _, event: &SliderEvent, cx| {
+                match event {
+                    SliderEvent::Change(v) => {
+                        this.cfg.dark_brightness = v.end().round().clamp(0.0, 100.0) as u8;
+                        cx.notify();
+                    }
+                    SliderEvent::Release(v) => {
+                        this.cfg.dark_brightness = v.end().round().clamp(0.0, 100.0) as u8;
+                        this.persist_and_sync();
+                        cx.notify();
+                    }
+                }
+            }),
+            cx.subscribe(&display_sliders.pin_temp, |this, _, event: &SliderEvent, cx| {
+                if let Some(idx) = this.selected_display_step
+                    && let Some(step) = this.cfg.display_steps.get_mut(idx)
+                {
+                    match event {
+                        SliderEvent::Change(v) => {
+                            step.kelvin = v.end().round().clamp(1200.0, 6500.0) as u16;
+                            cx.notify();
+                        }
+                        SliderEvent::Release(v) => {
+                            step.kelvin = v.end().round().clamp(1200.0, 6500.0) as u16;
+                            this.persist_and_sync();
+                            cx.notify();
+                        }
+                    }
+                }
+            }),
+            cx.subscribe(&display_sliders.pin_br, |this, _, event: &SliderEvent, cx| {
+                if let Some(idx) = this.selected_display_step
+                    && let Some(step) = this.cfg.display_steps.get_mut(idx)
+                {
+                    match event {
+                        SliderEvent::Change(v) => {
+                            step.brightness = v.end().round().clamp(0.0, 100.0) as u8;
+                            cx.notify();
+                        }
+                        SliderEvent::Release(v) => {
+                            step.brightness = v.end().round().clamp(0.0, 100.0) as u8;
+                            this.persist_and_sync();
+                            cx.notify();
+                        }
+                    }
+                }
+            }),
+        ];
 
         let input_subs = vec![
             bind_u32_field(
@@ -938,6 +1097,98 @@ impl OcasumApp {
                 |c| c.longitude,
                 |c, v| c.longitude = v,
             ),
+            cx.subscribe_in(&inputs.pin_hour, window, |this, state, event, window, cx| {
+                let Some(idx) = this.selected_display_step else {
+                    return;
+                };
+                match event {
+                    InputEvent::Change => {
+                        let txt = state.read(cx).value();
+                        if let Ok(parsed) = txt.trim().parse::<u32>()
+                            && parsed <= 23
+                            && let Some(step) = this.cfg.display_steps.get_mut(idx)
+                            && step.hour != parsed as u8
+                        {
+                            step.hour = parsed as u8;
+                            this.persist_and_sync();
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                        let txt = state.read(cx).value();
+                        let fallback = this
+                            .cfg
+                            .display_steps
+                            .get(idx)
+                            .map(|s| s.hour)
+                            .unwrap_or(0);
+                        let val = txt
+                            .trim()
+                            .parse::<u32>()
+                            .unwrap_or(fallback as u32)
+                            .min(23) as u8;
+                        let formatted = format!("{val:02}");
+                        if txt.as_ref() != formatted {
+                            state.update(cx, |s, cx| s.set_value(formatted, window, cx));
+                        }
+                        if let Some(step) = this.cfg.display_steps.get_mut(idx)
+                            && step.hour != val
+                        {
+                            step.hour = val;
+                            this.persist_and_sync();
+                        }
+                        this.editing_field = None;
+                        cx.notify();
+                    }
+                    InputEvent::Focus => {}
+                }
+            }),
+            cx.subscribe_in(&inputs.pin_minute, window, |this, state, event, window, cx| {
+                let Some(idx) = this.selected_display_step else {
+                    return;
+                };
+                match event {
+                    InputEvent::Change => {
+                        let txt = state.read(cx).value();
+                        if let Ok(parsed) = txt.trim().parse::<u32>()
+                            && parsed <= 59
+                            && let Some(step) = this.cfg.display_steps.get_mut(idx)
+                            && step.minute != parsed as u8
+                        {
+                            step.minute = parsed as u8;
+                            this.persist_and_sync();
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                        let txt = state.read(cx).value();
+                        let fallback = this
+                            .cfg
+                            .display_steps
+                            .get(idx)
+                            .map(|s| s.minute)
+                            .unwrap_or(0);
+                        let val = txt
+                            .trim()
+                            .parse::<u32>()
+                            .unwrap_or(fallback as u32)
+                            .min(59) as u8;
+                        let formatted = format!("{val:02}");
+                        if txt.as_ref() != formatted {
+                            state.update(cx, |s, cx| s.set_value(formatted, window, cx));
+                        }
+                        if let Some(step) = this.cfg.display_steps.get_mut(idx)
+                            && step.minute != val
+                        {
+                            step.minute = val;
+                            this.persist_and_sync();
+                        }
+                        this.editing_field = None;
+                        cx.notify();
+                    }
+                    InputEvent::Focus => {}
+                }
+            }),
         ];
 
         let weak_al = cx.weak_entity();
@@ -1040,6 +1291,9 @@ impl OcasumApp {
             show_uninstall_modal: false,
             show_adm_import_modal: false,
             show_display_advanced_modal: false,
+            selected_display_step: init_pin_idx,
+            dragging_pin_idx: None,
+            timeline_bounds: Rc::new(Cell::new(None)),
             use_24h_time: system_uses_24h_time(),
             last_config_mtime,
             pending_input_sync: false,
@@ -1047,7 +1301,9 @@ impl OcasumApp {
             update_rx: None,
             editing_field: None,
             inputs,
+            display_sliders,
             _input_subs: input_subs,
+            _slider_subs: slider_subs,
             _script_subs: Vec::new(),
             accent_wheel_light,
             accent_wheel_dark,
@@ -1354,6 +1610,29 @@ impl OcasumApp {
         }
     }
 
+    pub(crate) fn sync_pin_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cfg.display_steps.is_empty() {
+            self.selected_display_step = None;
+            return;
+        }
+        let idx = self
+            .selected_display_step
+            .filter(|i| *i < self.cfg.display_steps.len())
+            .unwrap_or(0);
+        self.selected_display_step = Some(idx);
+        let step = self.cfg.display_steps[idx].clone();
+        let hh = format!("{:02}", step.hour);
+        let mm = format!("{:02}", step.minute);
+        self.inputs.pin_hour.update(cx, |s, cx| s.set_value(hh, window, cx));
+        self.inputs.pin_minute.update(cx, |s, cx| s.set_value(mm, window, cx));
+        self.display_sliders
+            .pin_temp
+            .update(cx, |s, cx| s.set_value(step.kelvin as f32, window, cx));
+        self.display_sliders
+            .pin_br
+            .update(cx, |s, cx| s.set_value(step.brightness as f32, window, cx));
+    }
+
     pub(crate) fn sync_all_inputs_from_config(
         &mut self,
         window: &mut Window,
@@ -1420,6 +1699,23 @@ impl OcasumApp {
         for (entity, val) in pairs {
             entity.update(cx, |s, cx| s.set_value(val, window, cx));
         }
+        let lk = self.cfg.light_night_light_kelvin as f32;
+        let dk = self.cfg.dark_night_light_kelvin as f32;
+        let lb = self.cfg.light_brightness as f32;
+        let db = self.cfg.dark_brightness as f32;
+        self.display_sliders
+            .temp_light
+            .update(cx, |s, cx| s.set_value(lk, window, cx));
+        self.display_sliders
+            .temp_dark
+            .update(cx, |s, cx| s.set_value(dk, window, cx));
+        self.display_sliders
+            .br_light
+            .update(cx, |s, cx| s.set_value(lb, window, cx));
+        self.display_sliders
+            .br_dark
+            .update(cx, |s, cx| s.set_value(db, window, cx));
+        self.sync_pin_controls(window, cx);
         self.rebuild_script_timeout_inputs(window, cx);
     }
 

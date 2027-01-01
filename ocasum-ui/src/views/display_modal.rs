@@ -1,15 +1,18 @@
-use crate::app::OcasumApp;
+use crate::app::{EditField, OcasumApp};
 use crate::palettes::UiPalette;
 use crate::tokens::{layout, radii, sizes, spacing};
-use gpui::{Context, div, prelude::*, px, rgb, rgba};
+use gpui::{Context, MouseButton, MouseMoveEvent, ObjectFit, canvas, div, img, prelude::*, px, rgb, rgba};
 use gpui_component::Icon;
 use gpui_component::Sizable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::slider::Slider;
 use gpui_component::switch::Switch;
 use gpui_kit_assets::IconName;
 use ocasum_core::config::{
-    DisplayStep, ThemeMode, default_display_steps, kelvin_to_preview_rgb, resolve_display_target,
+    DisplayStep, ThemeMode, WallpaperMode, default_display_steps, hex_to_u32,
+    kelvin_to_preview_rgb, kelvin_to_tint_rgba, resolve_display_target,
 };
+use std::path::PathBuf;
 
 fn step_time_wrap(step: &mut DisplayStep, delta_min: i32) {
     let total = (step.hour as i32) * 60 + (step.minute as i32) + delta_min;
@@ -19,7 +22,171 @@ fn step_time_wrap(step: &mut DisplayStep, delta_min: i32) {
 }
 
 impl OcasumApp {
-    fn render_display_timeline(&self, pal: &UiPalette) -> impl IntoElement {
+    fn render_selected_pin_preview(&self, step: &DisplayStep, pal: &UiPalette) -> impl IntoElement {
+        let slot = if step.night_light_on {
+            &self.cfg.dark_wallpaper_slot
+        } else {
+            &self.cfg.light_wallpaper_slot
+        };
+        let br_supported = self.daemon_status.brightness_supported;
+        let br_active = br_supported && self.cfg.switch_brightness;
+        let kelvin = step.kelvin.clamp(1200, 6500);
+        let nl_on = step.night_light_on;
+        let brightness = step.brightness.min(100);
+        let tint_rgba = kelvin_to_tint_rgba(kelvin, nl_on);
+        let br_dim_alpha = if br_active {
+            (((100u8.saturating_sub(brightness)) as f32 / 100.0) * 115.0)
+                .round()
+                .clamp(0.0, 115.0) as u32
+        } else {
+            0
+        };
+        let nl_swatch = if nl_on {
+            kelvin_to_preview_rgb(kelvin)
+        } else {
+            pal.border
+        };
+        let temp_badge = if nl_on {
+            format!("{kelvin}K")
+        } else {
+            self.tr("pers.display.nl_off")
+        };
+        let br_badge = if self.cfg.switch_brightness {
+            format!("{brightness}%")
+        } else {
+            self.tr("pers.display.nl_off")
+        };
+        let path_exists = !slot.path.is_empty() && PathBuf::from(&slot.path).exists();
+        let solid_u32 = hex_to_u32(&slot.solid_color);
+        let is_picture = slot.mode == WallpaperMode::Picture;
+        let is_spotlight = slot.mode == WallpaperMode::Spotlight;
+
+        div().w_full().flex().justify_center().child(
+            div()
+                .relative()
+                .w(px(360.0))
+                .max_w_full()
+                .h(px(148.0))
+                .rounded_md()
+                .overflow_hidden()
+                .border_1()
+                .border_color(rgb(pal.border))
+                .bg(rgb(solid_u32))
+                .when(is_picture && path_exists, |d| {
+                    d.child(
+                        img(PathBuf::from(&slot.path))
+                            .size_full()
+                            .object_fit(ObjectFit::Cover),
+                    )
+                })
+                .when(is_spotlight, |d| {
+                    d.child(
+                        div()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .text_color(rgb(pal.muted))
+                            .child(self.tr("pers.wp.spotlight")),
+                    )
+                })
+                .when(tint_rgba != 0, |d| {
+                    d.child(div().absolute().inset_0().bg(rgba(tint_rgba)))
+                })
+                .when(br_dim_alpha > 0, |d| {
+                    d.child(div().absolute().inset_0().bg(rgba(br_dim_alpha)))
+                })
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(spacing::SM))
+                        .left(px(spacing::SM))
+                        .px(px(spacing::SM))
+                        .py(px(spacing::XS))
+                        .rounded(px(radii::SM))
+                        .bg(rgba(0x0000_009E))
+                        .flex()
+                        .flex_col()
+                        .gap(px(spacing::XXS))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(spacing::XS))
+                                .text_xs()
+                                .text_color(rgb(0xFFFFFF))
+                                .child(
+                                    Icon::new(IconName::Thermometer)
+                                        .size(px(sizes::ICON_XS))
+                                        .text_color(rgb(if nl_on { nl_swatch } else { 0xD4D4D8 })),
+                                )
+                                .child(temp_badge),
+                        )
+                        .when(br_supported, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(spacing::XS))
+                                    .text_xs()
+                                    .text_color(rgb(0xFFFFFF))
+                                    .child(
+                                        Icon::new(IconName::Sun)
+                                            .size(px(sizes::ICON_XS))
+                                            .text_color(rgb(if self.cfg.switch_brightness {
+                                                0xFDE047
+                                            } else {
+                                                0xD4D4D8
+                                            })),
+                                    )
+                                    .child(br_badge),
+                            )
+                        }),
+                ),
+        )
+    }
+
+    fn apply_pin_drag(
+        &mut self,
+        ev: &MouseMoveEvent,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.dragging_pin_idx else {
+            return;
+        };
+        let Some(bounds) = self.timeline_bounds.get() else {
+            return;
+        };
+        let width = f32::from(bounds.size.width).max(1.0);
+        let rel = (f32::from(ev.position.x - bounds.origin.x) / width).clamp(0.0, 1.0);
+        let raw_mins = (rel * 1435.0).round() as i32;
+        let snapped = ((raw_mins + 2) / 5) * 5;
+        let clamped = snapped.clamp(0, 1435) as u32;
+        let h = (clamped / 60) as u8;
+        let m = (clamped % 60) as u8;
+        if let Some(step) = self.cfg.display_steps.get_mut(idx)
+            && (step.hour != h || step.minute != m)
+        {
+            step.hour = h;
+            step.minute = m;
+            self.inputs
+                .pin_hour
+                .update(cx, |s, cx| s.set_value(format!("{h:02}"), window, cx));
+            self.inputs
+                .pin_minute
+                .update(cx, |s, cx| s.set_value(format!("{m:02}"), window, cx));
+            cx.notify();
+        }
+    }
+
+    fn render_pin_timeline(
+        &self,
+        selected_idx: Option<usize>,
+        pal: &UiPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let mut preview_cfg = self.cfg.clone();
         preview_cfg.display_advanced_enabled = true;
         let show_br = self.daemon_status.brightness_supported && self.cfg.switch_brightness;
@@ -37,9 +204,9 @@ impl OcasumApp {
                     0xD4E4FF
                 };
                 let dim_alpha = if show_br && !preview_cfg.display_steps.is_empty() {
-                    (((100u8.saturating_sub(br)) as f32 / 100.0) * 160.0)
+                    (((100u8.saturating_sub(br)) as f32 / 100.0) * 150.0)
                         .round()
-                        .clamp(0.0, 170.0) as u32
+                        .clamp(0.0, 165.0) as u32
                 } else {
                     0
                 };
@@ -54,23 +221,76 @@ impl OcasumApp {
             })
             .collect();
 
-        let markers: Vec<_> = self
+        let pins: Vec<_> = self
             .cfg
             .display_steps
             .iter()
-            .map(|s| {
+            .enumerate()
+            .map(|(orig_idx, s)| {
                 let frac = (((s.hour.min(23) as f32) * 60.0 + (s.minute.min(59) as f32)) / 1440.0)
                     .clamp(0.0, 1.0);
+                let is_sel = selected_idx == Some(orig_idx);
+                let head_bg = if is_sel {
+                    pal.accent
+                } else if s.night_light_on {
+                    kelvin_to_preview_rgb(s.kelvin)
+                } else {
+                    pal.surface_alt
+                };
+                let head_border = if is_sel { 0xFFFFFF } else { pal.border };
+                let stem_color = if is_sel { pal.accent } else { pal.text };
+                let stem_h = if is_sel { 22.0 } else { 18.0 };
+
                 div()
+                    .id(("timeline-pin", orig_idx))
                     .absolute()
-                    .top_0()
                     .bottom_0()
                     .left(gpui::relative(frac))
-                    .w(px(2.0))
-                    .bg(rgb(pal.text))
+                    .ml(px(-10.0))
+                    .w(px(20.0))
+                    .h(px(48.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_end()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.selected_display_step = Some(orig_idx);
+                            this.dragging_pin_idx = Some(orig_idx);
+                            this.sync_pin_controls(window, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .size(px(if is_sel { 18.0 } else { 14.0 }))
+                            .rounded_full()
+                            .bg(rgb(head_bg))
+                            .border_2()
+                            .border_color(rgb(head_border))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(is_sel, |d| {
+                                d.child(
+                                    Icon::new(IconName::Pin)
+                                        .size(px(10.0))
+                                        .text_color(rgb(pal.accent_fg)),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w(px(if is_sel { 3.0 } else { 2.0 }))
+                            .h(px(stem_h))
+                            .bg(rgb(stem_color)),
+                    )
             })
             .collect();
 
+        let bounds_slot = self.timeline_bounds.clone();
         let axis_hours: [u8; 5] = [0, 6, 12, 18, 0];
         let axis_labels: Vec<_> = axis_hours
             .iter()
@@ -82,6 +302,8 @@ impl OcasumApp {
             })
             .collect();
 
+        let has_selected = selected_idx.is_some();
+
         div()
             .flex()
             .flex_col()
@@ -89,16 +311,56 @@ impl OcasumApp {
             .w_full()
             .child(
                 div()
+                    .id("display-pin-track")
                     .relative()
                     .w_full()
-                    .h(px(32.0))
-                    .rounded(px(radii::SM))
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(rgb(pal.border))
-                    .flex()
-                    .children(segments)
-                    .children(markers),
+                    .h(px(50.0))
+                    .on_mouse_move(cx.listener(|this, ev, window, cx| {
+                        this.apply_pin_drag(ev, window, cx);
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            if this.dragging_pin_idx.take().is_some() {
+                                this.persist_and_sync();
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            if this.dragging_pin_idx.take().is_some() {
+                                this.persist_and_sync();
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                bounds_slot.set(Some(bounds));
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(px(18.0))
+                            .rounded(px(radii::SM))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(rgb(pal.border))
+                            .flex()
+                            .children(segments),
+                    )
+                    .children(pins),
             )
             .child(
                 div()
@@ -108,6 +370,285 @@ impl OcasumApp {
                     .justify_between()
                     .children(axis_labels),
             )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(spacing::SM))
+                    .pt(px(spacing::XS))
+                    .child(
+                        Button::new("display-add-pin")
+                            .xsmall()
+                            .icon(Icon::new(IconName::Plus))
+                            .label(self.tr("pers.display.add_pin"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.cfg.display_steps.is_empty() {
+                                    this.cfg.display_steps = default_display_steps();
+                                    this.selected_display_step = Some(0);
+                                } else {
+                                    let last = this
+                                        .cfg
+                                        .display_steps
+                                        .iter()
+                                        .max_by_key(|s| (s.hour, s.minute))
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    let mut next = last;
+                                    step_time_wrap(&mut next, 120);
+                                    this.cfg.display_steps.push(next);
+                                    this.selected_display_step =
+                                        Some(this.cfg.display_steps.len() - 1);
+                                }
+                                this.sync_pin_controls(window, cx);
+                                this.persist_and_sync();
+                                cx.notify();
+                            })),
+                    )
+                    .when(has_selected, |d| {
+                        d.child(
+                            Button::new("display-del-pin")
+                                .xsmall()
+                                .ghost()
+                                .icon(Icon::new(IconName::Trash))
+                                .label(self.tr("pers.display.delete_pin"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if let Some(idx) = this.selected_display_step
+                                        && idx < this.cfg.display_steps.len()
+                                    {
+                                        this.cfg.display_steps.remove(idx);
+                                        if this.cfg.display_steps.is_empty() {
+                                            this.selected_display_step = None;
+                                        } else {
+                                            this.selected_display_step =
+                                                Some(idx.min(this.cfg.display_steps.len() - 1));
+                                        }
+                                        this.sync_pin_controls(window, cx);
+                                        this.persist_and_sync();
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    }),
+            )
+    }
+
+    fn render_selected_pin_editor(
+        &self,
+        orig_idx: usize,
+        step: &DisplayStep,
+        pal: &UiPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let br_supported = self.daemon_status.brightness_supported;
+        let nl_on = step.night_light_on;
+        let k_dim = if nl_on { 1.0 } else { layout::DIMMED_OPACITY };
+        let b_dim = if self.cfg.switch_brightness {
+            1.0
+        } else {
+            layout::DIMMED_OPACITY
+        };
+        let hour_display = if self.use_24h_time {
+            format!("{:02}", step.hour % 24)
+        } else {
+            let h12 = match step.hour % 12 {
+                0 => 12,
+                v => v,
+            };
+            format!("{h12:02}")
+        };
+        let min_display = format!("{:02}", step.minute.min(59));
+        let suffix = if self.use_24h_time {
+            None
+        } else if step.hour < 12 {
+            Some("AM")
+        } else {
+            Some("PM")
+        };
+
+        div()
+            .w_full()
+            .p(px(spacing::LG))
+            .rounded_md()
+            .bg(rgb(pal.surface_alt))
+            .border_1()
+            .border_color(rgb(pal.border))
+            .flex()
+            .items_center()
+            .gap(px(spacing::XXL))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(spacing::SM))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(pal.muted))
+                            .child(self.tr("pers.display.pin_time")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(spacing::XS))
+                            .child(
+                                Button::new("pin-t-minus")
+                                    .xsmall()
+                                    .label("-15m")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some(s) = this.cfg.display_steps.get_mut(orig_idx) {
+                                            step_time_wrap(s, -15);
+                                            let hh = format!("{:02}", s.hour);
+                                            let mm = format!("{:02}", s.minute);
+                                            this.inputs
+                                                .pin_hour
+                                                .update(cx, |st, cx| st.set_value(hh, window, cx));
+                                            this.inputs
+                                                .pin_minute
+                                                .update(cx, |st, cx| st.set_value(mm, window, cx));
+                                            this.persist_and_sync();
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(self.clickable_numeric(
+                                "edit-pin-h",
+                                EditField::PinHour,
+                                hour_display,
+                                &self.inputs.pin_hour,
+                                sizes::INPUT_TIME_W,
+                                cx,
+                            ))
+                            .child(div().text_sm().text_color(rgb(pal.muted)).child(":"))
+                            .child(self.clickable_numeric(
+                                "edit-pin-m",
+                                EditField::PinMinute,
+                                min_display,
+                                &self.inputs.pin_minute,
+                                sizes::INPUT_TIME_W,
+                                cx,
+                            ))
+                            .when_some(suffix, |d, sfx| {
+                                d.child(div().text_xs().text_color(rgb(pal.muted)).child(sfx))
+                            })
+                            .child(
+                                Button::new("pin-t-plus")
+                                    .xsmall()
+                                    .label("+15m")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some(s) = this.cfg.display_steps.get_mut(orig_idx) {
+                                            step_time_wrap(s, 15);
+                                            let hh = format!("{:02}", s.hour);
+                                            let mm = format!("{:02}", s.minute);
+                                            this.inputs
+                                                .pin_hour
+                                                .update(cx, |st, cx| st.set_value(hh, window, cx));
+                                            this.inputs
+                                                .pin_minute
+                                                .update(cx, |st, cx| st.set_value(mm, window, cx));
+                                            this.persist_and_sync();
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h(px(64.0))
+                    .bg(rgb(pal.border))
+                    .flex_shrink_0(),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(spacing::MD))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(spacing::XS))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(spacing::SM))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(pal.text))
+                                            .child(self.tr("pers.display.temperature")),
+                                    )
+                                    .child(
+                                        Switch::new("sw-pin-nl")
+                                            .checked(nl_on)
+                                            .on_click(cx.listener(move |this, v: &bool, _, cx| {
+                                                if let Some(s) =
+                                                    this.cfg.display_steps.get_mut(orig_idx)
+                                                {
+                                                    s.night_light_on = *v;
+                                                    this.persist_and_sync();
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div().w_full().opacity(k_dim).child(
+                                    Slider::new(&self.display_sliders.pin_temp)
+                                        .horizontal()
+                                        .disabled(!nl_on),
+                                ),
+                            ),
+                    )
+                    .when(br_supported, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(spacing::XS))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(spacing::SM))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(pal.text))
+                                                .child(self.tr("pers.display.brightness")),
+                                        )
+                                        .child(
+                                            Switch::new("sw-pin-br")
+                                                .checked(self.cfg.switch_brightness)
+                                                .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                                    this.cfg.switch_brightness = *v;
+                                                    this.persist_and_sync();
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    div().w_full().opacity(b_dim).child(
+                                        Slider::new(&self.display_sliders.pin_br)
+                                            .horizontal()
+                                            .disabled(!self.cfg.switch_brightness),
+                                    ),
+                                ),
+                        )
+                    }),
+            )
     }
 
     pub(crate) fn render_display_advanced_modal(
@@ -115,37 +656,45 @@ impl OcasumApp {
         pal: &UiPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let br_supported = self.daemon_status.brightness_supported;
         let adv_enabled = self.cfg.display_advanced_enabled;
         let content_dim = if adv_enabled {
             1.0
         } else {
             layout::DIMMED_OPACITY
         };
-
-        let mut sorted: Vec<(usize, &DisplayStep)> =
-            self.cfg.display_steps.iter().enumerate().collect();
-        sorted.sort_by_key(|(_, s)| (s.hour, s.minute));
+        let selected_idx = self
+            .selected_display_step
+            .filter(|i| *i < self.cfg.display_steps.len())
+            .or_else(|| (!self.cfg.display_steps.is_empty()).then_some(0));
+        let selected_step = selected_idx.and_then(|i| self.cfg.display_steps.get(i));
 
         div()
-            .id("display-adv-backdrop")
+            .id("display-adv-overlay")
             .absolute()
             .inset_0()
             .flex()
             .items_center()
             .justify_center()
             .p(px(spacing::XXXL))
-            .bg(rgba(0x0000_00A8))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.show_display_advanced_modal = false;
-                cx.notify();
-            }))
+            .child(
+                div()
+                    .id("display-adv-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(0x0000_00A8))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dragging_pin_idx = None;
+                        this.show_display_advanced_modal = false;
+                        cx.notify();
+                    })),
+            )
             .child(
                 div()
                     .id("display-adv-dialog")
-                    .w(px(660.0))
+                    .relative()
+                    .w(px(680.0))
                     .max_w_full()
-                    .max_h(px(600.0))
+                    .max_h(px(640.0))
                     .p(px(22.0))
                     .rounded_xl()
                     .bg(rgb(pal.card_bg))
@@ -154,8 +703,7 @@ impl OcasumApp {
                     .shadow_lg()
                     .flex()
                     .flex_col()
-                    .gap(px(spacing::XL))
-                    .on_click(|_, _, _| {})
+                    .gap(px(spacing::LG))
                     .child(
                         div()
                             .flex()
@@ -185,6 +733,7 @@ impl OcasumApp {
                                     .ghost()
                                     .icon(Icon::new(IconName::X))
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dragging_pin_idx = None;
                                         this.show_display_advanced_modal = false;
                                         cx.notify();
                                     })),
@@ -223,11 +772,13 @@ impl OcasumApp {
                             .child(
                                 Switch::new("sw-display-adv")
                                     .checked(adv_enabled)
-                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                    .on_click(cx.listener(|this, v: &bool, window, cx| {
                                         this.cfg.display_advanced_enabled = *v;
                                         if *v && this.cfg.display_steps.is_empty() {
                                             this.cfg.display_steps = default_display_steps();
+                                            this.selected_display_step = Some(0);
                                         }
+                                        this.sync_pin_controls(window, cx);
                                         this.persist_and_sync();
                                         cx.notify();
                                     })),
@@ -239,300 +790,27 @@ impl OcasumApp {
                             .flex_col()
                             .gap(px(spacing::LG))
                             .opacity(content_dim)
-                            .child(self.render_display_timeline(pal))
-                            .child(
-                                div()
-                                    .id("display-steps-scroll")
-                                    .max_h(px(230.0))
-                                    .overflow_y_scroll()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(spacing::SM))
-                                    .when(sorted.is_empty(), |d| {
-                                        d.child(
-                                            div()
-                                                .p(px(spacing::LG))
-                                                .rounded_md()
-                                                .bg(rgb(pal.surface_alt))
-                                                .text_xs()
-                                                .text_color(rgb(pal.muted))
-                                                .child(self.tr("pers.display.steps_empty")),
-                                        )
-                                    })
-                                    .children(sorted.into_iter().map(|(orig_idx, step)| {
-                                        let time_str =
-                                            self.format_clock_time(step.hour, step.minute);
-                                        let nl_on = step.night_light_on;
-                                        let kelvin = step.kelvin.clamp(1200, 6500);
-                                        let br = step.brightness.min(100);
-                                        let k_dim = if nl_on {
-                                            1.0
-                                        } else {
-                                            layout::DIMMED_OPACITY
-                                        };
-                                        let swatch = if nl_on {
-                                            kelvin_to_preview_rgb(kelvin)
-                                        } else {
-                                            pal.border
-                                        };
-
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(spacing::SM))
-                                            .p(px(spacing::MD))
-                                            .rounded_md()
-                                            .bg(rgb(pal.surface_alt))
-                                            .border_1()
-                                            .border_color(rgb(pal.border))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(spacing::XS))
-                                                    .flex_shrink_0()
-                                                    .child(
-                                                        Button::new(("step-tm", orig_idx))
-                                                            .xsmall()
-                                                            .label("-15m")
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    if let Some(s) = this
-                                                                        .cfg
-                                                                        .display_steps
-                                                                        .get_mut(orig_idx)
-                                                                    {
-                                                                        step_time_wrap(s, -15);
-                                                                        this.persist_and_sync();
-                                                                        cx.notify();
-                                                                    }
-                                                                },
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .min_w(px(64.0))
-                                                            .text_center()
-                                                            .text_xs()
-                                                            .text_color(rgb(pal.text))
-                                                            .child(time_str),
-                                                    )
-                                                    .child(
-                                                        Button::new(("step-tp", orig_idx))
-                                                            .xsmall()
-                                                            .label("+15m")
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    if let Some(s) = this
-                                                                        .cfg
-                                                                        .display_steps
-                                                                        .get_mut(orig_idx)
-                                                                    {
-                                                                        step_time_wrap(s, 15);
-                                                                        this.persist_and_sync();
-                                                                        cx.notify();
-                                                                    }
-                                                                },
-                                                            )),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(spacing::XS))
-                                                    .child(
-                                                        div()
-                                                            .size(px(10.0))
-                                                            .rounded_full()
-                                                            .bg(rgb(swatch)),
-                                                    )
-                                                    .child(
-                                                        Switch::new(("step-nl", orig_idx))
-                                                            .checked(nl_on)
-                                                            .on_click(cx.listener(
-                                                                move |this, v: &bool, _, cx| {
-                                                                    if let Some(s) = this
-                                                                        .cfg
-                                                                        .display_steps
-                                                                        .get_mut(orig_idx)
-                                                                    {
-                                                                        s.night_light_on = *v;
-                                                                        this.persist_and_sync();
-                                                                        cx.notify();
-                                                                    }
-                                                                },
-                                                            )),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(spacing::XS))
-                                                    .opacity(k_dim)
-                                                    .child(
-                                                        Button::new(("step-km", orig_idx))
-                                                            .xsmall()
-                                                            .label("-")
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    if let Some(s) = this
-                                                                        .cfg
-                                                                        .display_steps
-                                                                        .get_mut(orig_idx)
-                                                                    {
-                                                                        s.kelvin = s
-                                                                            .kelvin
-                                                                            .saturating_sub(200)
-                                                                            .max(1200);
-                                                                        this.persist_and_sync();
-                                                                        cx.notify();
-                                                                    }
-                                                                },
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .min_w(px(46.0))
-                                                            .text_center()
-                                                            .text_xs()
-                                                            .text_color(rgb(pal.text))
-                                                            .child(format!("{kelvin}K")),
-                                                    )
-                                                    .child(
-                                                        Button::new(("step-kp", orig_idx))
-                                                            .xsmall()
-                                                            .label("+")
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    if let Some(s) = this
-                                                                        .cfg
-                                                                        .display_steps
-                                                                        .get_mut(orig_idx)
-                                                                    {
-                                                                        s.kelvin = s
-                                                                            .kelvin
-                                                                            .saturating_add(200)
-                                                                            .min(6500);
-                                                                        this.persist_and_sync();
-                                                                        cx.notify();
-                                                                    }
-                                                                },
-                                                            )),
-                                                    ),
-                                            )
-                                            .when(br_supported, |d| {
-                                                d.child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(spacing::XS))
-                                                        .child(
-                                                            Button::new(("step-bm", orig_idx))
-                                                                .xsmall()
-                                                                .label("-")
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        if let Some(s) = this
-                                                                            .cfg
-                                                                            .display_steps
-                                                                            .get_mut(orig_idx)
-                                                                        {
-                                                                            s.brightness = s
-                                                                                .brightness
-                                                                                .saturating_sub(5);
-                                                                            this.persist_and_sync();
-                                                                            cx.notify();
-                                                                        }
-                                                                    },
-                                                                )),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .min_w(px(34.0))
-                                                                .text_center()
-                                                                .text_xs()
-                                                                .text_color(rgb(pal.text))
-                                                                .child(format!("{br}%")),
-                                                        )
-                                                        .child(
-                                                            Button::new(("step-bp", orig_idx))
-                                                                .xsmall()
-                                                                .label("+")
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        if let Some(s) = this
-                                                                            .cfg
-                                                                            .display_steps
-                                                                            .get_mut(orig_idx)
-                                                                        {
-                                                                            s.brightness = s
-                                                                                .brightness
-                                                                                .saturating_add(5)
-                                                                                .min(100);
-                                                                            this.persist_and_sync();
-                                                                            cx.notify();
-                                                                        }
-                                                                    },
-                                                                )),
-                                                        ),
-                                                )
-                                            })
-                                            .child(
-                                                Button::new(("step-del", orig_idx))
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .icon(Icon::new(IconName::Trash))
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            if orig_idx
-                                                                < this.cfg.display_steps.len()
-                                                            {
-                                                                this.cfg
-                                                                    .display_steps
-                                                                    .remove(orig_idx);
-                                                                this.persist_and_sync();
-                                                                cx.notify();
-                                                            }
-                                                        },
-                                                    )),
-                                            )
-                                    })),
+                            .when_some(selected_step, |d, step| {
+                                d.child(self.render_selected_pin_preview(step, pal))
+                            })
+                            .child(self.render_pin_timeline(selected_idx, pal, cx))
+                            .when_some(
+                                selected_idx.zip(selected_step),
+                                |d, (orig_idx, step)| {
+                                    d.child(self.render_selected_pin_editor(orig_idx, step, pal, cx))
+                                },
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(spacing::MD))
-                                    .child(
-                                        Button::new("display-add-step")
-                                            .small()
-                                            .icon(Icon::new(IconName::Plus))
-                                            .label(self.tr("pers.display.add_step"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if this.cfg.display_steps.is_empty() {
-                                                    this.cfg.display_steps =
-                                                        default_display_steps();
-                                                } else {
-                                                    let last = this
-                                                        .cfg
-                                                        .display_steps
-                                                        .iter()
-                                                        .max_by_key(|s| (s.hour, s.minute))
-                                                        .cloned()
-                                                        .unwrap_or_default();
-                                                    let mut next = last;
-                                                    step_time_wrap(&mut next, 120);
-                                                    this.cfg.display_steps.push(next);
-                                                }
-                                                this.persist_and_sync();
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
+                            .when(selected_step.is_none(), |d| {
+                                d.child(
+                                    div()
+                                        .p(px(spacing::LG))
+                                        .rounded_md()
+                                        .bg(rgb(pal.surface_alt))
+                                        .text_xs()
+                                        .text_color(rgb(pal.muted))
+                                        .child(self.tr("pers.display.steps_empty")),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex()
@@ -584,7 +862,7 @@ impl OcasumApp {
                                     .child(
                                         div()
                                             .flex()
-                                            .items_start()
+                                            .items_center()
                                             .gap(px(spacing::MD))
                                             .p(px(spacing::MD))
                                             .rounded_md()
@@ -617,6 +895,7 @@ impl OcasumApp {
                                     .primary()
                                     .label(self.tr("pers.display.done"))
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dragging_pin_idx = None;
                                         this.show_display_advanced_modal = false;
                                         cx.notify();
                                     })),

@@ -4,6 +4,7 @@ use crate::tokens::{colors, layout, radii, sizes, spacing, swatches};
 use gpui::{Context, ObjectFit, div, img, prelude::*, px, rgb, rgba};
 use gpui_component::Icon;
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::slider::Slider;
 use gpui_component::switch::Switch;
 use gpui_component::Sizable as _;
 use gpui_kit_assets::IconName;
@@ -302,12 +303,14 @@ impl OcasumApp {
         } else {
             &self.cfg.dark_wallpaper_slot
         };
-        let (label, nl_on, kelvin, brightness) = if light {
+        let (label, nl_on, kelvin, brightness, temp_slider, br_slider) = if light {
             (
                 self.tr("pers.wp.light_mode"),
                 self.cfg.light_night_light_on,
                 self.cfg.light_night_light_kelvin.clamp(1200, 6500),
                 self.cfg.light_brightness.min(100),
+                &self.display_sliders.temp_light,
+                &self.display_sliders.br_light,
             )
         } else {
             (
@@ -315,6 +318,8 @@ impl OcasumApp {
                 self.cfg.dark_night_light_on,
                 self.cfg.dark_night_light_kelvin.clamp(1200, 6500),
                 self.cfg.dark_brightness.min(100),
+                &self.display_sliders.temp_dark,
+                &self.display_sliders.br_dark,
             )
         };
         let br_supported = self.daemon_status.brightness_supported;
@@ -331,12 +336,13 @@ impl OcasumApp {
         } else {
             0
         };
-        let badge_text = if nl_on && br_active {
-            format!("{kelvin}K · {brightness}%")
-        } else if nl_on {
+        let temp_badge = if nl_on {
             format!("{kelvin}K")
-        } else if br_active {
-            format!("{} · {brightness}%", self.tr("pers.display.nl_off"))
+        } else {
+            self.tr("pers.display.nl_off")
+        };
+        let br_badge = if self.cfg.switch_brightness {
+            format!("{brightness}%")
         } else {
             self.tr("pers.display.nl_off")
         };
@@ -353,10 +359,7 @@ impl OcasumApp {
         };
 
         let sw_nl_id = if light { "sw-nl-light" } else { "sw-nl-dark" };
-        let km_id = if light { "nl-km-light" } else { "nl-km-dark" };
-        let kp_id = if light { "nl-kp-light" } else { "nl-kp-dark" };
-        let bm_id = if light { "br-m-light" } else { "br-m-dark" };
-        let bp_id = if light { "br-p-light" } else { "br-p-dark" };
+        let sw_br_id = if light { "sw-br-light" } else { "sw-br-dark" };
 
         div()
             .flex_1()
@@ -381,7 +384,7 @@ impl OcasumApp {
                 div()
                     .relative()
                     .w_full()
-                    .h(px(110.0))
+                    .h(px(116.0))
                     .rounded_md()
                     .overflow_hidden()
                     .border_1()
@@ -418,132 +421,92 @@ impl OcasumApp {
                             .top(px(spacing::SM))
                             .left(px(spacing::SM))
                             .px(px(spacing::SM))
-                            .py(px(spacing::XXS))
+                            .py(px(spacing::XS))
                             .rounded(px(radii::SM))
-                            .bg(rgba(0x0000_0099))
-                            .text_xs()
-                            .text_color(rgb(0xFFFFFF))
-                            .child(badge_text),
+                            .bg(rgba(0x0000_009E))
+                            .flex()
+                            .flex_col()
+                            .gap(px(spacing::XXS))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(spacing::XS))
+                                    .text_xs()
+                                    .text_color(rgb(0xFFFFFF))
+                                    .child(
+                                        Icon::new(IconName::Thermometer)
+                                            .size(px(sizes::ICON_XS))
+                                            .text_color(rgb(if nl_on { nl_swatch } else { 0xD4D4D8 })),
+                                    )
+                                    .child(temp_badge),
+                            )
+                            .when(br_supported, |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(spacing::XS))
+                                        .text_xs()
+                                        .text_color(rgb(0xFFFFFF))
+                                        .child(
+                                            Icon::new(IconName::Sun)
+                                                .size(px(sizes::ICON_XS))
+                                                .text_color(rgb(if self.cfg.switch_brightness {
+                                                    0xFDE047
+                                                } else {
+                                                    0xD4D4D8
+                                                })),
+                                        )
+                                        .child(br_badge),
+                                )
+                            }),
                     ),
             )
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
                     .gap(px(spacing::SM))
                     .child(
                         div()
                             .flex()
                             .items_center()
+                            .justify_between()
                             .gap(px(spacing::SM))
                             .child(
                                 div()
-                                    .size(px(10.0))
-                                    .rounded_full()
-                                    .bg(rgb(nl_swatch)),
-                            )
-                            .child(
-                                div()
                                     .text_xs()
                                     .text_color(rgb(pal.text))
-                                    .child(self.tr("pers.display.night_light")),
-                            ),
-                    )
-                    .child(
-                        Switch::new(sw_nl_id)
-                            .checked(nl_on)
-                            .on_click(cx.listener(move |this, v: &bool, _, cx| {
-                                if light {
-                                    this.cfg.light_night_light_on = *v;
-                                } else {
-                                    this.cfg.dark_night_light_on = *v;
-                                }
-                                this.persist_and_sync();
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(spacing::SM))
-                    .opacity(k_dim)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(pal.muted))
-                            .child(self.tr("pers.display.temperature")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(spacing::XS))
-                            .child(
-                                Button::new(km_id)
-                                    .xsmall()
-                                    .label("-200K")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if light {
-                                            this.cfg.light_night_light_kelvin = this
-                                                .cfg
-                                                .light_night_light_kelvin
-                                                .saturating_sub(200)
-                                                .max(1200);
-                                        } else {
-                                            this.cfg.dark_night_light_kelvin = this
-                                                .cfg
-                                                .dark_night_light_kelvin
-                                                .saturating_sub(200)
-                                                .max(1200);
-                                        }
-                                        this.persist_and_sync();
-                                        cx.notify();
-                                    })),
+                                    .child(self.tr("pers.display.temperature")),
                             )
                             .child(
-                                div()
-                                    .min_w(px(46.0))
-                                    .text_center()
-                                    .text_xs()
-                                    .text_color(rgb(pal.text))
-                                    .child(format!("{kelvin}K")),
-                            )
-                            .child(
-                                Button::new(kp_id)
-                                    .xsmall()
-                                    .label("+200K")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                Switch::new(sw_nl_id)
+                                    .checked(nl_on)
+                                    .on_click(cx.listener(move |this, v: &bool, _, cx| {
                                         if light {
-                                            this.cfg.light_night_light_kelvin = this
-                                                .cfg
-                                                .light_night_light_kelvin
-                                                .saturating_add(200)
-                                                .min(6500);
+                                            this.cfg.light_night_light_on = *v;
                                         } else {
-                                            this.cfg.dark_night_light_kelvin = this
-                                                .cfg
-                                                .dark_night_light_kelvin
-                                                .saturating_add(200)
-                                                .min(6500);
+                                            this.cfg.dark_night_light_on = *v;
                                         }
                                         this.persist_and_sync();
                                         cx.notify();
                                     })),
                             ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .opacity(k_dim)
+                            .child(Slider::new(temp_slider).horizontal().disabled(!nl_on)),
                     ),
             )
             .when(br_supported, |d| {
-                let frac = (brightness as f32 / 100.0).clamp(0.0, 1.0);
                 d.child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(spacing::XS))
-                        .opacity(b_dim)
+                        .gap(px(spacing::SM))
                         .child(
                             div()
                                 .flex()
@@ -553,78 +516,25 @@ impl OcasumApp {
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgb(pal.muted))
+                                        .text_color(rgb(pal.text))
                                         .child(self.tr("pers.display.brightness")),
                                 )
                                 .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(spacing::XS))
-                                        .child(
-                                            Button::new(bm_id)
-                                                .xsmall()
-                                                .label("-5%")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if light {
-                                                        this.cfg.light_brightness =
-                                                            this.cfg.light_brightness.saturating_sub(5);
-                                                    } else {
-                                                        this.cfg.dark_brightness =
-                                                            this.cfg.dark_brightness.saturating_sub(5);
-                                                    }
-                                                    this.persist_and_sync();
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .child(
-                                            div()
-                                                .min_w(px(34.0))
-                                                .text_center()
-                                                .text_xs()
-                                                .text_color(rgb(pal.text))
-                                                .child(format!("{brightness}%")),
-                                        )
-                                        .child(
-                                            Button::new(bp_id)
-                                                .xsmall()
-                                                .label("+5%")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if light {
-                                                        this.cfg.light_brightness = this
-                                                            .cfg
-                                                            .light_brightness
-                                                            .saturating_add(5)
-                                                            .min(100);
-                                                    } else {
-                                                        this.cfg.dark_brightness = this
-                                                            .cfg
-                                                            .dark_brightness
-                                                            .saturating_add(5)
-                                                            .min(100);
-                                                    }
-                                                    this.persist_and_sync();
-                                                    cx.notify();
-                                                })),
-                                        ),
+                                    Switch::new(sw_br_id)
+                                        .checked(self.cfg.switch_brightness)
+                                        .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                            this.cfg.switch_brightness = *v;
+                                            this.persist_and_sync();
+                                            cx.notify();
+                                        })),
                                 ),
                         )
                         .child(
-                            div()
-                                .relative()
-                                .w_full()
-                                .h(px(6.0))
-                                .rounded_full()
-                                .overflow_hidden()
-                                .bg(rgb(pal.surface_alt))
-                                .border_1()
-                                .border_color(rgb(pal.border))
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(gpui::relative(frac))
-                                        .bg(rgb(pal.accent)),
-                                ),
+                            div().w_full().opacity(b_dim).child(
+                                Slider::new(br_slider)
+                                    .horizontal()
+                                    .disabled(!self.cfg.switch_brightness),
+                            ),
                         ),
                 )
             })
@@ -635,7 +545,6 @@ impl OcasumApp {
         pal: &UiPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let br_supported = self.daemon_status.brightness_supported;
         let adv_on = self.cfg.display_advanced_enabled;
         let presets_dim = if !self.cfg.switch_display || adv_on {
             layout::DIMMED_OPACITY
@@ -723,34 +632,39 @@ impl OcasumApp {
                         .gap(px(spacing::MD))
                         .p(px(spacing::MD))
                         .rounded_md()
-                        .bg(rgba(0xF973_161A))
+                        .bg(rgb(pal.surface_alt))
                         .border_1()
-                        .border_color(rgb(pal.accent))
+                        .border_color(rgb(pal.border))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(spacing::SM))
+                                .gap(px(spacing::MD))
                                 .min_w_0()
                                 .child(
-                                    Icon::new(IconName::Info)
-                                        .size(px(sizes::ICON_BASE))
-                                        .text_color(rgb(pal.accent))
-                                        .flex_shrink_0(),
+                                    Switch::new("sw-display-adv-inline")
+                                        .checked(true)
+                                        .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                            this.cfg.display_advanced_enabled = *v;
+                                            this.persist_and_sync();
+                                            cx.notify();
+                                        })),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgb(pal.text))
+                                        .text_color(rgb(pal.muted))
                                         .child(self.tr("pers.display.adv_active_banner")),
                                 ),
                         )
                         .child(
-                            Switch::new("sw-display-adv-inline")
-                                .checked(true)
-                                .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                    this.cfg.display_advanced_enabled = *v;
-                                    this.persist_and_sync();
+                            Button::new("btn-display-adv-edit")
+                                .small()
+                                .icon(Icon::new(IconName::SlidersHorizontal))
+                                .label(self.tr("pers.display.edit_adv_btn"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.sync_pin_controls(window, cx);
+                                    this.show_display_advanced_modal = true;
                                     cx.notify();
                                 })),
                         ),
@@ -766,50 +680,29 @@ impl OcasumApp {
                     .child(self.render_display_panel(true, pal, cx))
                     .child(self.render_display_panel(false, pal, cx)),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(spacing::MD))
-                    .pt(px(spacing::LG))
-                    .border_t_1()
-                    .border_color(rgb(pal.border))
-                    .opacity(footer_dim)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(spacing::MD))
-                            .when(br_supported, |d| {
-                                d.child(
-                                    Switch::new("sw-brightness")
-                                        .checked(self.cfg.switch_brightness)
-                                        .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                            this.cfg.switch_brightness = *v;
-                                            this.persist_and_sync();
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(pal.text))
-                                        .child(self.tr("pers.display.sync_brightness")),
-                                )
-                            }),
-                    )
-                    .child(
-                        Button::new("btn-display-adv")
-                            .small()
-                            .icon(Icon::new(IconName::SlidersHorizontal))
-                            .label(self.tr("pers.display.adv_btn"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_display_advanced_modal = true;
-                                cx.notify();
-                            })),
-                    ),
-            )
+            .when(!adv_on, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .pt(px(spacing::LG))
+                        .border_t_1()
+                        .border_color(rgb(pal.border))
+                        .opacity(footer_dim)
+                        .child(
+                            Button::new("btn-display-adv")
+                                .small()
+                                .icon(Icon::new(IconName::SlidersHorizontal))
+                                .label(self.tr("pers.display.adv_btn"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.sync_pin_controls(window, cx);
+                                    this.show_display_advanced_modal = true;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
     }
 
     fn render_cursor_panel(
