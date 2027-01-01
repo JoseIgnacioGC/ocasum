@@ -12,7 +12,7 @@ Ocasum is an open-source desktop switcher for Windows 10 and 11 inspired by [Aut
 
 ## Download
 
-### Download from GitHub
+### Download & Install from GitHub
 
 - [ocasum-windows-x64-setup.exe](https://github.com/JoseIgnacioGC/ocasum/releases/latest/download/ocasum-windows-x64-setup.exe)
 
