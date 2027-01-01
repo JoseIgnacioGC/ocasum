@@ -1,10 +1,14 @@
 use crate::app::{EditField, OcasumApp};
 use crate::palettes::UiPalette;
 use crate::tokens::{layout, radii, sizes, spacing};
-use gpui::{Context, MouseButton, MouseMoveEvent, ObjectFit, canvas, div, img, prelude::*, px, rgb, rgba};
+use gpui::{
+    Context, Focusable, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, canvas, div, img,
+    prelude::*, px, rgb, rgba,
+};
 use gpui_component::Icon;
 use gpui_component::Sizable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::input::Input;
 use gpui_component::slider::Slider;
 use gpui_component::switch::Switch;
 use gpui_kit_assets::IconName;
@@ -102,6 +106,7 @@ impl OcasumApp {
                         .absolute()
                         .top(px(spacing::SM))
                         .left(px(spacing::SM))
+                        .min_w(px(74.0))
                         .px(px(spacing::SM))
                         .py(px(spacing::XS))
                         .rounded(px(radii::SM))
@@ -147,6 +152,16 @@ impl OcasumApp {
         )
     }
 
+    fn minutes_from_track_x(&self, x: gpui::Pixels) -> Option<(u8, u8)> {
+        let bounds = self.timeline_bounds.get()?;
+        let width = f32::from(bounds.size.width).max(1.0);
+        let rel = (f32::from(x - bounds.origin.x) / width).clamp(0.0, 1.0);
+        let raw_mins = (rel * 1435.0).round() as i32;
+        let snapped = ((raw_mins + 2) / 5) * 5;
+        let clamped = snapped.clamp(0, 1435) as u32;
+        Some(((clamped / 60) as u8, (clamped % 60) as u8))
+    }
+
     fn apply_pin_drag(
         &mut self,
         ev: &MouseMoveEvent,
@@ -156,16 +171,9 @@ impl OcasumApp {
         let Some(idx) = self.dragging_pin_idx else {
             return;
         };
-        let Some(bounds) = self.timeline_bounds.get() else {
+        let Some((h, m)) = self.minutes_from_track_x(ev.position.x) else {
             return;
         };
-        let width = f32::from(bounds.size.width).max(1.0);
-        let rel = (f32::from(ev.position.x - bounds.origin.x) / width).clamp(0.0, 1.0);
-        let raw_mins = (rel * 1435.0).round() as i32;
-        let snapped = ((raw_mins + 2) / 5) * 5;
-        let clamped = snapped.clamp(0, 1435) as u32;
-        let h = (clamped / 60) as u8;
-        let m = (clamped % 60) as u8;
         if let Some(step) = self.cfg.display_steps.get_mut(idx)
             && (step.hour != h || step.minute != m)
         {
@@ -178,6 +186,79 @@ impl OcasumApp {
                 .pin_minute
                 .update(cx, |s, cx| s.set_value(format!("{m:02}"), window, cx));
             cx.notify();
+        }
+    }
+
+    fn add_pin_at(&mut self, hour: u8, minute: u8, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let mut preview_cfg = self.cfg.clone();
+        preview_cfg.display_advanced_enabled = true;
+        let secs = (hour.min(23) as u32) * 3600 + (minute.min(59) as u32) * 60;
+        let (nl_on, kelvin, br, _) = resolve_display_target(&preview_cfg, self.mode, secs);
+        self.cfg.display_steps.push(DisplayStep {
+            hour: hour.min(23),
+            minute: minute.min(59),
+            night_light_on: nl_on,
+            kelvin,
+            brightness: br,
+        });
+        self.selected_display_step = Some(self.cfg.display_steps.len() - 1);
+        self.sync_pin_controls(window, cx);
+        self.persist_and_sync();
+        cx.notify();
+    }
+
+    fn delete_pin(&mut self, idx: usize, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        if idx >= self.cfg.display_steps.len() {
+            return;
+        }
+        self.dragging_pin_idx = None;
+        self.cfg.display_steps.remove(idx);
+        if self.cfg.display_steps.is_empty() {
+            self.selected_display_step = None;
+        } else {
+            self.selected_display_step = Some(
+                self.selected_display_step
+                    .unwrap_or(0)
+                    .min(self.cfg.display_steps.len() - 1),
+            );
+        }
+        self.sync_pin_controls(window, cx);
+        self.persist_and_sync();
+        cx.notify();
+    }
+
+    fn render_pin_time_digit(
+        &self,
+        id: &'static str,
+        field: EditField,
+        display_text: String,
+        input: &gpui::Entity<gpui_component::input::InputState>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        if self.editing_field == Some(field) {
+            div()
+                .w(px(36.0))
+                .flex_shrink_0()
+                .child(Input::new(input).xsmall())
+                .into_any_element()
+        } else {
+            let input_c = input.clone();
+            div()
+                .id(id)
+                .px(px(3.0))
+                .py(px(1.0))
+                .rounded(px(radii::SM))
+                .cursor_text()
+                .text_center()
+                .text_sm()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.editing_field = Some(field);
+                    let fh = input_c.read(cx).focus_handle(cx);
+                    window.focus(&fh, cx);
+                    cx.notify();
+                }))
+                .child(display_text)
+                .into_any_element()
         }
     }
 
@@ -248,7 +329,7 @@ impl OcasumApp {
                     .left(gpui::relative(frac))
                     .ml(px(-10.0))
                     .w(px(20.0))
-                    .h(px(48.0))
+                    .h(px(46.0))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -257,29 +338,27 @@ impl OcasumApp {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
                             this.selected_display_step = Some(orig_idx);
                             this.dragging_pin_idx = Some(orig_idx);
                             this.sync_pin_controls(window, cx);
                             cx.notify();
                         }),
                     )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.delete_pin(orig_idx, window, cx);
+                        }),
+                    )
                     .child(
                         div()
-                            .size(px(if is_sel { 18.0 } else { 14.0 }))
+                            .size(px(if is_sel { 16.0 } else { 13.0 }))
                             .rounded_full()
                             .bg(rgb(head_bg))
                             .border_2()
-                            .border_color(rgb(head_border))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when(is_sel, |d| {
-                                d.child(
-                                    Icon::new(IconName::Pin)
-                                        .size(px(10.0))
-                                        .text_color(rgb(pal.accent_fg)),
-                                )
-                            }),
+                            .border_color(rgb(head_border)),
                     )
                     .child(
                         div()
@@ -314,7 +393,18 @@ impl OcasumApp {
                     .id("display-pin-track")
                     .relative()
                     .w_full()
-                    .h(px(50.0))
+                    .h(px(48.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            if ev.click_count >= 2
+                                && let Some((h, m)) = this.minutes_from_track_x(ev.position.x)
+                            {
+                                this.add_pin_at(h, m, window, cx);
+                            }
+                        }),
+                    )
                     .on_mouse_move(cx.listener(|this, ev, window, cx| {
                         this.apply_pin_drag(ev, window, cx);
                     }))
@@ -387,23 +477,20 @@ impl OcasumApp {
                                 if this.cfg.display_steps.is_empty() {
                                     this.cfg.display_steps = default_display_steps();
                                     this.selected_display_step = Some(0);
+                                    this.sync_pin_controls(window, cx);
+                                    this.persist_and_sync();
+                                    cx.notify();
                                 } else {
-                                    let last = this
+                                    let mut next = this
                                         .cfg
                                         .display_steps
                                         .iter()
                                         .max_by_key(|s| (s.hour, s.minute))
                                         .cloned()
                                         .unwrap_or_default();
-                                    let mut next = last;
                                     step_time_wrap(&mut next, 120);
-                                    this.cfg.display_steps.push(next);
-                                    this.selected_display_step =
-                                        Some(this.cfg.display_steps.len() - 1);
+                                    this.add_pin_at(next.hour, next.minute, window, cx);
                                 }
-                                this.sync_pin_controls(window, cx);
-                                this.persist_and_sync();
-                                cx.notify();
                             })),
                     )
                     .when(has_selected, |d| {
@@ -414,19 +501,8 @@ impl OcasumApp {
                                 .icon(Icon::new(IconName::Trash))
                                 .label(self.tr("pers.display.delete_pin"))
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    if let Some(idx) = this.selected_display_step
-                                        && idx < this.cfg.display_steps.len()
-                                    {
-                                        this.cfg.display_steps.remove(idx);
-                                        if this.cfg.display_steps.is_empty() {
-                                            this.selected_display_step = None;
-                                        } else {
-                                            this.selected_display_step =
-                                                Some(idx.min(this.cfg.display_steps.len() - 1));
-                                        }
-                                        this.sync_pin_controls(window, cx);
-                                        this.persist_and_sync();
-                                        cx.notify();
+                                    if let Some(idx) = this.selected_display_step {
+                                        this.delete_pin(idx, window, cx);
                                     }
                                 })),
                         )
@@ -475,15 +551,15 @@ impl OcasumApp {
             .border_1()
             .border_color(rgb(pal.border))
             .flex()
-            .items_center()
+            .items_start()
             .gap(px(spacing::XXL))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .items_center()
-                    .justify_center()
-                    .gap(px(spacing::SM))
+                    .justify_start()
+                    .gap(px(spacing::XS))
                     .flex_shrink_0()
                     .child(
                         div()
@@ -495,7 +571,7 @@ impl OcasumApp {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(spacing::XS))
+                            .gap(px(2.0))
                             .child(
                                 Button::new("pin-t-minus")
                                     .xsmall()
@@ -516,45 +592,52 @@ impl OcasumApp {
                                         }
                                     })),
                             )
-                            .child(self.clickable_numeric(
+                            .child(self.render_pin_time_digit(
                                 "edit-pin-h",
                                 EditField::PinHour,
                                 hour_display,
                                 &self.inputs.pin_hour,
-                                sizes::INPUT_TIME_W,
                                 cx,
                             ))
                             .child(div().text_sm().text_color(rgb(pal.muted)).child(":"))
-                            .child(self.clickable_numeric(
+                            .child(self.render_pin_time_digit(
                                 "edit-pin-m",
                                 EditField::PinMinute,
                                 min_display,
                                 &self.inputs.pin_minute,
-                                sizes::INPUT_TIME_W,
                                 cx,
                             ))
                             .when_some(suffix, |d, sfx| {
-                                d.child(div().text_xs().text_color(rgb(pal.muted)).child(sfx))
+                                d.child(
+                                    div()
+                                        .pl(px(2.0))
+                                        .text_xs()
+                                        .text_color(rgb(pal.muted))
+                                        .child(sfx),
+                                )
                             })
                             .child(
-                                Button::new("pin-t-plus")
-                                    .xsmall()
-                                    .label("+15m")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if let Some(s) = this.cfg.display_steps.get_mut(orig_idx) {
-                                            step_time_wrap(s, 15);
-                                            let hh = format!("{:02}", s.hour);
-                                            let mm = format!("{:02}", s.minute);
-                                            this.inputs
-                                                .pin_hour
-                                                .update(cx, |st, cx| st.set_value(hh, window, cx));
-                                            this.inputs
-                                                .pin_minute
-                                                .update(cx, |st, cx| st.set_value(mm, window, cx));
-                                            this.persist_and_sync();
-                                            cx.notify();
-                                        }
-                                    })),
+                                div().pl(px(2.0)).child(
+                                    Button::new("pin-t-plus")
+                                        .xsmall()
+                                        .label("+15m")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if let Some(s) = this.cfg.display_steps.get_mut(orig_idx)
+                                            {
+                                                step_time_wrap(s, 15);
+                                                let hh = format!("{:02}", s.hour);
+                                                let mm = format!("{:02}", s.minute);
+                                                this.inputs.pin_hour.update(cx, |st, cx| {
+                                                    st.set_value(hh, window, cx)
+                                                });
+                                                this.inputs.pin_minute.update(cx, |st, cx| {
+                                                    st.set_value(mm, window, cx)
+                                                });
+                                                this.persist_and_sync();
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
                             ),
                     ),
             )
@@ -604,11 +687,16 @@ impl OcasumApp {
                                     ),
                             )
                             .child(
-                                div().w_full().opacity(k_dim).child(
-                                    Slider::new(&self.display_sliders.pin_temp)
-                                        .horizontal()
-                                        .disabled(!nl_on),
-                                ),
+                                div()
+                                    .w_full()
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .opacity(k_dim)
+                                    .child(
+                                        Slider::new(&self.display_sliders.pin_temp)
+                                            .horizontal()
+                                            .disabled(!nl_on),
+                                    ),
                             ),
                     )
                     .when(br_supported, |d| {
@@ -640,11 +728,16 @@ impl OcasumApp {
                                         ),
                                 )
                                 .child(
-                                    div().w_full().opacity(b_dim).child(
-                                        Slider::new(&self.display_sliders.pin_br)
-                                            .horizontal()
-                                            .disabled(!self.cfg.switch_brightness),
-                                    ),
+                                    div()
+                                        .w_full()
+                                        .px(px(12.0))
+                                        .py(px(6.0))
+                                        .opacity(b_dim)
+                                        .child(
+                                            Slider::new(&self.display_sliders.pin_br)
+                                                .horizontal()
+                                                .disabled(!self.cfg.switch_brightness),
+                                        ),
                                 ),
                         )
                     }),
@@ -672,6 +765,7 @@ impl OcasumApp {
             .id("display-adv-overlay")
             .absolute()
             .inset_0()
+            .occlude()
             .flex()
             .items_center()
             .justify_center()
@@ -682,30 +776,46 @@ impl OcasumApp {
                     .absolute()
                     .inset_0()
                     .bg(rgba(0x0000_00A8))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.dragging_pin_idx = None;
-                        this.show_display_advanced_modal = false;
-                        cx.notify();
-                    })),
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.dragging_pin_idx = None;
+                            this.show_display_advanced_modal = false;
+                            cx.notify();
+                        }),
+                    ),
             )
             .child(
                 div()
                     .id("display-adv-dialog")
                     .relative()
+                    .occlude()
                     .w(px(680.0))
                     .max_w_full()
-                    .max_h(px(640.0))
-                    .p(px(22.0))
+                    .h(px(600.0))
+                    .max_h(gpui::relative(0.92))
                     .rounded_xl()
+                    .overflow_hidden()
                     .bg(rgb(pal.card_bg))
                     .border_1()
                     .border_color(rgb(pal.border))
                     .shadow_lg()
                     .flex()
                     .flex_col()
-                    .gap(px(spacing::LG))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     .child(
                         div()
+                            .flex_shrink_0()
+                            .px(px(22.0))
+                            .pt(px(18.0))
+                            .pb(px(12.0))
+                            .border_b_1()
+                            .border_color(rgb(pal.border))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -741,154 +851,181 @@ impl OcasumApp {
                     )
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(spacing::LG))
-                            .p(px(spacing::LG))
-                            .rounded_md()
-                            .bg(rgb(pal.surface_alt))
-                            .border_1()
-                            .border_color(rgb(pal.border))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(spacing::XXS))
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(rgb(pal.text))
-                                            .child(self.tr("pers.display.adv_enable_title")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(pal.muted))
-                                            .child(self.tr("pers.display.adv_enable_desc")),
-                                    ),
-                            )
-                            .child(
-                                Switch::new("sw-display-adv")
-                                    .checked(adv_enabled)
-                                    .on_click(cx.listener(|this, v: &bool, window, cx| {
-                                        this.cfg.display_advanced_enabled = *v;
-                                        if *v && this.cfg.display_steps.is_empty() {
-                                            this.cfg.display_steps = default_display_steps();
-                                            this.selected_display_step = Some(0);
-                                        }
-                                        this.sync_pin_controls(window, cx);
-                                        this.persist_and_sync();
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
+                            .id("display-adv-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px(px(22.0))
+                            .py(px(16.0))
                             .flex()
                             .flex_col()
                             .gap(px(spacing::LG))
-                            .opacity(content_dim)
-                            .when_some(selected_step, |d, step| {
-                                d.child(self.render_selected_pin_preview(step, pal))
-                            })
-                            .child(self.render_pin_timeline(selected_idx, pal, cx))
-                            .when_some(
-                                selected_idx.zip(selected_step),
-                                |d, (orig_idx, step)| {
-                                    d.child(self.render_selected_pin_editor(orig_idx, step, pal, cx))
-                                },
-                            )
-                            .when(selected_step.is_none(), |d| {
-                                d.child(
-                                    div()
-                                        .p(px(spacing::LG))
-                                        .rounded_md()
-                                        .bg(rgb(pal.surface_alt))
-                                        .text_xs()
-                                        .text_color(rgb(pal.muted))
-                                        .child(self.tr("pers.display.steps_empty")),
-                                )
-                            })
                             .child(
                                 div()
                                     .flex()
-                                    .flex_col()
-                                    .gap(px(spacing::SM))
-                                    .pt(px(spacing::MD))
-                                    .border_t_1()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(spacing::LG))
+                                    .p(px(spacing::LG))
+                                    .rounded_md()
+                                    .bg(rgb(pal.surface_alt))
+                                    .border_1()
                                     .border_color(rgb(pal.border))
                                     .child(
                                         div()
                                             .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(spacing::LG))
+                                            .flex_col()
+                                            .gap(px(spacing::XXS))
+                                            .min_w_0()
                                             .child(
                                                 div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(spacing::XXS))
-                                                    .child(
-                                                        div()
-                                                            .text_sm()
-                                                            .text_color(rgb(pal.text))
-                                                            .child(
-                                                                self.tr("pers.display.smooth_title"),
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(rgb(pal.muted))
-                                                            .child(
-                                                                self.tr("pers.display.smooth_desc"),
-                                                            ),
-                                                    ),
-                                            )
-                                            .child(
-                                                Switch::new("sw-display-smooth")
-                                                    .checked(self.cfg.display_smooth_transition)
-                                                    .on_click(cx.listener(
-                                                        |this, v: &bool, _, cx| {
-                                                            this.cfg.display_smooth_transition = *v;
-                                                            this.persist_and_sync();
-                                                            cx.notify();
-                                                        },
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(spacing::MD))
-                                            .p(px(spacing::MD))
-                                            .rounded_md()
-                                            .bg(rgba(0xF59E_0B18))
-                                            .border_1()
-                                            .border_color(rgb(pal.warn))
-                                            .child(
-                                                Icon::new(IconName::TriangleAlert)
-                                                    .size(px(sizes::ICON_BASE))
-                                                    .text_color(rgb(pal.warn))
-                                                    .flex_shrink_0(),
+                                                    .text_sm()
+                                                    .text_color(rgb(pal.text))
+                                                    .child(self.tr("pers.display.adv_enable_title")),
                                             )
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(rgb(pal.text))
-                                                    .child(self.tr("pers.display.smooth_warning")),
+                                                    .text_color(rgb(pal.muted))
+                                                    .child(self.tr("pers.display.adv_enable_desc")),
+                                            ),
+                                    )
+                                    .child(
+                                        Switch::new("sw-display-adv")
+                                            .checked(adv_enabled)
+                                            .on_click(cx.listener(|this, v: &bool, window, cx| {
+                                                this.cfg.display_advanced_enabled = *v;
+                                                if *v && this.cfg.display_steps.is_empty() {
+                                                    this.cfg.display_steps =
+                                                        default_display_steps();
+                                                    this.selected_display_step = Some(0);
+                                                }
+                                                this.sync_pin_controls(window, cx);
+                                                this.persist_and_sync();
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(spacing::LG))
+                                    .opacity(content_dim)
+                                    .when_some(selected_step, |d, step| {
+                                        d.child(self.render_selected_pin_preview(step, pal))
+                                    })
+                                    .child(self.render_pin_timeline(selected_idx, pal, cx))
+                                    .when_some(
+                                        selected_idx.zip(selected_step),
+                                        |d, (orig_idx, step)| {
+                                            d.child(
+                                                self.render_selected_pin_editor(
+                                                    orig_idx, step, pal, cx,
+                                                ),
+                                            )
+                                        },
+                                    )
+                                    .when(selected_step.is_none(), |d| {
+                                        d.child(
+                                            div()
+                                                .p(px(spacing::LG))
+                                                .rounded_md()
+                                                .bg(rgb(pal.surface_alt))
+                                                .text_xs()
+                                                .text_color(rgb(pal.muted))
+                                                .child(self.tr("pers.display.steps_empty")),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(spacing::SM))
+                                            .pt(px(spacing::MD))
+                                            .border_t_1()
+                                            .border_color(rgb(pal.border))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(spacing::LG))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(spacing::XXS))
+                                                            .child(
+                                                                div()
+                                                                    .text_sm()
+                                                                    .text_color(rgb(pal.text))
+                                                                    .child(self.tr(
+                                                                        "pers.display.smooth_title",
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(rgb(pal.muted))
+                                                                    .child(self.tr(
+                                                                        "pers.display.smooth_desc",
+                                                                    )),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        Switch::new("sw-display-smooth")
+                                                            .checked(
+                                                                self.cfg.display_smooth_transition,
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                |this, v: &bool, _, cx| {
+                                                                    this.cfg
+                                                                        .display_smooth_transition =
+                                                                        *v;
+                                                                    this.persist_and_sync();
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(spacing::MD))
+                                                    .p(px(spacing::MD))
+                                                    .rounded_md()
+                                                    .bg(rgba(0xF59E_0B18))
+                                                    .border_1()
+                                                    .border_color(rgb(pal.warn))
+                                                    .child(
+                                                        Icon::new(IconName::TriangleAlert)
+                                                            .size(px(sizes::ICON_BASE))
+                                                            .text_color(rgb(pal.warn))
+                                                            .flex_shrink_0(),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(rgb(pal.text))
+                                                            .child(self.tr(
+                                                                "pers.display.smooth_warning",
+                                                            )),
+                                                    ),
                                             ),
                                     ),
                             ),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
+                            .px(px(22.0))
+                            .py(px(12.0))
+                            .border_t_1()
+                            .border_color(rgb(pal.border))
                             .flex()
                             .justify_end()
-                            .pt(px(spacing::XS))
                             .child(
                                 Button::new("display-adv-done")
                                     .small()

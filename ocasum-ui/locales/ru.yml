@@ -89,7 +89,7 @@ pers.display.delete_pin: "Удалить метку"
 pers.display.pin_time: "Время"
 pers.display.smooth_title: "Плавный переход"
 pers.display.smooth_desc: "Плавно менять температуру и яркость каждую минуту между метками"
-pers.display.smooth_warning: "Может повысить нагрузку на ЦП и число пробуждений."
+pers.display.smooth_warning: "Плавный переход (Gradual transition) может повысить нагрузку на ЦП и число пробуждений."
 pers.display.done: "Готово"
 
 pers.cur.title: "Указатели мыши"

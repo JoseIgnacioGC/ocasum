@@ -89,7 +89,7 @@ pers.display.delete_pin: "删除锚点"
 pers.display.pin_time: "时间"
 pers.display.smooth_title: "渐变过渡"
 pers.display.smooth_desc: "在锚点之间每分钟平滑插值色温和亮度"
-pers.display.smooth_warning: "可能会增加 CPU 与唤醒占用。"
+pers.display.smooth_warning: "渐变过渡（Gradual transition）可能会增加 CPU 与唤醒占用。"
 pers.display.done: "完成"
 
 pers.cur.title: "鼠标指针"

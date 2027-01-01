@@ -90,7 +90,6 @@ impl OcasumApp {
         div()
             .flex_1()
             .min_w_0()
-            .overflow_hidden()
             .flex()
             .flex_col()
             .gap(px(spacing::LG))
@@ -364,7 +363,6 @@ impl OcasumApp {
         div()
             .flex_1()
             .min_w_0()
-            .overflow_hidden()
             .flex()
             .flex_col()
             .gap(px(spacing::LG))
@@ -420,6 +418,7 @@ impl OcasumApp {
                             .absolute()
                             .top(px(spacing::SM))
                             .left(px(spacing::SM))
+                            .min_w(px(74.0))
                             .px(px(spacing::SM))
                             .py(px(spacing::XS))
                             .rounded(px(radii::SM))
@@ -497,6 +496,8 @@ impl OcasumApp {
                     .child(
                         div()
                             .w_full()
+                            .px(px(12.0))
+                            .py(px(6.0))
                             .opacity(k_dim)
                             .child(Slider::new(temp_slider).horizontal().disabled(!nl_on)),
                     ),
@@ -530,11 +531,16 @@ impl OcasumApp {
                                 ),
                         )
                         .child(
-                            div().w_full().opacity(b_dim).child(
-                                Slider::new(br_slider)
-                                    .horizontal()
-                                    .disabled(!self.cfg.switch_brightness),
-                            ),
+                            div()
+                                .w_full()
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .opacity(b_dim)
+                                .child(
+                                    Slider::new(br_slider)
+                                        .horizontal()
+                                        .disabled(!self.cfg.switch_brightness),
+                                ),
                         ),
                 )
             })
@@ -752,7 +758,6 @@ impl OcasumApp {
         div()
             .flex_1()
             .min_w_0()
-            .overflow_hidden()
             .flex()
             .flex_col()
             .gap(px(spacing::LG))
@@ -865,7 +870,6 @@ impl OcasumApp {
         div()
             .flex_1()
             .min_w_0()
-            .overflow_hidden()
             .flex()
             .flex_col()
             .gap(px(spacing::LG))

@@ -89,7 +89,7 @@ pers.display.delete_pin: "Delete Pin"
 pers.display.pin_time: "Time"
 pers.display.smooth_title: "Gradual transition"
 pers.display.smooth_desc: "Smoothly interpolate warmth and brightness every minute between pins"
-pers.display.smooth_warning: "May increase CPU and wake usage."
+pers.display.smooth_warning: "Gradual transition may increase CPU and wake usage."
 pers.display.done: "Done"
 
 pers.cur.title: "Mouse pointers"

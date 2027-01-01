@@ -89,7 +89,7 @@ pers.display.delete_pin: "Eliminar pin"
 pers.display.pin_time: "Hora"
 pers.display.smooth_title: "Transición gradual"
 pers.display.smooth_desc: "Interpola suavemente calidez y brillo cada minuto entre pines"
-pers.display.smooth_warning: "Puede aumentar el uso de CPU y activaciones."
+pers.display.smooth_warning: "Gradual transition puede incrementar el uso de CPU y activaciones."
 pers.display.done: "Listo"
 
 pers.cur.title: "Punteros del mouse"
