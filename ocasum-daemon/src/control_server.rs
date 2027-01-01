@@ -1,4 +1,5 @@
 use crate::conditions;
+use crate::display;
 use crate::sensors;
 use crate::theme;
 use crate::wallpaper;
@@ -213,6 +214,8 @@ pub fn handle_request(hwnd: HWND, state: &mut DaemonState, req: ControlRequest) 
                         crate::arm_override_timer(hwnd, &state.cfg);
                     }
                 }
+                crate::sync_display(hwnd, state, false);
+                display::refresh_hardware_status();
             }
             if let Some(hub) = state.control_hub.as_ref() {
                 hub.publish("daemon", "config_changed", json!({ "patch": patch }));
@@ -299,6 +302,8 @@ pub fn handle_request(hwnd: HWND, state: &mut DaemonState, req: ControlRequest) 
                             crate::arm_override_timer(hwnd, &state.cfg);
                         }
                     }
+                    crate::sync_display(hwnd, state, false);
+                    display::refresh_hardware_status();
                 }
                 ControlResponse::ok(id, json!({ "action": "reload" }))
             }
@@ -425,6 +430,10 @@ pub fn handle_request(hwnd: HWND, state: &mut DaemonState, req: ControlRequest) 
                 }
                 "time_tick" => {
                     evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule, false);
+                }
+                "display_tick" => {
+                    crate::sync_display(hwnd, state, false);
+                    display::refresh_hardware_status();
                 }
                 "resume" | "resume_suspend" | "display_on" | "session_unlock" | "time_change" => {
                     evaluate_power_and_schedule(hwnd, state, SwitchSource::Resume, true);

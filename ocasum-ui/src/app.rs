@@ -503,6 +503,7 @@ pub struct OcasumApp {
     pub(crate) diag_notice: Option<String>,
     pub(crate) show_uninstall_modal: bool,
     pub(crate) show_adm_import_modal: bool,
+    pub(crate) show_display_advanced_modal: bool,
     pub(crate) use_24h_time: bool,
     pub(crate) last_config_mtime: Option<SystemTime>,
     pub(crate) pending_input_sync: bool,
@@ -1038,6 +1039,7 @@ impl OcasumApp {
             diag_notice: None,
             show_uninstall_modal: false,
             show_adm_import_modal: false,
+            show_display_advanced_modal: false,
             use_24h_time: system_uses_24h_time(),
             last_config_mtime,
             pending_input_sync: false,
@@ -1502,6 +1504,10 @@ impl OcasumApp {
                         || next_status.detected_monitors != app.daemon_status.detected_monitors
                         || next_status.last_switch_epoch != app.daemon_status.last_switch_epoch
                         || next_status.last_switch_source != app.daemon_status.last_switch_source
+                        || next_status.brightness_supported != app.daemon_status.brightness_supported
+                        || next_status.current_brightness != app.daemon_status.current_brightness
+                        || next_status.current_night_light_on != app.daemon_status.current_night_light_on
+                        || next_status.current_night_light_kelvin != app.daemon_status.current_night_light_kelvin
                     {
                         app.daemon_status = next_status;
                         dirty = true;
@@ -1630,6 +1636,21 @@ impl OcasumApp {
 
     pub(crate) fn tr(&self, key: &str) -> String {
         rust_i18n::t!(key).into_owned()
+    }
+
+    pub(crate) fn format_clock_time(&self, hour: u8, minute: u8) -> String {
+        let h = hour % 24;
+        let m = minute.min(59);
+        if self.use_24h_time {
+            format!("{h:02}:{m:02}")
+        } else {
+            let suffix = if h < 12 { "AM" } else { "PM" };
+            let h12 = match h % 12 {
+                0 => 12,
+                v => v,
+            };
+            format!("{h12}:{m:02} {suffix}")
+        }
     }
 
     pub(crate) fn refresh_service_status(&mut self) {
@@ -2164,6 +2185,9 @@ impl Render for OcasumApp {
         let root_div = root_div.child(self.render_dev_overlay(&pal, cx));
 
         root_div
+            .when(self.show_display_advanced_modal, |d| {
+                d.child(self.render_display_advanced_modal(&pal, cx))
+            })
             .when(self.show_uninstall_modal, |d| {
                 d.child(self.render_uninstall_modal(&pal, cx))
             })

@@ -4432,6 +4432,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "win-nightlight-lib",
  "windows 0.101.0",
  "windows-sys 0.101.0",
  "winresource",
@@ -7517,6 +7518,17 @@ name = "widestring"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
+
+[[package]]
+name = "win-nightlight-lib"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eabe13ecd582621ad50cf0a64530527ef39c01899ce47b384713dcadafd1acfd"
+dependencies = [
+ "thiserror",
+ "windows-registry 0.101.0",
+ "windows-result 0.101.0",
+]
 
 [[package]]
 name = "winapi"

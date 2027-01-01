@@ -7,6 +7,7 @@ static ALLOC: dhat::Alloc = dhat::Alloc;
 mod cli;
 mod conditions;
 mod control_server;
+mod display;
 mod hotkeys;
 mod scripts;
 mod sensors;
@@ -49,6 +50,7 @@ const TIMER_CONDITION_ID: usize = 2;
 const TIMER_TASKBAR_ID: usize = 3;
 const TIMER_AC_RESUME_ID: usize = 4;
 const TIMER_TELEMETRY_ID: usize = 5;
+const TIMER_DISPLAY_ID: usize = 6;
 const DEFAULT_MEM_PASSIVE_SECS: u64 = 1800;
 const DEFAULT_MEM_VERBOSE_SECS: u64 = 60;
 const WM_TIMECHANGE: u32 = 0x001E;
@@ -187,6 +189,7 @@ fn disable_all_active_schedules_and_tasks(
         KillTimer(hwnd, TIMER_CONDITION_ID);
         KillTimer(hwnd, TIMER_TASKBAR_ID);
         KillTimer(hwnd, TIMER_AC_RESUME_ID);
+        KillTimer(hwnd, TIMER_DISPLAY_ID);
     }
     state.pending_auto_target = None;
     state.pending_taskbar_mode = None;
@@ -251,6 +254,33 @@ fn record_telemetry_sample(state: &DaemonState, reason: &str) {
     }
 }
 
+pub(crate) fn arm_display_timer(hwnd: HWND, next_ms: Option<u32>) {
+    // SAFETY: hwnd is the daemon's own top-level message window.
+    unsafe {
+        KillTimer(hwnd, TIMER_DISPLAY_ID);
+    }
+    if let Some(ms) = next_ms {
+        // SAFETY: ms is bounded and TIMER_DISPLAY_ID is a constant timer ID.
+        unsafe {
+            SetTimer(hwnd, TIMER_DISPLAY_ID, ms.max(1000), None);
+        }
+    }
+}
+
+pub(crate) fn sync_display(hwnd: HWND, state: &DaemonState, force: bool) {
+    if state.cfg.paused {
+        arm_display_timer(hwnd, None);
+        return;
+    }
+    let active_mode = match state.cfg.force_mode {
+        ForceMode::Light => ThemeMode::Light,
+        ForceMode::Dark => ThemeMode::Dark,
+        ForceMode::NoForce => theme::current_mode(),
+    };
+    let next_ms = display::apply_display_for_state(active_mode, &state.cfg, force, state.started_at);
+    arm_display_timer(hwnd, next_ms);
+}
+
 fn apply_with_taskbar_timer(
     hwnd: HWND,
     state: &mut DaemonState,
@@ -271,6 +301,7 @@ fn apply_with_taskbar_timer(
         .entered();
         theme::apply_mode(mode, &state.cfg, source)
     };
+    sync_display(hwnd, state, false);
     if let Some(hub) = state.control_hub.as_ref() {
         hub.publish(
             "daemon",
@@ -651,6 +682,7 @@ fn toggle_paused(hwnd: HWND, state: &mut DaemonState) {
         tray::sync_tray(hwnd, state.cfg.show_tray_icon, &mut state.tray_visible);
         tracing::info!("daemon resumed");
         evaluate_power_and_schedule(hwnd, state, SwitchSource::Resume, true);
+        sync_display(hwnd, state, false);
     }
 }
 
@@ -680,6 +712,7 @@ unsafe extern "system" fn wnd_proc(
             logger::set_enabled("ocasum-daemon", state.cfg.logging_enabled);
             tracing::info!("config reloaded");
             refresh_detected_monitors();
+            display::refresh_hardware_status();
             sensors::refresh_geolocation_if_needed(&state.cfg);
             tray::sync_tray(
                 hwnd,
@@ -736,6 +769,7 @@ unsafe extern "system" fn wnd_proc(
                         schedule_taskbar_if_deferred(hwnd, state, prev_mode, defer);
                     }
                 }
+                sync_display(hwnd, state, false);
             }
             return true;
         }
@@ -863,6 +897,10 @@ unsafe extern "system" fn wnd_proc(
                 evaluate_power_and_schedule(hwnd, state, SwitchSource::Battery, false);
                 true
             }
+            WM_TIMER if wparam == TIMER_DISPLAY_ID => {
+                sync_display(hwnd, state, false);
+                true
+            }
             WM_TIMER if wparam == TIMER_TELEMETRY_ID => {
                 record_telemetry_sample(state, "periodic");
                 true
@@ -871,6 +909,7 @@ unsafe extern "system" fn wnd_proc(
                 tracing::info!("system clock or timezone changed; re-evaluating schedule");
                 if !state.cfg.paused {
                     evaluate_power_and_schedule(hwnd, state, SwitchSource::Schedule, true);
+                    sync_display(hwnd, state, false);
                 }
                 true
             }
@@ -878,6 +917,7 @@ unsafe extern "system" fn wnd_proc(
                 tracing::info!("session unlocked; reconciling schedule and Windows theme");
                 if !state.cfg.paused {
                     evaluate_power_and_schedule(hwnd, state, SwitchSource::Resume, true);
+                    sync_display(hwnd, state, false);
                 }
                 true
             }
@@ -887,6 +927,7 @@ unsafe extern "system" fn wnd_proc(
                 state.last_on_ac = conditions::is_on_ac_power();
                 if !state.cfg.paused {
                     evaluate_power_and_schedule(hwnd, state, SwitchSource::Resume, true);
+                    sync_display(hwnd, state, false);
                 }
                 true
             }
@@ -900,6 +941,7 @@ unsafe extern "system" fn wnd_proc(
                     tracing::info!("console display turned on; reconciling schedule and theme");
                     if !state.cfg.paused {
                         evaluate_power_and_schedule(hwnd, state, SwitchSource::Resume, true);
+                        sync_display(hwnd, state, false);
                     }
                 }
                 true
@@ -1302,6 +1344,7 @@ fn run_daemon(cli: DaemonCli, started_at: Instant) -> Result<()> {
         );
     }
     refresh_detected_monitors();
+    display::refresh_hardware_status();
     sensors::refresh_geolocation_if_needed(&cfg);
 
     let msg_reload = unsafe { RegisterWindowMessageW(to_wide("OCASUM_RELOAD_CONFIG").as_ptr()) };
@@ -1407,6 +1450,7 @@ fn run_daemon(cli: DaemonCli, started_at: Instant) -> Result<()> {
         tray::sync_tray(hwnd, st.cfg.show_tray_icon && !st.cfg.paused, &mut st.tray_visible);
         if !st.cfg.paused {
             evaluate_power_and_schedule(hwnd, &mut st, SwitchSource::Resume, true);
+            sync_display(hwnd, &st, false);
         }
         record_telemetry_sample(&st, "startup");
         if st.mem_log_enabled {

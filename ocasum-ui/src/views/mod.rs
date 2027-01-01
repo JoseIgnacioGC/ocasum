@@ -1,5 +1,6 @@
 pub mod about;
 pub mod conditions;
+pub mod display_modal;
 pub mod hotkeys;
 pub mod personalization;
 pub mod schedule;

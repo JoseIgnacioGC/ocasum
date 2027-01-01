@@ -308,6 +308,195 @@ fn default_automation_api() -> bool {
     true
 }
 
+fn default_light_kelvin() -> u16 {
+    6500
+}
+
+fn default_dark_kelvin() -> u16 {
+    3400
+}
+
+fn default_dark_nl_on() -> bool {
+    true
+}
+
+fn default_light_brightness() -> u8 {
+    85
+}
+
+fn default_dark_brightness() -> u8 {
+    45
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct DisplayStep {
+    pub hour: u8,
+    pub minute: u8,
+    pub night_light_on: bool,
+    pub kelvin: u16,
+    pub brightness: u8,
+}
+
+impl Default for DisplayStep {
+    fn default() -> Self {
+        Self {
+            hour: 21,
+            minute: 0,
+            night_light_on: true,
+            kelvin: 3400,
+            brightness: 50,
+        }
+    }
+}
+
+pub fn default_display_steps() -> Vec<DisplayStep> {
+    vec![
+        DisplayStep {
+            hour: 7,
+            minute: 0,
+            night_light_on: false,
+            kelvin: 6500,
+            brightness: 85,
+        },
+        DisplayStep {
+            hour: 19,
+            minute: 0,
+            night_light_on: true,
+            kelvin: 4200,
+            brightness: 60,
+        },
+        DisplayStep {
+            hour: 22,
+            minute: 30,
+            night_light_on: true,
+            kelvin: 2400,
+            brightness: 35,
+        },
+    ]
+}
+
+pub fn kelvin_to_preview_rgb(kelvin: u16) -> u32 {
+    let k = (kelvin.clamp(1200, 6500) as f32) / 100.0;
+    let r = if k <= 66.0 {
+        255.0
+    } else {
+        (329.69873 * (k - 60.0).powf(-0.13320476)).clamp(0.0, 255.0)
+    };
+    let g = if k <= 66.0 {
+        (99.4708 * k.ln() - 161.11957).clamp(0.0, 255.0)
+    } else {
+        (288.12216 * (k - 60.0).powf(-0.07551485)).clamp(0.0, 255.0)
+    };
+    let b = if k >= 66.0 {
+        255.0
+    } else if k <= 19.0 {
+        0.0
+    } else {
+        (138.51773 * (k - 10.0).ln() - 305.0448).clamp(0.0, 255.0)
+    };
+    ((r.round() as u32) << 16) | ((g.round() as u32) << 8) | (b.round() as u32)
+}
+
+pub fn kelvin_to_tint_rgba(kelvin: u16, on: bool) -> u32 {
+    if !on {
+        return 0x0000_0000;
+    }
+    let clamped = kelvin.clamp(1200, 6500) as f32;
+    let warmth = ((6500.0 - clamped) / (6500.0 - 1200.0)).clamp(0.0, 1.0);
+    let alpha = (warmth * 135.0).round().clamp(0.0, 155.0) as u32;
+    let rgb = kelvin_to_preview_rgb(kelvin);
+    (rgb << 8) | alpha
+}
+
+pub fn resolve_display_target(
+    cfg: &Config,
+    mode: ThemeMode,
+    now_secs_of_day: u32,
+) -> (bool, u16, u8, Option<u32>) {
+    if !cfg.display_advanced_enabled || cfg.display_steps.is_empty() {
+        return match mode {
+            ThemeMode::Light => (
+                cfg.light_night_light_on,
+                cfg.light_night_light_kelvin.clamp(1200, 6500),
+                cfg.light_brightness.min(100),
+                None,
+            ),
+            ThemeMode::Dark => (
+                cfg.dark_night_light_on,
+                cfg.dark_night_light_kelvin.clamp(1200, 6500),
+                cfg.dark_brightness.min(100),
+                None,
+            ),
+        };
+    }
+
+    let mut steps: Vec<(u32, &DisplayStep)> = cfg
+        .display_steps
+        .iter()
+        .map(|s| ((s.hour.min(23) as u32) * 3600 + (s.minute.min(59) as u32) * 60, s))
+        .collect();
+    steps.sort_by_key(|(t, _)| *t);
+
+    let day = 86_400u32;
+    let now = now_secs_of_day % day;
+    let cur_idx = steps
+        .iter()
+        .rposition(|(t, _)| *t <= now)
+        .unwrap_or(steps.len() - 1);
+    let next_idx = (cur_idx + 1) % steps.len();
+    let (cur_t, cur) = steps[cur_idx];
+    let (next_t, next) = steps[next_idx];
+
+    let secs_to_next = if next_t > now {
+        next_t - now
+    } else {
+        (day - now).saturating_add(next_t)
+    }
+    .max(1);
+
+    if !cfg.display_smooth_transition || steps.len() == 1 {
+        let ms = secs_to_next.min(86_400).saturating_mul(1000).saturating_add(250);
+        return (
+            cur.night_light_on,
+            cur.kelvin.clamp(1200, 6500),
+            cur.brightness.min(100),
+            Some(ms),
+        );
+    }
+
+    let span_secs = if next_t > cur_t {
+        next_t - cur_t
+    } else {
+        (day - cur_t).saturating_add(next_t)
+    }
+    .max(1);
+    let elapsed_secs = if now >= cur_t {
+        now - cur_t
+    } else {
+        (day - cur_t).saturating_add(now)
+    };
+    let frac = (elapsed_secs as f32 / span_secs as f32).clamp(0.0, 1.0);
+
+    let k0 = if cur.night_light_on {
+        cur.kelvin.clamp(1200, 6500) as f32
+    } else {
+        6500.0
+    };
+    let k1 = if next.night_light_on {
+        next.kelvin.clamp(1200, 6500) as f32
+    } else {
+        6500.0
+    };
+    let interp_k = (k0 + (k1 - k0) * frac).round().clamp(1200.0, 6500.0) as u16;
+    let interp_on = cur.night_light_on || next.night_light_on && interp_k < 6450;
+    let b0 = cur.brightness.min(100) as f32;
+    let b1 = next.brightness.min(100) as f32;
+    let interp_b = (b0 + (b1 - b0) * frac).round().clamp(0.0, 100.0) as u8;
+    let tick_ms = 60_000u32.min(secs_to_next.saturating_mul(1000).max(1000));
+    (interp_on, interp_k, interp_b, Some(tick_ms))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct CustomScript {
@@ -363,6 +552,14 @@ pub struct DaemonStatus {
     pub notify_deferred_target: String,
     #[serde(default)]
     pub notify_due_epoch: u64,
+    #[serde(default)]
+    pub brightness_supported: bool,
+    #[serde(default)]
+    pub current_brightness: Option<u8>,
+    #[serde(default)]
+    pub current_night_light_on: Option<bool>,
+    #[serde(default)]
+    pub current_night_light_kelvin: Option<u16>,
 }
 
 impl Default for DaemonStatus {
@@ -377,6 +574,10 @@ impl Default for DaemonStatus {
             version: String::from(env!("CARGO_PKG_VERSION")),
             notify_deferred_target: String::new(),
             notify_due_epoch: 0,
+            brightness_supported: false,
+            current_brightness: None,
+            current_night_light_on: None,
+            current_night_light_kelvin: None,
         }
     }
 }
@@ -423,6 +624,28 @@ pub struct Config {
     pub switch_wallpaper: bool,
     pub light_wallpaper_slot: WallpaperSlot,
     pub dark_wallpaper_slot: WallpaperSlot,
+    #[serde(default)]
+    pub switch_display: bool,
+    #[serde(default)]
+    pub light_night_light_on: bool,
+    #[serde(default = "default_light_kelvin")]
+    pub light_night_light_kelvin: u16,
+    #[serde(default = "default_dark_nl_on")]
+    pub dark_night_light_on: bool,
+    #[serde(default = "default_dark_kelvin")]
+    pub dark_night_light_kelvin: u16,
+    #[serde(default)]
+    pub switch_brightness: bool,
+    #[serde(default = "default_light_brightness")]
+    pub light_brightness: u8,
+    #[serde(default = "default_dark_brightness")]
+    pub dark_brightness: u8,
+    #[serde(default)]
+    pub display_advanced_enabled: bool,
+    #[serde(default)]
+    pub display_smooth_transition: bool,
+    #[serde(default)]
+    pub display_steps: Vec<DisplayStep>,
     pub per_monitor_wallpapers: bool,
     pub monitor_wallpapers: Vec<MonitorWallpaper>,
     pub use_theme_files: bool,
@@ -514,6 +737,17 @@ impl Default for Config {
                 position: WallpaperPosition::Fill,
                 solid_color: String::from("#141418"),
             },
+            switch_display: false,
+            light_night_light_on: false,
+            light_night_light_kelvin: default_light_kelvin(),
+            dark_night_light_on: default_dark_nl_on(),
+            dark_night_light_kelvin: default_dark_kelvin(),
+            switch_brightness: false,
+            light_brightness: default_light_brightness(),
+            dark_brightness: default_dark_brightness(),
+            display_advanced_enabled: false,
+            display_smooth_transition: false,
+            display_steps: Vec::new(),
             per_monitor_wallpapers: false,
             monitor_wallpapers: Vec::new(),
             use_theme_files: false,
