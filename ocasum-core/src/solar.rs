@@ -2,25 +2,13 @@ use crate::config::{Config, ScheduleMode, ThemeMode};
 use crate::win32::query_reg_binary;
 use windows_sys::Win32::Foundation::SYSTEMTIME;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::System::Time::{
+    GetTimeZoneInformation, TIME_ZONE_INFORMATION,
+};
 
 const NIGHT_LIGHT_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\DefaultAccount\Current\default$windows.data.bluelightreduction.bluelightreductionstate\windows.data.bluelightreduction.bluelightreductionstate";
 const TIME_ZONE_ID_STANDARD: u32 = 1;
 const TIME_ZONE_ID_DAYLIGHT: u32 = 2;
-
-#[repr(C)]
-struct TimeZoneInformation {
-    bias: i32,
-    standard_name: [u16; 32],
-    standard_date: SYSTEMTIME,
-    standard_bias: i32,
-    daylight_name: [u16; 32],
-    daylight_date: SYSTEMTIME,
-    daylight_bias: i32,
-}
-
-unsafe extern "system" {
-    fn GetTimeZoneInformation(lp_time_zone_information: *mut TimeZoneInformation) -> u32;
-}
 
 pub fn read_night_light_mode() -> Option<ThemeMode> {
     let data = query_reg_binary(NIGHT_LIGHT_KEY, "Data")?;
@@ -55,17 +43,19 @@ fn day_of_year(year: u16, month: u16, day: u16) -> u16 {
 }
 
 fn system_utc_offset_hours(lon: f64) -> f64 {
-    let mut tzi: TimeZoneInformation = unsafe { std::mem::zeroed() };
+    // SAFETY: TIME_ZONE_INFORMATION is plain-old-data filled by GetTimeZoneInformation.
+    let mut tzi: TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: tzi is valid writable stack storage.
     let mode = unsafe { GetTimeZoneInformation(&mut tzi) };
     if mode == u32::MAX {
         return (lon / 15.0).round();
     }
     let extra = match mode {
-        TIME_ZONE_ID_DAYLIGHT => tzi.daylight_bias,
-        TIME_ZONE_ID_STANDARD => tzi.standard_bias,
+        TIME_ZONE_ID_DAYLIGHT => tzi.DaylightBias,
+        TIME_ZONE_ID_STANDARD => tzi.StandardBias,
         _ => 0,
     };
-    let effective_bias_min = tzi.bias.saturating_add(extra);
+    let effective_bias_min = tzi.Bias.saturating_add(extra);
     -(effective_bias_min as f64) / 60.0
 }
 

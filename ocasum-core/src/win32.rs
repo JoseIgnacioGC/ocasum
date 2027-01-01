@@ -4,14 +4,11 @@ use std::ffi::c_void;
 use std::fs;
 use std::path::Path;
 use std::ptr::{null, null_mut};
+use windows_registry::{CURRENT_USER, Type as RegType};
 use windows_sys::Win32::Globalization::{GetLocaleInfoEx, LOCALE_ITIME};
 use windows_sys::Win32::Graphics::Gdi::{
     BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
     GetObjectW, ReleaseDC,
-};
-use windows_sys::Win32::System::Registry::{
-    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY, REG_DWORD, REG_SZ, RegCloseKey,
-    RegCreateKeyW, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::Win32::UI::Shell::ExtractIconExW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -42,318 +39,80 @@ pub fn current_windows_is_light() -> bool {
 }
 
 pub fn query_reg_dword(subkey: &str, name: &str) -> Option<u32> {
-    let subkey_w = to_wide(subkey);
-    let name_w = to_wide(name);
-    let mut hkey = null_mut();
-    if unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            subkey_w.as_ptr(),
-            0,
-            KEY_QUERY_VALUE,
-            &mut hkey,
-        )
-    } != 0
-    {
-        return None;
-    }
-    let mut val: u32 = 0;
-    let mut size: u32 = std::mem::size_of::<u32>() as u32;
-    let mut reg_type: u32 = 0;
-    let q = unsafe {
-        RegQueryValueExW(
-            hkey,
-            name_w.as_ptr(),
-            null_mut(),
-            &mut reg_type,
-            &mut val as *mut u32 as *mut u8,
-            &mut size,
-        )
-    };
-    unsafe {
-        RegCloseKey(hkey);
-    }
-    if q == 0 { Some(val) } else { None }
+    let key = CURRENT_USER.open(subkey).ok()?;
+    key.get_u32(name).ok()
 }
 
 pub fn query_reg_sz(subkey: &str, name: &str) -> Option<String> {
-    let subkey_w = to_wide(subkey);
-    let name_w = to_wide(name);
-    let mut hkey = null_mut();
-    if unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            subkey_w.as_ptr(),
-            0,
-            KEY_QUERY_VALUE,
-            &mut hkey,
-        )
-    } != 0
-    {
-        return None;
-    }
-    let mut size: u32 = 0;
-    let mut reg_type: u32 = 0;
-    let q1 = unsafe {
-        RegQueryValueExW(
-            hkey,
-            name_w.as_ptr(),
-            null_mut(),
-            &mut reg_type,
-            null_mut(),
-            &mut size,
-        )
-    };
-    if q1 != 0 || size < 2 {
-        unsafe {
-            RegCloseKey(hkey);
-        }
-        return None;
-    }
-    let mut buf = vec![0u16; (size as usize).div_ceil(2)];
-    let q2 = unsafe {
-        RegQueryValueExW(
-            hkey,
-            name_w.as_ptr(),
-            null_mut(),
-            &mut reg_type,
-            buf.as_mut_ptr() as *mut u8,
-            &mut size,
-        )
-    };
-    unsafe {
-        RegCloseKey(hkey);
-    }
-    if q2 != 0 {
-        return None;
-    }
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    Some(String::from_utf16_lossy(&buf[..end]))
+    let key = CURRENT_USER.open(subkey).ok()?;
+    key.get_string(name).ok()
 }
 
 pub fn query_reg_binary(subkey: &str, name: &str) -> Option<Vec<u8>> {
-    let subkey_w = to_wide(subkey);
-    let name_w = to_wide(name);
-    let mut hkey = null_mut();
-    if unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            subkey_w.as_ptr(),
-            0,
-            KEY_QUERY_VALUE,
-            &mut hkey,
-        )
-    } != 0
-    {
-        return None;
-    }
-    let mut size: u32 = 0;
-    let mut reg_type: u32 = 0;
-    let q1 = unsafe {
-        RegQueryValueExW(
-            hkey,
-            name_w.as_ptr(),
-            null_mut(),
-            &mut reg_type,
-            null_mut(),
-            &mut size,
-        )
-    };
-    if q1 != 0 || size == 0 {
-        unsafe {
-            RegCloseKey(hkey);
-        }
-        return None;
-    }
-    let mut buf = vec![0u8; size as usize];
-    let q2 = unsafe {
-        RegQueryValueExW(
-            hkey,
-            name_w.as_ptr(),
-            null_mut(),
-            &mut reg_type,
-            buf.as_mut_ptr(),
-            &mut size,
-        )
-    };
-    unsafe {
-        RegCloseKey(hkey);
-    }
-    if q2 != 0 {
-        return None;
-    }
-    buf.truncate(size as usize);
-    Some(buf)
+    let key = CURRENT_USER.open(subkey).ok()?;
+    key.get_bytes(name).ok()
 }
 
 pub fn set_reg_dword(subkey: &str, name: &str, val: u32) -> CoreResult<()> {
-    let subkey_w = to_wide(subkey);
-    let name_w = to_wide(name);
-    let mut hkey = null_mut();
-    let open_code = unsafe { RegCreateKeyW(HKEY_CURRENT_USER, subkey_w.as_ptr(), &mut hkey) };
-    if open_code != 0 {
-        return Err(OcasumError::Registry {
+    let key = CURRENT_USER
+        .create(subkey)
+        .map_err(|e| OcasumError::Registry {
             op: "create_key",
             key: subkey.to_string(),
-            code: open_code,
-        });
-    }
-    let write_code = unsafe {
-        RegSetValueExW(
-            hkey,
-            name_w.as_ptr(),
-            0,
-            REG_DWORD,
-            &val as *const u32 as *const u8,
-            std::mem::size_of::<u32>() as u32,
-        )
-    };
-    unsafe {
-        RegCloseKey(hkey);
-    }
-    if write_code != 0 {
-        return Err(OcasumError::Registry {
-            op: "set_dword",
-            key: format!("{subkey}\\{name}"),
-            code: write_code,
-        });
-    }
-    Ok(())
+            code: e.code().0 as u32,
+        })?;
+    key.set_u32(name, val).map_err(|e| OcasumError::Registry {
+        op: "set_dword",
+        key: format!("{subkey}\\{name}"),
+        code: e.code().0 as u32,
+    })
 }
 
 pub fn set_reg_binary(subkey: &str, name: &str, data: &[u8]) -> CoreResult<()> {
-    let subkey_w = to_wide(subkey);
-    let name_w = to_wide(name);
-    let mut hkey = null_mut();
-    // SAFETY: subkey_w is NUL-terminated UTF-16 and hkey is a valid stack output pointer.
-    let open_code = unsafe { RegCreateKeyW(HKEY_CURRENT_USER, subkey_w.as_ptr(), &mut hkey) };
-    if open_code != 0 {
-        return Err(OcasumError::Registry {
+    let key = CURRENT_USER
+        .create(subkey)
+        .map_err(|e| OcasumError::Registry {
             op: "create_key",
             key: subkey.to_string(),
-            code: open_code,
-        });
-    }
-    // SAFETY: hkey is open and data slice remains valid for the synchronous write.
-    let write_code = unsafe {
-        RegSetValueExW(
-            hkey,
-            name_w.as_ptr(),
-            0,
-            REG_BINARY,
-            data.as_ptr(),
-            data.len() as u32,
-        )
-    };
-    // SAFETY: hkey was created successfully above.
-    unsafe {
-        RegCloseKey(hkey);
-    }
-    if write_code != 0 {
-        return Err(OcasumError::Registry {
+            code: e.code().0 as u32,
+        })?;
+    key.set_bytes(name, RegType::Bytes, data)
+        .map_err(|e| OcasumError::Registry {
             op: "set_binary",
             key: format!("{subkey}\\{name}"),
-            code: write_code,
-        });
-    }
-    Ok(())
+            code: e.code().0 as u32,
+        })
 }
 
 pub fn set_reg_sz(subkey: &str, name: Option<&str>, val: &str) -> CoreResult<()> {
-    let subkey_w = to_wide(subkey);
-    let name_w = name.map(to_wide);
-    let data_w = to_wide(val);
-    let mut hkey = null_mut();
-    let open_code = unsafe { RegCreateKeyW(HKEY_CURRENT_USER, subkey_w.as_ptr(), &mut hkey) };
-    if open_code != 0 {
-        return Err(OcasumError::Registry {
+    let key = CURRENT_USER
+        .create(subkey)
+        .map_err(|e| OcasumError::Registry {
             op: "create_key",
             key: subkey.to_string(),
-            code: open_code,
-        });
-    }
-    let name_ptr = match &name_w {
-        Some(v) => v.as_ptr(),
-        None => null(),
-    };
-    let write_code = unsafe {
-        RegSetValueExW(
-            hkey,
-            name_ptr,
-            0,
-            REG_SZ,
-            data_w.as_ptr() as *const u8,
-            (data_w.len() * 2) as u32,
-        )
-    };
-    unsafe {
-        RegCloseKey(hkey);
-    }
-    if write_code != 0 {
-        return Err(OcasumError::Registry {
+            code: e.code().0 as u32,
+        })?;
+    let vname = name.unwrap_or("");
+    key.set_string(vname, val)
+        .map_err(|e| OcasumError::Registry {
             op: "set_sz",
             key: format!("{subkey}\\{}", name.unwrap_or("(default)")),
-            code: write_code,
-        });
-    }
-    Ok(())
+            code: e.code().0 as u32,
+        })
 }
 
 pub fn delete_reg_value(subkey: &str, value_name: &str) -> CoreResult<()> {
-    let subkey_w = to_wide(subkey);
-    let name_w = to_wide(value_name);
-    let mut hkey = null_mut();
-    let open_code = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            subkey_w.as_ptr(),
-            0,
-            KEY_SET_VALUE,
-            &mut hkey,
-        )
-    };
-    if open_code != 0 {
-        return Ok(());
-    }
-    unsafe {
-        RegDeleteValueW(hkey, name_w.as_ptr());
-        RegCloseKey(hkey);
+    if let Ok(key) = CURRENT_USER.open(subkey) {
+        let _ = key.remove_value(value_name);
     }
     Ok(())
 }
 
 pub fn has_hkcu_run_entry(value_name: &str) -> bool {
-    let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
-    let name_w = to_wide(value_name);
-    let mut hkey = null_mut();
-    if unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            0,
-            KEY_QUERY_VALUE,
-            &mut hkey,
-        )
-    } != 0
-    {
-        return false;
-    }
-    let mut reg_type: u32 = 0;
-    let mut size: u32 = 0;
-    let ok = unsafe {
-        RegQueryValueExW(
-            hkey,
-            name_w.as_ptr(),
-            null_mut(),
-            &mut reg_type,
-            null_mut(),
-            &mut size,
-        )
-    };
-    unsafe {
-        RegCloseKey(hkey);
-    }
-    ok == 0
+    CURRENT_USER
+        .open(r"Software\Microsoft\Windows\CurrentVersion\Run")
+        .and_then(|key| key.get_value(value_name))
+        .is_ok()
 }
 
 pub fn sync_daemon_autostart(enabled: bool, daemon_exe: Option<&Path>) -> CoreResult<()> {
@@ -391,49 +150,16 @@ pub fn broadcast_setting_change(area: &str) {
 }
 
 pub fn list_cursor_schemes() -> Vec<String> {
-    let subkey_w = to_wide(r"Control Panel\Cursors\Schemes");
-    let mut hkey = null_mut();
-    if unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            subkey_w.as_ptr(),
-            0,
-            KEY_QUERY_VALUE,
-            &mut hkey,
-        )
-    } != 0
-    {
+    let Ok(key) = CURRENT_USER.open(r"Control Panel\Cursors\Schemes") else {
         return Vec::new();
-    }
-    let mut out = Vec::new();
-    let mut index = 0u32;
-    loop {
-        let mut name_buf = [0u16; 256];
-        let mut name_len = name_buf.len() as u32;
-        let status = unsafe {
-            RegEnumValueW(
-                hkey,
-                index,
-                name_buf.as_mut_ptr(),
-                &mut name_len,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-            )
-        };
-        if status != 0 {
-            break;
-        }
-        let s = String::from_utf16_lossy(&name_buf[..name_len as usize]);
-        if !s.trim().is_empty() {
-            out.push(s);
-        }
-        index += 1;
-    }
-    unsafe {
-        RegCloseKey(hkey);
-    }
+    };
+    let Ok(iter) = key.values() else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = iter
+        .map(|(name, _)| name)
+        .filter(|s| !s.trim().is_empty())
+        .collect();
     out.sort();
     out
 }

@@ -151,12 +151,10 @@ fn handle_ui_cli_actions(cli: &UiCli, cfg: &Config) -> bool {
 }
 
 fn run_app() -> anyhow::Result<()> {
-    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
-    unsafe extern "system" {
-        fn AttachConsole(dw_process_id: u32) -> i32;
-    }
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
     let started_at = Instant::now();
     if std::env::args_os().len() > 1 {
+        // SAFETY: attaches stdout/stderr to parent console when invoked with CLI flags.
         unsafe {
             AttachConsole(ATTACH_PARENT_PROCESS);
         }

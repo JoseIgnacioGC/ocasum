@@ -2,46 +2,22 @@ use crate::tokens::brand;
 use ocasum_core::config::{CustomScript, config_path};
 use ocasum_core::win32::to_wide;
 use std::env;
-use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::null;
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{CloseHandle, HWND};
+use windows_sys::Win32::System::ProcessStatus::{
+    K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+};
+use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, PostMessageW, RegisterWindowMessageW,
+    FindWindowW, GetWindowThreadProcessId, PostMessageW, RegisterWindowMessageW,
 };
 
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-
-#[repr(C)]
-struct ProcessMemoryCountersEx {
-    cb: u32,
-    page_fault_count: u32,
-    peak_working_set_size: usize,
-    working_set_size: usize,
-    quota_peak_paged_pool_usage: usize,
-    quota_paged_pool_usage: usize,
-    quota_peak_non_paged_pool_usage: usize,
-    quota_non_paged_pool_usage: usize,
-    pagefile_usage: usize,
-    peak_pagefile_usage: usize,
-    private_usage: usize,
-}
-
-unsafe extern "system" {
-    fn GetWindowThreadProcessId(hwnd: HWND, lpdw_process_id: *mut u32) -> u32;
-    fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> *mut c_void;
-    fn CloseHandle(h_object: *mut c_void) -> i32;
-    fn K32GetProcessMemoryInfo(
-        process: *mut c_void,
-        ppsmem_counters: *mut ProcessMemoryCountersEx,
-        cb: u32,
-    ) -> i32;
-}
 
 fn daemon_hwnd() -> HWND {
     let cls = to_wide(brand::WINDOW_CLASS);
@@ -70,17 +46,26 @@ pub fn daemon_ram_mb() -> Option<f64> {
     if proc_handle.is_null() {
         return None;
     }
-    let mut counters: ProcessMemoryCountersEx = unsafe { std::mem::zeroed() };
-    counters.cb = std::mem::size_of::<ProcessMemoryCountersEx>() as u32;
-    let ok = unsafe { K32GetProcessMemoryInfo(proc_handle, &mut counters, counters.cb) };
+    // SAFETY: PROCESS_MEMORY_COUNTERS_EX is plain-old-data; cb is initialized before call.
+    let mut counters: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+    counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    // SAFETY: K32GetProcessMemoryInfo accepts PROCESS_MEMORY_COUNTERS_EX when cb matches its size.
+    let ok = unsafe {
+        K32GetProcessMemoryInfo(
+            proc_handle,
+            &mut counters as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS,
+            counters.cb,
+        )
+    };
+    // SAFETY: balances OpenProcess above.
     unsafe {
         CloseHandle(proc_handle);
     }
     if ok != 0 {
-        let bytes = if counters.private_usage > 0 {
-            counters.private_usage
+        let bytes = if counters.PrivateUsage > 0 {
+            counters.PrivateUsage
         } else {
-            counters.working_set_size
+            counters.WorkingSetSize
         };
         Some(bytes as f64 / (1024.0 * 1024.0))
     } else {

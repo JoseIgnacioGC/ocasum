@@ -6,74 +6,14 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::ptr::null_mut;
-
-type Hdc = *mut c_void;
-type Hbitmap = *mut c_void;
-type Hcursor = *mut c_void;
-type Hgdiobj = *mut c_void;
-
-const IMAGE_CURSOR: u32 = 2;
-const LR_LOADFROMFILE: u32 = 0x0010;
-const DI_NORMAL: u32 = 0x0003;
-const BI_RGB: u32 = 0;
-const DIB_RGB_COLORS: u32 = 0;
-
-#[repr(C)]
-struct BitmapInfoHeader {
-    bi_size: u32,
-    bi_width: i32,
-    bi_height: i32,
-    bi_planes: u16,
-    bi_bit_count: u16,
-    bi_compression: u32,
-    bi_size_image: u32,
-    bi_x_pels_per_meter: i32,
-    bi_y_pels_per_meter: i32,
-    bi_clr_used: u32,
-    bi_clr_important: u32,
-}
-
-#[repr(C)]
-struct BitmapInfo {
-    bmi_header: BitmapInfoHeader,
-    bmi_colors: [u32; 1],
-}
-
-unsafe extern "system" {
-    fn CreateCompatibleDC(hdc: Hdc) -> Hdc;
-    fn DeleteDC(hdc: Hdc) -> i32;
-    fn CreateDIBSection(
-        hdc: Hdc,
-        pbmi: *const BitmapInfo,
-        usage: u32,
-        ppv_bits: *mut *mut c_void,
-        h_section: *mut c_void,
-        offset: u32,
-    ) -> Hbitmap;
-    fn SelectObject(hdc: Hdc, h: Hgdiobj) -> Hgdiobj;
-    fn DeleteObject(ho: Hgdiobj) -> i32;
-    fn LoadImageW(
-        h_inst: *mut c_void,
-        name: *const u16,
-        img_type: u32,
-        cx: i32,
-        cy: i32,
-        fu_load: u32,
-    ) -> Hcursor;
-    fn LoadCursorFromFileW(lp_file_name: *const u16) -> Hcursor;
-    fn DrawIconEx(
-        hdc: Hdc,
-        x_left: i32,
-        y_top: i32,
-        h_icon: Hcursor,
-        cx_width: i32,
-        cy_height: i32,
-        istep_if_ani_cur: u32,
-        hbr_flicker_free_draw: *mut c_void,
-        di_flags: u32,
-    ) -> i32;
-    fn DestroyCursor(h_cursor: Hcursor) -> i32;
-}
+use windows_sys::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteDC, DeleteObject, SelectObject,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DI_NORMAL, DestroyCursor, DrawIconEx, HCURSOR, IMAGE_CURSOR, LR_LOADFROMFILE,
+    LoadCursorFromFileW, LoadImageW,
+};
 
 fn cache_dir() -> PathBuf {
     app_data_dir().join("cursor_previews")
@@ -105,13 +45,24 @@ fn scheme_fingerprint(paths: &[String]) -> String {
     format!("{:016x}", h.finish())
 }
 
-fn load_cursor(path: &str, size: i32) -> Hcursor {
+fn load_cursor(path: &str, size: i32) -> HCURSOR {
     if path.is_empty() || !std::path::Path::new(path).exists() {
         return null_mut();
     }
     let wide = to_wide(path);
-    let mut h = unsafe { LoadImageW(null_mut(), wide.as_ptr(), IMAGE_CURSOR, size, size, LR_LOADFROMFILE) };
+    // SAFETY: wide is NUL-terminated UTF-16 and requests a cursor file handle.
+    let mut h = unsafe {
+        LoadImageW(
+            null_mut(),
+            wide.as_ptr(),
+            IMAGE_CURSOR,
+            size,
+            size,
+            LR_LOADFROMFILE,
+        )
+    };
     if h.is_null() {
+        // SAFETY: fallback loader for animated/legacy cursor files.
         h = unsafe { LoadCursorFromFileW(wide.as_ptr()) };
     }
     h
@@ -130,21 +81,21 @@ fn render_cursors_rgba(
         return None;
     }
 
-    let bmi = BitmapInfo {
-        bmi_header: BitmapInfoHeader {
-            bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
-            bi_width: width,
-            bi_height: -height,
-            bi_planes: 1,
-            bi_bit_count: 32,
-            bi_compression: BI_RGB,
-            bi_size_image: 0,
-            bi_x_pels_per_meter: 0,
-            bi_y_pels_per_meter: 0,
-            bi_clr_used: 0,
-            bi_clr_important: 0,
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
         },
-        bmi_colors: [0],
+        bmiColors: [unsafe { std::mem::zeroed() }],
     };
 
     let mut bits: *mut c_void = null_mut();

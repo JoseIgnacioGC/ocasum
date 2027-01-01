@@ -37,6 +37,7 @@ use std::time::Instant;
 use tauri_winrt_notification::{Duration as ToastDuration, Toast};
 use tracing_subscriber::filter::LevelFilter;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Power::{
     HPOWERNOTIFY, RegisterPowerSettingNotification, UnregisterPowerSettingNotification,
@@ -62,7 +63,6 @@ const DEFAULT_MEM_VERBOSE_SECS: u64 = 60;
 const WM_TIMECHANGE: u32 = 0x001E;
 const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
 const WTS_SESSION_UNLOCK: usize = 0x8;
-const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 const PBT_APMPOWERSTATUSCHANGE: usize = 0x000A;
@@ -85,10 +85,6 @@ struct PowerBroadcastSetting {
     power_setting: windows_sys::core::GUID,
     data_length: u32,
     data: [u8; 1],
-}
-
-unsafe extern "system" {
-    fn AttachConsole(dw_process_id: u32) -> i32;
 }
 
 fn delete_legacy_watchdog_tasks_com() {

@@ -2,59 +2,20 @@ use crate::config::logs_dir;
 use crate::error::{CoreResult, OcasumError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use windows_sys::Win32::System::ProcessStatus::{
+    K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+};
+use windows_sys::Win32::System::Threading::{
+    GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetCurrentProcessId, GetGuiResources,
+    GetProcessHandleCount, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 
 const MAX_STATS_FILE_BYTES: u64 = 5 * 1024 * 1024;
-const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-const GR_GDIOBJECTS: u32 = 0;
-const GR_USEROBJECTS: u32 = 1;
-
-#[repr(C)]
-struct ProcessMemoryCountersEx {
-    cb: u32,
-    page_fault_count: u32,
-    peak_working_set_size: usize,
-    working_set_size: usize,
-    quota_peak_paged_pool_usage: usize,
-    quota_paged_pool_usage: usize,
-    quota_peak_non_paged_pool_usage: usize,
-    quota_non_paged_pool_usage: usize,
-    pagefile_usage: usize,
-    peak_pagefile_usage: usize,
-    private_usage: usize,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct FileTime {
-    low: u32,
-    high: u32,
-}
-
-unsafe extern "system" {
-    fn GetCurrentProcess() -> *mut c_void;
-    fn GetCurrentProcessId() -> u32;
-    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
-    fn CloseHandle(handle: *mut c_void) -> i32;
-    fn K32GetProcessMemoryInfo(
-        process: *mut c_void,
-        counters: *mut ProcessMemoryCountersEx,
-        cb: u32,
-    ) -> i32;
-    fn GetProcessHandleCount(process: *mut c_void, handle_count: *mut u32) -> i32;
-    fn GetGuiResources(process: *mut c_void, flags: u32) -> u32;
-    fn GetProcessTimes(
-        process: *mut c_void,
-        creation: *mut FileTime,
-        exit: *mut FileTime,
-        kernel: *mut FileTime,
-        user: *mut FileTime,
-    ) -> i32;
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcessMetricsSnapshot {
@@ -107,8 +68,8 @@ pub struct StatsReport {
     pub live_ui: Option<ProcessMetricsSnapshot>,
 }
 
-fn filetime_to_ms(ft: FileTime) -> u64 {
-    let ticks = ((ft.high as u64) << 32) | (ft.low as u64);
+fn filetime_to_ms(ft: FILETIME) -> u64 {
+    let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
     ticks / 10_000
 }
 
@@ -122,28 +83,41 @@ pub fn now_iso_and_epoch() -> (u64, String) {
 }
 
 fn query_handle_metrics(
-    proc_handle: *mut c_void,
+    proc_handle: HANDLE,
     pid: u32,
     process_name: &str,
     version: &str,
     state: &str,
     uptime_secs: u64,
 ) -> Option<ProcessMetricsSnapshot> {
-    let mut mem: ProcessMemoryCountersEx = unsafe { std::mem::zeroed() };
-    mem.cb = std::mem::size_of::<ProcessMemoryCountersEx>() as u32;
-    if unsafe { K32GetProcessMemoryInfo(proc_handle, &mut mem, mem.cb) } == 0 {
+    // SAFETY: PROCESS_MEMORY_COUNTERS_EX is plain-old-data; cb is set below.
+    let mut mem: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+    mem.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    // SAFETY: K32GetProcessMemoryInfo accepts PROCESS_MEMORY_COUNTERS_EX when cb matches its size.
+    if unsafe {
+        K32GetProcessMemoryInfo(
+            proc_handle,
+            &mut mem as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS,
+            mem.cb,
+        )
+    } == 0
+    {
         return None;
     }
     let mut handles: u32 = 0;
+    // SAFETY: proc_handle is valid and handles is writable stack memory.
     unsafe {
         GetProcessHandleCount(proc_handle, &mut handles);
     }
+    // SAFETY: proc_handle is valid for querying GUI resource counts.
     let gdi_objects = unsafe { GetGuiResources(proc_handle, GR_GDIOBJECTS) };
+    // SAFETY: proc_handle is valid for querying GUI resource counts.
     let user_objects = unsafe { GetGuiResources(proc_handle, GR_USEROBJECTS) };
-    let mut ft_create = FileTime::default();
-    let mut ft_exit = FileTime::default();
-    let mut ft_kernel = FileTime::default();
-    let mut ft_user = FileTime::default();
+    let mut ft_create = FILETIME::default();
+    let mut ft_exit = FILETIME::default();
+    let mut ft_kernel = FILETIME::default();
+    let mut ft_user = FILETIME::default();
+    // SAFETY: all FILETIME output pointers are valid stack storage.
     let (cpu_kernel_ms, cpu_user_ms) = if unsafe {
         GetProcessTimes(
             proc_handle,
@@ -159,10 +133,10 @@ fn query_handle_metrics(
         (0, 0)
     };
     let (ts_epoch, ts_iso) = now_iso_and_epoch();
-    let private_bytes = if mem.private_usage > 0 {
-        mem.private_usage
+    let private_bytes = if mem.PrivateUsage > 0 {
+        mem.PrivateUsage
     } else {
-        mem.pagefile_usage
+        mem.PagefileUsage
     };
     Some(ProcessMetricsSnapshot {
         ts_epoch,
@@ -171,10 +145,10 @@ fn query_handle_metrics(
         version: version.to_string(),
         pid,
         uptime_secs,
-        working_set_kb: (mem.working_set_size / 1024) as u64,
-        peak_working_set_kb: (mem.peak_working_set_size / 1024) as u64,
+        working_set_kb: (mem.WorkingSetSize / 1024) as u64,
+        peak_working_set_kb: (mem.PeakWorkingSetSize / 1024) as u64,
         private_bytes_kb: (private_bytes / 1024) as u64,
-        pagefile_kb: (mem.pagefile_usage / 1024) as u64,
+        pagefile_kb: (mem.PagefileUsage / 1024) as u64,
         handles,
         gdi_objects,
         user_objects,

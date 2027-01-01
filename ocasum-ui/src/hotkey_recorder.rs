@@ -1,58 +1,20 @@
 use ocasum_core::config::HotkeyBinding;
-use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Mutex;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE,
+    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT,
+    VK_RWIN, VK_SHIFT,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, PostThreadMessageW, TranslateMessage, MSG, WM_KEYDOWN,
+    CallNextHookEx, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT, MSG, PostThreadMessageW,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN,
     WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
-
-const WH_KEYBOARD_LL: i32 = 13;
-const MOD_ALT: u32 = 0x0001;
-const MOD_CONTROL: u32 = 0x0002;
-const MOD_SHIFT: u32 = 0x0004;
-const MOD_WIN: u32 = 0x0008;
-
-const VK_BACK: u32 = 0x08;
-const VK_ESCAPE: u32 = 0x1B;
-const VK_DELETE: u32 = 0x2E;
-const VK_SHIFT: u32 = 0x10;
-const VK_CONTROL: u32 = 0x11;
-const VK_MENU: u32 = 0x12;
-const VK_LWIN: u32 = 0x5B;
-const VK_RWIN: u32 = 0x5C;
-const VK_LSHIFT: u32 = 0xA0;
-const VK_RSHIFT: u32 = 0xA1;
-const VK_LCONTROL: u32 = 0xA2;
-const VK_RCONTROL: u32 = 0xA3;
-const VK_LMENU: u32 = 0xA4;
-const VK_RMENU: u32 = 0xA5;
-
-#[repr(C)]
-struct KbdLlHookStruct {
-    vk_code: u32,
-    scan_code: u32,
-    flags: u32,
-    time: u32,
-    dw_extra_info: usize,
-}
-
-type HookProc = unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT;
-
-unsafe extern "system" {
-    fn SetWindowsHookExW(
-        id_hook: i32,
-        lpfn: HookProc,
-        hmod: *mut c_void,
-        dw_thread_id: u32,
-    ) -> *mut c_void;
-    fn UnhookWindowsHookEx(hhk: *mut c_void) -> i32;
-    fn CallNextHookEx(hhk: *mut c_void, n_code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT;
-    fn GetCurrentThreadId() -> u32;
-}
 
 #[derive(Debug, Clone, Copy)]
 pub enum RecorderEvent {
@@ -70,7 +32,7 @@ struct HookState {
 static HOOK_STATE: Mutex<Option<HookState>> = Mutex::new(None);
 
 fn modifier_bit(vk: u32) -> Option<u32> {
-    match vk {
+    match vk as u16 {
         VK_CONTROL | VK_LCONTROL | VK_RCONTROL => Some(MOD_CONTROL),
         VK_MENU | VK_LMENU | VK_RMENU => Some(MOD_ALT),
         VK_SHIFT | VK_LSHIFT | VK_RSHIFT => Some(MOD_SHIFT),
@@ -81,8 +43,9 @@ fn modifier_bit(vk: u32) -> Option<u32> {
 
 unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
     if n_code >= 0 {
-        let info = unsafe { &*(l_param as *const KbdLlHookStruct) };
-        let vk = info.vk_code;
+        // SAFETY: l_param points to a valid KBDLLHOOKSTRUCT for WH_KEYBOARD_LL when n_code >= 0.
+        let info = unsafe { &*(l_param as *const KBDLLHOOKSTRUCT) };
+        let vk = info.vkCode;
         let msg = w_param as u32;
         let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
         let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
@@ -100,9 +63,9 @@ unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: WPARAM, l_param
                     return 1;
                 }
                 if is_down {
-                    if vk == VK_ESCAPE && state.modifiers == 0 {
+                    if vk == VK_ESCAPE as u32 && state.modifiers == 0 {
                         let _ = state.tx.send(RecorderEvent::Cancel);
-                    } else if (vk == VK_BACK || vk == VK_DELETE) && state.modifiers == 0 {
+                    } else if (vk == VK_BACK as u32 || vk == VK_DELETE as u32) && state.modifiers == 0 {
                         let _ = state.tx.send(RecorderEvent::Clear);
                     } else {
                         let _ = state.tx.send(RecorderEvent::Captured(HotkeyBinding {
@@ -117,6 +80,7 @@ unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: WPARAM, l_param
                 }
         }
     }
+    // SAFETY: forwards unhandled hook events down the chain.
     unsafe { CallNextHookEx(null_mut(), n_code, w_param, l_param) }
 }
 
@@ -138,7 +102,8 @@ impl HotkeyRecorder {
         let handle = thread::spawn(move || {
             let tid = unsafe { GetCurrentThreadId() };
             let _ = tid_tx.send(tid);
-            let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, ll_keyboard_proc, null_mut(), 0) };
+            let hook =
+                unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), null_mut(), 0) };
             let mut msg: MSG = unsafe { std::mem::zeroed() };
             while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
                 unsafe {
