@@ -2,6 +2,11 @@
 
 # Ocasum
 
+[![Release](https://img.shields.io/github/v/release/JoseIgnacioGC/ocasum)](https://github.com/JoseIgnacioGC/ocasum/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/JoseIgnacioGC/ocasum/total)](https://github.com/JoseIgnacioGC/ocasum/releases)
+[![CI](https://github.com/JoseIgnacioGC/ocasum/actions/workflows/ci.yml/badge.svg)](https://github.com/JoseIgnacioGC/ocasum/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 A lightweight Windows app that switches light/dark mode, screen brightness, and Night Light warmth on a schedule with very low background resource usage.
 
 <p align="center">
@@ -11,6 +16,8 @@ A lightweight Windows app that switches light/dark mode, screen brightness, and 
 Ocasum is an open-source desktop switcher for Windows 10 and 11 inspired by [Auto Dark Mode](https://github.com/AutoDarkMode/Windows-Auto-Night-Mode), built for zero-friction migration with lower background memory usage. It manages monitor brightness, Windows Night Light color temperature, wallpapers, mouse cursors, accent colors, hotkeys, and custom scripts without keeping a heavy runtime alive in the background.
 
 ## Download
+
+Requires Windows 10 (22H2+) or Windows 11 (x64).
 
 ### Download & Install from GitHub
 
@@ -28,8 +35,8 @@ Ocasum is an open-source desktop switcher for Windows 10 and 11 inspired by [Aut
 ![Ocasum Personalization](assets/screenshot-personalization.png)
 
 - **Monitor brightness control**
-- **Windows Night Light (screen warmth)**
-- **Schedules (including 24-hour display schedules)**
+- **Windows Night Light (blue light / color temperature)**
+- **Schedules (sunrise/sunset and 24-hour display schedules)**
 - **Desktop wallpapers and per-monitor images**
 - **Solid color backgrounds**
 - **Lock screen background**

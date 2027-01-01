@@ -23,6 +23,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -175,13 +177,61 @@ jobs:
           $outPath = Join-Path (Resolve-Path "dist").Path "SHA256SUMS.txt"
           [System.IO.File]::WriteAllText($outPath, (($lines -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
 
+      - name: Generate release notes
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $prevTag = git describe --tags --abbrev=0 "$($env:TAG)^" 2>$null
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($prevTag)) {
+            $prevTag = git tag --sort=-creatordate | Where-Object { $_ -ne $env:TAG } | Select-Object -First 1
+          }
+          $range = if ($prevTag) { "$prevTag..HEAD" } else { "HEAD" }
+          $subjects = @(git log $range --no-merges --pretty=format:"%s" | Where-Object { $_ -and $_ -notmatch '\[skip ci\]' })
+          $feats = New-Object System.Collections.Generic.List[string]
+          $fixes = New-Object System.Collections.Generic.List[string]
+          $other = New-Object System.Collections.Generic.List[string]
+          foreach ($s in $subjects) {
+            if ($s -match '^feat(\([^)]+\))?!?:\s*(.+)$') {
+              $feats.Add("- $($Matches[2])")
+            } elseif ($s -match '^fix(\([^)]+\))?!?:\s*(.+)$') {
+              $fixes.Add("- $($Matches[2])")
+            } elseif ($s -match '^(chore|docs|style|ci)(\([^)]+\))?:\s*') {
+              continue
+            } else {
+              $other.Add("- $s")
+            }
+          }
+          $lines = New-Object System.Collections.Generic.List[string]
+          if ($feats.Count -gt 0) {
+            $lines.Add("### Features")
+            $lines.AddRange($feats)
+            $lines.Add("")
+          }
+          if ($fixes.Count -gt 0) {
+            $lines.Add("### Fixes")
+            $lines.AddRange($fixes)
+            $lines.Add("")
+          }
+          if ($other.Count -gt 0) {
+            $lines.Add("### Other Changes")
+            $lines.AddRange($other)
+            $lines.Add("")
+          }
+          if ($prevTag) {
+            $lines.Add("**Full Changelog**: https://github.com/JoseIgnacioGC/ocasum/compare/$prevTag...$($env:TAG)")
+          }
+          $outPath = Join-Path (Resolve-Path "dist").Path "RELEASE_NOTES.md"
+          [System.IO.File]::WriteAllText($outPath, (($lines -join "`n").Trim() + "`n"), [System.Text.UTF8Encoding]::new($false))
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: Ocasum ${{ steps.version.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          generate_release_notes: true
+          body_path: dist/RELEASE_NOTES.md
+          generate_release_notes: false
           files: |
             dist/ocasum-windows-x64-setup.exe
             dist/ocasum-windows-x64-setup.exe.minisig
