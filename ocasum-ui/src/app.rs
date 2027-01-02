@@ -444,6 +444,10 @@ pub struct DisplaySliders {
     pub br_dark: Entity<SliderState>,
     pub pin_temp: Entity<SliderState>,
     pub pin_br: Entity<SliderState>,
+    pub hdr_preview: Entity<SliderState>,
+    pub hdr_light: HashMap<String, Entity<SliderState>>,
+    pub hdr_dark: HashMap<String, Entity<SliderState>>,
+    pub hdr_pin: HashMap<String, Entity<SliderState>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -534,6 +538,7 @@ pub struct OcasumApp {
     _input_subs: Vec<Subscription>,
     _slider_subs: Vec<Subscription>,
     _script_subs: Vec<Subscription>,
+    _hdr_subs: Vec<Subscription>,
     pub(crate) accent_wheel_light: Entity<ColorWheelView>,
     pub(crate) accent_wheel_dark: Entity<ColorWheelView>,
     pub(crate) solid_wheel_light: Entity<ColorWheelView>,
@@ -573,14 +578,45 @@ fn make_int_input(
     })
 }
 
+const MIRED_MIN: f32 = 1_000_000.0 / 6500.0;
+const MIRED_MAX: f32 = 1_000_000.0 / 1200.0;
+const TEMP_SLIDER_MAX: f32 = 1000.0;
+
 pub(crate) fn kelvin_to_slider(kelvin: u16) -> f32 {
-    (6500u16.saturating_sub(kelvin.clamp(1200, 6500))) as f32
+    let k = kelvin.clamp(1200, 6500) as f32;
+    let mired = 1_000_000.0 / k;
+    ((mired - MIRED_MIN) / (MIRED_MAX - MIRED_MIN) * TEMP_SLIDER_MAX)
+        .clamp(0.0, TEMP_SLIDER_MAX)
 }
 
 pub(crate) fn slider_to_kelvin(val: f32) -> u16 {
-    (6500.0 - val.clamp(0.0, 5300.0))
-        .round()
-        .clamp(1200.0, 6500.0) as u16
+    let t = (val.clamp(0.0, TEMP_SLIDER_MAX)) / TEMP_SLIDER_MAX;
+    let mired = MIRED_MIN + t * (MIRED_MAX - MIRED_MIN);
+    let raw_k = (1_000_000.0 / mired).clamp(1200.0, 6500.0);
+    ((raw_k / 50.0).round() * 50.0).clamp(1200.0, 6500.0) as u16
+}
+
+#[cfg(test)]
+mod temp_slider_tests {
+    use super::*;
+
+    #[test]
+    fn mired_slider_endpoints_and_midpoint() {
+        assert!((kelvin_to_slider(6500) - 0.0).abs() < 1e-3);
+        assert!((kelvin_to_slider(1200) - 1000.0).abs() < 1e-3);
+        assert_eq!(slider_to_kelvin(0.0), 6500);
+        assert_eq!(slider_to_kelvin(1000.0), 1200);
+        let mid = slider_to_kelvin(500.0);
+        assert!((1950..=2100).contains(&mid), "unexpected midpoint {mid}");
+        let mut prev = 0.0;
+        for k in (1200..=6500).rev().step_by(50) {
+            let s = kelvin_to_slider(k);
+            assert!(s >= prev);
+            prev = s;
+            let back = slider_to_kelvin(s);
+            assert!(back.abs_diff(k) <= 50);
+        }
+    }
 }
 
 fn make_slider(
@@ -961,22 +997,26 @@ impl OcasumApp {
         let display_sliders = DisplaySliders {
             temp_light: make_slider(
                 0.0,
-                5300.0,
-                50.0,
+                TEMP_SLIDER_MAX,
+                1.0,
                 kelvin_to_slider(cfg.light_night_light_kelvin),
                 cx,
             ),
             temp_dark: make_slider(
                 0.0,
-                5300.0,
-                50.0,
+                TEMP_SLIDER_MAX,
+                1.0,
                 kelvin_to_slider(cfg.dark_night_light_kelvin),
                 cx,
             ),
             br_light: make_slider(0.0, 100.0, 1.0, cfg.light_brightness as f32, cx),
             br_dark: make_slider(0.0, 100.0, 1.0, cfg.dark_brightness as f32, cx),
-            pin_temp: make_slider(0.0, 5300.0, 50.0, kelvin_to_slider(init_pin_k), cx),
+            pin_temp: make_slider(0.0, TEMP_SLIDER_MAX, 1.0, kelvin_to_slider(init_pin_k), cx),
             pin_br: make_slider(0.0, 100.0, 1.0, init_pin_b as f32, cx),
+            hdr_preview: make_slider(80.0, 480.0, 4.0, 200.0, cx),
+            hdr_light: HashMap::new(),
+            hdr_dark: HashMap::new(),
+            hdr_pin: HashMap::new(),
         };
 
         let slider_subs = vec![
@@ -1488,6 +1528,7 @@ impl OcasumApp {
             _input_subs: input_subs,
             _slider_subs: slider_subs,
             _script_subs: Vec::new(),
+            _hdr_subs: Vec::new(),
             accent_wheel_light,
             accent_wheel_dark,
             solid_wheel_light,
@@ -1504,6 +1545,7 @@ impl OcasumApp {
         };
         app.record_ui_telemetry("startup");
         app.rebuild_script_timeout_inputs(window, cx);
+        app.sync_hdr_sliders(cx);
         if should_autostart {
             app.ensure_daemon_async(cx);
         }
@@ -1849,6 +1891,173 @@ impl OcasumApp {
         self.display_sliders
             .pin_br
             .update(cx, |s, cx| s.set_value(step.brightness as f32, window, cx));
+        for mon in &self.daemon_status.hdr_monitors {
+            if let Some(sl) = self.display_sliders.hdr_pin.get(&mon.path) {
+                let nits = step
+                    .hdr_targets
+                    .iter()
+                    .find(|h| h.path == mon.path)
+                    .map(|h| h.nits)
+                    .unwrap_or(mon.current_nits);
+                sl.update(cx, |s, cx| {
+                    s.set_value(ocasum_core::config::snap_sdr_nits(nits) as f32, window, cx)
+                });
+            }
+        }
+    }
+
+    pub(crate) fn ensure_hdr_target_mut(
+        &mut self,
+        path: &str,
+        fallback_nits: u16,
+    ) -> &mut ocasum_core::config::HdrMonitorTarget {
+        if let Some(pos) = self.cfg.hdr_monitor_targets.iter().position(|t| t.path == path) {
+            return &mut self.cfg.hdr_monitor_targets[pos];
+        }
+        let snapped = ocasum_core::config::snap_sdr_nits(fallback_nits);
+        self.cfg
+            .hdr_monitor_targets
+            .push(ocasum_core::config::HdrMonitorTarget {
+                path: path.to_string(),
+                light_on: false,
+                light_nits: snapped,
+                dark_on: false,
+                dark_nits: (snapped.saturating_sub(60)).max(80),
+            });
+        let last = self.cfg.hdr_monitor_targets.len() - 1;
+        &mut self.cfg.hdr_monitor_targets[last]
+    }
+
+    pub(crate) fn ensure_pin_hdr_target_mut<'a>(
+        step: &'a mut ocasum_core::config::DisplayStep,
+        path: &str,
+        fallback_nits: u16,
+    ) -> &'a mut ocasum_core::config::PinHdrTarget {
+        if let Some(pos) = step.hdr_targets.iter().position(|t| t.path == path) {
+            return &mut step.hdr_targets[pos];
+        }
+        step.hdr_targets.push(ocasum_core::config::PinHdrTarget {
+            path: path.to_string(),
+            on: false,
+            nits: ocasum_core::config::snap_sdr_nits(fallback_nits),
+        });
+        let last = step.hdr_targets.len() - 1;
+        &mut step.hdr_targets[last]
+    }
+
+    pub(crate) fn sync_hdr_sliders(&mut self, cx: &mut Context<Self>) {
+        let monitors = self.daemon_status.hdr_monitors.clone();
+        if monitors.is_empty() {
+            return;
+        }
+        let mut added = false;
+        for mon in &monitors {
+            if !self.display_sliders.hdr_light.contains_key(&mon.path) {
+                let target = self
+                    .cfg
+                    .hdr_monitor_targets
+                    .iter()
+                    .find(|t| t.path == mon.path);
+                let l_nits = target.map(|t| t.light_nits).unwrap_or(mon.current_nits);
+                let d_nits = target
+                    .map(|t| t.dark_nits)
+                    .unwrap_or((mon.current_nits.saturating_sub(60)).max(80));
+                let p_nits = self
+                    .selected_display_step
+                    .and_then(|i| self.cfg.display_steps.get(i))
+                    .and_then(|s| s.hdr_targets.iter().find(|h| h.path == mon.path))
+                    .map(|h| h.nits)
+                    .unwrap_or(mon.current_nits);
+
+                let sl_l = make_slider(
+                    80.0,
+                    480.0,
+                    4.0,
+                    ocasum_core::config::snap_sdr_nits(l_nits) as f32,
+                    cx,
+                );
+                let sl_d = make_slider(
+                    80.0,
+                    480.0,
+                    4.0,
+                    ocasum_core::config::snap_sdr_nits(d_nits) as f32,
+                    cx,
+                );
+                let sl_p = make_slider(
+                    80.0,
+                    480.0,
+                    4.0,
+                    ocasum_core::config::snap_sdr_nits(p_nits) as f32,
+                    cx,
+                );
+
+                let p_l = mon.path.clone();
+                let cur_l = mon.current_nits;
+                let sub_l = cx.subscribe(&sl_l, move |this, _, event: &SliderEvent, cx| {
+                    match event {
+                        SliderEvent::Change(v) => {
+                            let t = this.ensure_hdr_target_mut(&p_l, cur_l);
+                            t.light_nits = ocasum_core::config::snap_sdr_nits(v.end().round() as u16);
+                            cx.notify();
+                        }
+                        SliderEvent::Release(v) => {
+                            let t = this.ensure_hdr_target_mut(&p_l, cur_l);
+                            t.light_nits = ocasum_core::config::snap_sdr_nits(v.end().round() as u16);
+                            this.persist_and_sync();
+                            cx.notify();
+                        }
+                    }
+                });
+                let p_d = mon.path.clone();
+                let cur_d = mon.current_nits;
+                let sub_d = cx.subscribe(&sl_d, move |this, _, event: &SliderEvent, cx| {
+                    match event {
+                        SliderEvent::Change(v) => {
+                            let t = this.ensure_hdr_target_mut(&p_d, cur_d);
+                            t.dark_nits = ocasum_core::config::snap_sdr_nits(v.end().round() as u16);
+                            cx.notify();
+                        }
+                        SliderEvent::Release(v) => {
+                            let t = this.ensure_hdr_target_mut(&p_d, cur_d);
+                            t.dark_nits = ocasum_core::config::snap_sdr_nits(v.end().round() as u16);
+                            this.persist_and_sync();
+                            cx.notify();
+                        }
+                    }
+                });
+                let p_p = mon.path.clone();
+                let cur_p = mon.current_nits;
+                let sub_p = cx.subscribe(&sl_p, move |this, _, event: &SliderEvent, cx| {
+                    if let Some(idx) = this.selected_display_step
+                        && let Some(step) = this.cfg.display_steps.get_mut(idx)
+                    {
+                        match event {
+                            SliderEvent::Change(v) => {
+                                let t = Self::ensure_pin_hdr_target_mut(step, &p_p, cur_p);
+                                t.nits = ocasum_core::config::snap_sdr_nits(v.end().round() as u16);
+                                cx.notify();
+                            }
+                            SliderEvent::Release(v) => {
+                                let t = Self::ensure_pin_hdr_target_mut(step, &p_p, cur_p);
+                                t.nits = ocasum_core::config::snap_sdr_nits(v.end().round() as u16);
+                                this.persist_and_sync();
+                                cx.notify();
+                            }
+                        }
+                    }
+                });
+                self.display_sliders.hdr_light.insert(mon.path.clone(), sl_l);
+                self.display_sliders.hdr_dark.insert(mon.path.clone(), sl_d);
+                self.display_sliders.hdr_pin.insert(mon.path.clone(), sl_p);
+                self._hdr_subs.push(sub_l);
+                self._hdr_subs.push(sub_d);
+                self._hdr_subs.push(sub_p);
+                added = true;
+            }
+        }
+        if added {
+            cx.notify();
+        }
     }
 
     pub(crate) fn sync_all_inputs_from_config(
@@ -1943,6 +2152,7 @@ impl OcasumApp {
             .br_dark
             .update(cx, |s, cx| s.set_value(db, window, cx));
         self.sync_pin_controls(window, cx);
+        self.sync_hdr_sliders(cx);
         self.rebuild_script_timeout_inputs(window, cx);
     }
 

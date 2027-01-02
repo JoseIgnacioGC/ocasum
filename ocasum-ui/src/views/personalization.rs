@@ -6,7 +6,8 @@ use gpui_component::Icon;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::slider::Slider;
 use gpui_component::switch::Switch;
-use gpui_component::Sizable as _;
+use gpui_component::tooltip::Tooltip;
+use gpui_component::{Disableable as _, Sizable as _};
 use gpui_kit_assets::IconName;
 use ocasum_core::config::{
     AreaBehavior, WallpaperMode, WallpaperPosition, hex_to_u32, kelvin_to_preview_rgb,
@@ -348,11 +349,6 @@ impl OcasumApp {
             self.tr("pers.display.nl_off")
         };
         let k_dim = if nl_on { 1.0 } else { layout::DIMMED_OPACITY };
-        let b_dim = if br_on {
-            1.0
-        } else {
-            layout::DIMMED_OPACITY
-        };
         let nl_swatch = if nl_on {
             kelvin_to_preview_rgb(kelvin)
         } else {
@@ -504,12 +500,19 @@ impl OcasumApp {
                             .child(Slider::new(temp_slider).horizontal().disabled(!nl_on)),
                     ),
             )
-            .when(br_supported, |d| {
+            .when(br_supported || cfg!(debug_assertions), |d| {
+                let effective_on = br_supported && br_on;
+                let dim = if effective_on {
+                    1.0
+                } else {
+                    layout::DIMMED_OPACITY
+                };
                 d.child(
                     div()
                         .flex()
                         .flex_col()
                         .gap(px(spacing::SM))
+                        .when(!br_supported, |d| d.opacity(layout::DIMMED_OPACITY))
                         .child(
                             div()
                                 .flex()
@@ -518,13 +521,28 @@ impl OcasumApp {
                                 .gap(px(spacing::SM))
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .text_color(rgb(pal.text))
-                                        .child(self.tr("pers.display.brightness")),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(spacing::XS))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(pal.text))
+                                                .child(self.tr("pers.display.brightness")),
+                                        )
+                                        .when(!br_supported, |d| {
+                                            d.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(pal.muted))
+                                                    .child(self.tr("pers.display.brightness_unavailable")),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     Switch::new(sw_br_id)
-                                        .checked(br_on)
+                                        .checked(effective_on)
+                                        .disabled(!br_supported)
                                         .on_click(cx.listener(move |this, v: &bool, _, cx| {
                                             if light {
                                                 this.cfg.light_brightness_on = *v;
@@ -541,15 +559,184 @@ impl OcasumApp {
                                 .w_full()
                                 .px(px(12.0))
                                 .py(px(6.0))
-                                .opacity(b_dim)
+                                .opacity(dim)
                                 .child(
                                     Slider::new(br_slider)
                                         .horizontal()
-                                        .disabled(!br_on),
+                                        .disabled(!effective_on),
                                 ),
                         ),
                 )
             })
+            .children(self.daemon_status.hdr_monitors.iter().enumerate().filter_map(|(i, mon)| {
+                let sl = if light {
+                    self.display_sliders.hdr_light.get(&mon.path)
+                } else {
+                    self.display_sliders.hdr_dark.get(&mon.path)
+                }?;
+                let target = self
+                    .cfg
+                    .hdr_monitor_targets
+                    .iter()
+                    .find(|t| t.path == mon.path);
+                let (on, nits) = match (light, target) {
+                    (true, Some(t)) => (t.light_on, t.light_nits),
+                    (false, Some(t)) => (t.dark_on, t.dark_nits),
+                    (true, None) => (false, mon.current_nits),
+                    (false, None) => (false, (mon.current_nits.saturating_sub(60)).max(80)),
+                };
+                let dim = if on { 1.0 } else { layout::DIMMED_OPACITY };
+                let path = mon.path.clone();
+                let cur_nits = mon.current_nits;
+                let warn_text = self.tr("pers.display.hdr_warning");
+                let sw_id = if light { ("sw-hdr-l", i) } else { ("sw-hdr-d", i) };
+                let tip_id = if light { ("hdr-tip-l", i) } else { ("hdr-tip-d", i) };
+                Some(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(spacing::SM))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(spacing::SM))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(spacing::XS))
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(pal.text))
+                                                .child(format!(
+                                                    "{} ({}) — {} nits",
+                                                    self.tr("pers.display.hdr_title"),
+                                                    mon.name,
+                                                    nits
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(tip_id)
+                                                .flex()
+                                                .items_center()
+                                                .cursor_pointer()
+                                                .tooltip(move |window, cx| {
+                                                    Tooltip::new(warn_text.clone())
+                                                        .build(window, cx)
+                                                })
+                                                .child(
+                                                    Icon::new(IconName::TriangleAlert)
+                                                        .size(px(sizes::ICON_XS))
+                                                        .text_color(rgb(pal.warn)),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    Switch::new(sw_id)
+                                        .checked(on)
+                                        .on_click(cx.listener(move |this, v: &bool, _, cx| {
+                                            let t = this.ensure_hdr_target_mut(&path, cur_nits);
+                                            if light {
+                                                t.light_on = *v;
+                                            } else {
+                                                t.dark_on = *v;
+                                            }
+                                            this.persist_and_sync();
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .opacity(dim)
+                                .child(Slider::new(sl).horizontal().disabled(!on)),
+                        ),
+                )
+            }))
+            .when(
+                self.daemon_status.hdr_monitors.is_empty() && cfg!(debug_assertions),
+                |d| {
+                    let warn_text = self.tr("pers.display.hdr_warning");
+                    let sw_id = if light {
+                        "sw-hdr-preview-l"
+                    } else {
+                        "sw-hdr-preview-d"
+                    };
+                    let tip_id = if light {
+                        "hdr-tip-preview-l"
+                    } else {
+                        "hdr-tip-preview-d"
+                    };
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(spacing::SM))
+                            .opacity(layout::DIMMED_OPACITY)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(spacing::SM))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(spacing::XS))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(pal.text))
+                                                    .child(self.tr("pers.display.hdr_title")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(tip_id)
+                                                    .flex()
+                                                    .items_center()
+                                                    .cursor_pointer()
+                                                    .tooltip(move |window, cx| {
+                                                        Tooltip::new(warn_text.clone())
+                                                            .build(window, cx)
+                                                    })
+                                                    .child(
+                                                        Icon::new(IconName::TriangleAlert)
+                                                            .size(px(sizes::ICON_XS))
+                                                            .text_color(rgb(pal.warn)),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(pal.muted))
+                                                    .child(self.tr("pers.display.hdr_unavailable")),
+                                            ),
+                                    )
+                                    .child(Switch::new(sw_id).checked(false).disabled(true)),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .child(
+                                        Slider::new(&self.display_sliders.hdr_preview)
+                                            .horizontal()
+                                            .disabled(true),
+                                    ),
+                            ),
+                    )
+                },
+            )
     }
 
     fn render_display_three_step_switch(

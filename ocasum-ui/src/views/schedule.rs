@@ -275,10 +275,15 @@ impl OcasumApp {
                             .text_color(rgb(pal.muted))
                             .child(self.tr("sched.section.mode")),
                     )
-                    .children(ScheduleMode::ALL.into_iter().enumerate().map(|(i, m)| {
+                    .children(ScheduleMode::ALL.into_iter().enumerate().filter_map(|(i, m)| {
                         let active = self.cfg.schedule_mode == m;
-                        let disabled = m == ScheduleMode::AmbientSensor && !als_supported;
-                        div()
+                        let is_als = m == ScheduleMode::AmbientSensor;
+                        let unavailable = is_als && !als_supported;
+                        if unavailable && !cfg!(debug_assertions) && !active {
+                            return None;
+                        }
+                        let disabled = unavailable;
+                        Some(div()
                             .id(("sched-mode", i))
                             .flex()
                             .items_center()
@@ -342,7 +347,7 @@ impl OcasumApp {
                                         .text_color(rgb(pal.muted))
                                         .child(self.tr("sched.als.unavailable")),
                                 )
-                            })
+                            }))
                     }))
                     .child(
                         div()

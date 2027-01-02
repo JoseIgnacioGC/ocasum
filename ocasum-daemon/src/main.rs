@@ -183,10 +183,13 @@ fn ensure_toast_app_id_registered() {
     if let Ok(exe) = env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let candidates = [
+        let mut candidates = vec![
             dir.join("ocasum.ico"),
             dir.join("assets").join("ocasum.ico"),
         ];
+        if let Some(root) = dir.parent().and_then(|p| p.parent()) {
+            candidates.push(root.join("assets").join("ocasum.ico"));
+        }
         if let Some(ico) = candidates.into_iter().find(|p| p.exists()) {
             let uri = ico.to_string_lossy();
             if let Err(e) = ocasum_core::win32::set_reg_sz(&subkey, Some("IconUri"), &uri) {

@@ -334,6 +334,66 @@ fn default_dark_brightness() -> u8 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
+pub struct PinHdrTarget {
+    pub path: String,
+    pub on: bool,
+    pub nits: u16,
+}
+
+impl Default for PinHdrTarget {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            on: false,
+            nits: 200,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct HdrMonitorTarget {
+    pub path: String,
+    pub light_on: bool,
+    pub light_nits: u16,
+    pub dark_on: bool,
+    pub dark_nits: u16,
+}
+
+impl Default for HdrMonitorTarget {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            light_on: false,
+            light_nits: 240,
+            dark_on: false,
+            dark_nits: 140,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct HdrMonitorStatus {
+    pub path: String,
+    pub name: String,
+    pub hdr_active: bool,
+    pub current_nits: u16,
+}
+
+impl Default for HdrMonitorStatus {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            name: String::new(),
+            hdr_active: false,
+            current_nits: 200,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
 pub struct DisplayStep {
     pub hour: u8,
     pub minute: u8,
@@ -342,6 +402,8 @@ pub struct DisplayStep {
     #[serde(default = "default_true")]
     pub brightness_on: bool,
     pub brightness: u8,
+    #[serde(default)]
+    pub hdr_targets: Vec<PinHdrTarget>,
 }
 
 impl Default for DisplayStep {
@@ -353,6 +415,7 @@ impl Default for DisplayStep {
             kelvin: 3400,
             brightness_on: true,
             brightness: 50,
+            hdr_targets: Vec::new(),
         }
     }
 }
@@ -366,6 +429,7 @@ pub fn default_display_steps() -> Vec<DisplayStep> {
             kelvin: 6500,
             brightness_on: true,
             brightness: 85,
+            hdr_targets: Vec::new(),
         },
         DisplayStep {
             hour: 19,
@@ -374,6 +438,7 @@ pub fn default_display_steps() -> Vec<DisplayStep> {
             kelvin: 4200,
             brightness_on: true,
             brightness: 60,
+            hdr_targets: Vec::new(),
         },
         DisplayStep {
             hour: 22,
@@ -382,6 +447,7 @@ pub fn default_display_steps() -> Vec<DisplayStep> {
             kelvin: 2400,
             brightness_on: true,
             brightness: 35,
+            hdr_targets: Vec::new(),
         },
     ]
 }
@@ -417,6 +483,94 @@ pub fn kelvin_to_tint_rgba(kelvin: u16, on: bool) -> u32 {
     let alpha = (warmth * 135.0).round().clamp(0.0, 155.0) as u32;
     let rgb = kelvin_to_preview_rgb(kelvin);
     (rgb << 8) | alpha
+}
+
+pub fn snap_sdr_nits(nits: u16) -> u16 {
+    let clamped = nits.clamp(80, 480);
+    let rem = clamped % 4;
+    if rem == 0 {
+        clamped
+    } else {
+        (clamped + (4 - rem)).min(480)
+    }
+}
+
+pub fn resolve_hdr_targets(
+    cfg: &Config,
+    mode: ThemeMode,
+    now_secs_of_day: u32,
+) -> Vec<(String, u16)> {
+    if !cfg.switch_display {
+        return Vec::new();
+    }
+    if !cfg.display_advanced_enabled || cfg.display_steps.is_empty() {
+        return cfg
+            .hdr_monitor_targets
+            .iter()
+            .filter_map(|t| {
+                let (on, nits) = match mode {
+                    ThemeMode::Light => (t.light_on, t.light_nits),
+                    ThemeMode::Dark => (t.dark_on, t.dark_nits),
+                };
+                on.then(|| (t.path.clone(), snap_sdr_nits(nits)))
+            })
+            .collect();
+    }
+
+    let mut steps: Vec<(u32, &DisplayStep)> = cfg
+        .display_steps
+        .iter()
+        .map(|s| ((s.hour.min(23) as u32) * 3600 + (s.minute.min(59) as u32) * 60, s))
+        .collect();
+    steps.sort_by_key(|(t, _)| *t);
+
+    let day = 86_400u32;
+    let now = now_secs_of_day % day;
+    let cur_idx = steps
+        .iter()
+        .rposition(|(t, _)| *t <= now)
+        .unwrap_or(steps.len() - 1);
+    let next_idx = (cur_idx + 1) % steps.len();
+    let (cur_t, cur) = steps[cur_idx];
+    let (next_t, next) = steps[next_idx];
+
+    if !cfg.display_smooth_transition || steps.len() == 1 {
+        return cur
+            .hdr_targets
+            .iter()
+            .filter(|h| h.on)
+            .map(|h| (h.path.clone(), snap_sdr_nits(h.nits)))
+            .collect();
+    }
+
+    let span = if next_t > cur_t {
+        next_t - cur_t
+    } else {
+        (day - cur_t).saturating_add(next_t)
+    }
+    .max(1);
+    let elapsed = if now >= cur_t {
+        now - cur_t
+    } else {
+        (day - cur_t).saturating_add(now)
+    };
+    let frac = (elapsed as f32 / span as f32).clamp(0.0, 1.0);
+
+    cur.hdr_targets
+        .iter()
+        .filter(|h| h.on)
+        .map(|h| {
+            let nits = if let Some(nh) = next.hdr_targets.iter().find(|n| n.path == h.path && n.on)
+            {
+                let a = snap_sdr_nits(h.nits) as f32;
+                let b = snap_sdr_nits(nh.nits) as f32;
+                snap_sdr_nits((a + (b - a) * frac).round() as u16)
+            } else {
+                snap_sdr_nits(h.nits)
+            };
+            (h.path.clone(), nits)
+        })
+        .collect()
 }
 
 pub fn resolve_display_target(
@@ -573,6 +727,8 @@ pub struct DaemonStatus {
     #[serde(default)]
     pub has_battery: bool,
     #[serde(default)]
+    pub hdr_monitors: Vec<HdrMonitorStatus>,
+    #[serde(default)]
     pub current_brightness: Option<u8>,
     #[serde(default)]
     pub current_night_light_on: Option<bool>,
@@ -595,6 +751,7 @@ impl Default for DaemonStatus {
             brightness_supported: false,
             als_supported: false,
             has_battery: false,
+            hdr_monitors: Vec::new(),
             current_brightness: None,
             current_night_light_on: None,
             current_night_light_kelvin: None,
@@ -668,6 +825,8 @@ pub struct Config {
     pub display_smooth_transition: bool,
     #[serde(default)]
     pub display_steps: Vec<DisplayStep>,
+    #[serde(default)]
+    pub hdr_monitor_targets: Vec<HdrMonitorTarget>,
     pub per_monitor_wallpapers: bool,
     pub monitor_wallpapers: Vec<MonitorWallpaper>,
     pub use_theme_files: bool,
@@ -771,6 +930,7 @@ impl Default for Config {
             display_advanced_enabled: false,
             display_smooth_transition: false,
             display_steps: Vec::new(),
+            hdr_monitor_targets: Vec::new(),
             per_monitor_wallpapers: false,
             monitor_wallpapers: Vec::new(),
             use_theme_files: false,

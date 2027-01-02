@@ -1,4 +1,7 @@
-use ocasum_core::config::{Config, ThemeMode, resolve_display_target, update_daemon_status};
+use ocasum_core::config::{
+    Config, HdrMonitorStatus, ThemeMode, resolve_display_target, resolve_hdr_targets,
+    snap_sdr_nits, update_daemon_status,
+};
 use ocasum_core::solar;
 use ocasum_core::telemetry;
 use ocasum_core::win32::to_wide;
@@ -9,10 +12,16 @@ use std::sync::OnceLock;
 use std::time::Instant;
 use win_nightlight_lib::{ColorTemperature, Nightlight, Schedule, ScheduleMode};
 use windows::Win32::Devices::Display::{
-    DestroyPhysicalMonitors, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
-    GetPhysicalMonitorsFromHMONITOR, PHYSICAL_MONITOR, SetMonitorBrightness,
+    DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_DEVICE_INFO_TYPE,
+    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_TARGET_DEVICE_NAME, DestroyPhysicalMonitors,
+    DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo, GetDisplayConfigBufferSizes,
+    GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR, GetPhysicalMonitorsFromHMONITOR,
+    PHYSICAL_MONITOR, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig, SetMonitorBrightness,
 };
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE};
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -229,12 +238,188 @@ fn set_ddcci_brightness(percent: u8) -> bool {
     updated
 }
 
+const DISPLAYCONFIG_DEVICE_INFO_SET_SDR_WHITE_LEVEL: i32 = 0xFFFF_FFEEu32 as i32;
+const DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2: i32 = 15;
+const ADVANCED_COLOR_MODE_HDR: u32 = 2;
+
+#[repr(C)]
+#[derive(Default)]
+struct DisplayConfigSetSdrWhiteLevel {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    sdr_white_level: u32,
+    final_value: u8,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DisplayConfigGetAdvancedColorInfo2 {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    flags: u32,
+    color_encoding: u32,
+    bits_per_color_channel: u32,
+    active_color_mode: u32,
+}
+
+fn wide_slice_to_string(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+fn short_monitor_path(raw: &str) -> String {
+    raw.split("#{").next().unwrap_or(raw).to_string()
+}
+
+fn query_active_display_paths() -> Vec<DISPLAYCONFIG_PATH_INFO> {
+    let mut path_count: u32 = 0;
+    let mut mode_count: u32 = 0;
+    loop {
+        // SAFETY: stack outputs are valid for GetDisplayConfigBufferSizes.
+        if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count) }
+            != ERROR_SUCCESS
+        {
+            return Vec::new();
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        // SAFETY: buffers match the queried counts.
+        let err = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        if err == ERROR_SUCCESS {
+            paths.truncate(path_count as usize);
+            return paths;
+        }
+        if err != ERROR_INSUFFICIENT_BUFFER {
+            return Vec::new();
+        }
+    }
+}
+
+fn set_sdr_white_level_for_path(path: &DISPLAYCONFIG_PATH_INFO, nits: u16) -> bool {
+    let snapped = snap_sdr_nits(nits) as u32;
+    let packet = DisplayConfigSetSdrWhiteLevel {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(DISPLAYCONFIG_DEVICE_INFO_SET_SDR_WHITE_LEVEL),
+            size: size_of::<DisplayConfigSetSdrWhiteLevel>() as u32,
+            adapterId: path.targetInfo.adapterId,
+            id: path.targetInfo.id,
+        },
+        sdr_white_level: snapped * 1000 / 80,
+        final_value: 1,
+    };
+    // SAFETY: header.size matches DisplayConfigSetSdrWhiteLevel and header is the first field.
+    let res = unsafe { DisplayConfigSetDeviceInfo(&packet.header) };
+    res == ERROR_SUCCESS.0 as i32
+}
+
+pub fn enumerate_hdr_monitors() -> Vec<HdrMonitorStatus> {
+    let mut out = Vec::new();
+    for path in query_active_display_paths() {
+        let mut name_pkt = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+        name_pkt.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        name_pkt.header.size = size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
+        name_pkt.header.adapterId = path.targetInfo.adapterId;
+        name_pkt.header.id = path.targetInfo.id;
+        // SAFETY: header matches DISPLAYCONFIG_TARGET_DEVICE_NAME.
+        if unsafe { DisplayConfigGetDeviceInfo(&mut name_pkt.header) } != ERROR_SUCCESS.0 as i32 {
+            continue;
+        }
+        let mut sdr_pkt = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
+        sdr_pkt.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+        sdr_pkt.header.size = size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32;
+        sdr_pkt.header.adapterId = path.targetInfo.adapterId;
+        sdr_pkt.header.id = path.targetInfo.id;
+        // SAFETY: header matches DISPLAYCONFIG_SDR_WHITE_LEVEL.
+        if unsafe { DisplayConfigGetDeviceInfo(&mut sdr_pkt.header) } != ERROR_SUCCESS.0 as i32 {
+            continue;
+        }
+        let raw_nits = (sdr_pkt.SDRWhiteLevel as u64 * 80 / 1000) as u16;
+        let current_nits = snap_sdr_nits(raw_nits);
+
+        let mut info2 = DisplayConfigGetAdvancedColorInfo2::default();
+        info2.header.r#type =
+            DISPLAYCONFIG_DEVICE_INFO_TYPE(DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2);
+        info2.header.size = size_of::<DisplayConfigGetAdvancedColorInfo2>() as u32;
+        info2.header.adapterId = path.targetInfo.adapterId;
+        info2.header.id = path.targetInfo.id;
+        // SAFETY: header matches DisplayConfigGetAdvancedColorInfo2.
+        let hdr_active = if unsafe { DisplayConfigGetDeviceInfo(&mut info2.header) }
+            == ERROR_SUCCESS.0 as i32
+        {
+            info2.active_color_mode == ADVANCED_COLOR_MODE_HDR
+        } else {
+            let mut info = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();
+            info.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+            info.header.size = size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32;
+            info.header.adapterId = path.targetInfo.adapterId;
+            info.header.id = path.targetInfo.id;
+            // SAFETY: header matches DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO.
+            if unsafe { DisplayConfigGetDeviceInfo(&mut info.header) } != ERROR_SUCCESS.0 as i32 {
+                continue;
+            }
+            let ac_enabled = (unsafe { info.Anonymous.value } & 0b10) != 0;
+            ac_enabled && set_sdr_white_level_for_path(&path, current_nits)
+        };
+
+        if !hdr_active {
+            continue;
+        }
+        let dev_path = short_monitor_path(&wide_slice_to_string(&name_pkt.monitorDevicePath));
+        let friendly = wide_slice_to_string(&name_pkt.monitorFriendlyDeviceName);
+        let name = if friendly.trim().is_empty() {
+            format!("HDR Monitor {}", out.len() + 1)
+        } else {
+            friendly
+        };
+        out.push(HdrMonitorStatus {
+            path: dev_path,
+            name,
+            hdr_active,
+            current_nits,
+        });
+    }
+    out
+}
+
+pub fn apply_hdr_targets(targets: &[(String, u16)]) -> bool {
+    if targets.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for path in query_active_display_paths() {
+        let mut name_pkt = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+        name_pkt.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        name_pkt.header.size = size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
+        name_pkt.header.adapterId = path.targetInfo.adapterId;
+        name_pkt.header.id = path.targetInfo.id;
+        // SAFETY: header matches DISPLAYCONFIG_TARGET_DEVICE_NAME.
+        if unsafe { DisplayConfigGetDeviceInfo(&mut name_pkt.header) } != ERROR_SUCCESS.0 as i32 {
+            continue;
+        }
+        let dev_path = short_monitor_path(&wide_slice_to_string(&name_pkt.monitorDevicePath));
+        if let Some((_, nits)) = targets.iter().find(|(p, _)| *p == dev_path)
+            && set_sdr_white_level_for_path(&path, *nits)
+        {
+            changed = true;
+        }
+    }
+    changed
+}
+
 pub fn refresh_hardware_status() -> (bool, Option<u8>, Option<bool>, Option<u16>) {
     let internal = get_internal_brightness();
     let cur_b = internal.or_else(get_ddcci_brightness);
     let supported = cur_b.is_some();
     let als_supported = crate::sensors::has_ambient_light_sensor();
     let has_battery = crate::conditions::has_battery();
+    let hdr_monitors = enumerate_hdr_monitors();
     let nl_state = nightlight().read_state().ok().map(|s| s.is_active());
     let nl_k = nightlight()
         .read_settings()
@@ -245,6 +430,7 @@ pub fn refresh_hardware_status() -> (bool, Option<u8>, Option<bool>, Option<u16>
         st.brightness_supported = supported;
         st.als_supported = als_supported;
         st.has_battery = has_battery;
+        st.hdr_monitors = hdr_monitors;
         st.current_brightness = cur_b;
         st.current_night_light_on = nl_state;
         st.current_night_light_kelvin = nl_k;
@@ -335,6 +521,9 @@ pub fn apply_display_for_state(
     } else {
         false
     };
+    let hdr_targets = resolve_hdr_targets(cfg, mode, now_s);
+    let hdr_changed = apply_hdr_targets(&hdr_targets);
+    let _ = hdr_changed;
     if cfg.display_advanced_enabled && cfg.display_smooth_transition {
         let elapsed_ms = t0.elapsed().as_millis() as u64;
         if let Some(snap) = telemetry::sample_current_process(

@@ -556,146 +556,150 @@ impl OcasumApp {
                     },
                 ),
             ))
-            .child(
-                div()
-                    .pt(px(spacing::MD))
-                    .text_xs()
-                    .text_color(rgb(pal.muted))
-                    .child(self.tr("cond.section.battery")),
-            )
-            .child({
-                let has_battery = self.daemon_status.has_battery;
-                let desc = if has_battery {
-                    self.tr("cond.battery.desc")
-                } else {
-                    self.tr("cond.battery.unavailable")
-                };
-                div()
-                    .w_full()
-                    .when(!has_battery, |d| d.opacity(layout::DIMMED_OPACITY))
-                    .child(self.setting_card(
-                        pal,
-                        IconName::Battery,
-                        self.tr("cond.battery.title"),
-                        desc,
-                        Self::neutral_checkbox(
-                            "chk-battery",
-                            self.cfg.dark_on_battery,
-                            !has_battery,
-                            None,
+            .when(self.daemon_status.has_battery || cfg!(debug_assertions), |d| {
+                d.child(
+                    div()
+                        .pt(px(spacing::MD))
+                        .text_xs()
+                        .text_color(rgb(pal.muted))
+                        .child(self.tr("cond.section.battery")),
+                )
+                .child({
+                    let has_battery = self.daemon_status.has_battery;
+                    let desc = if has_battery {
+                        self.tr("cond.battery.desc")
+                    } else {
+                        self.tr("cond.battery.unavailable")
+                    };
+                    div()
+                        .w_full()
+                        .when(!has_battery, |d| d.opacity(layout::DIMMED_OPACITY))
+                        .child(self.setting_card(
                             pal,
-                            cx,
-                            |this, v, _, _| {
-                                this.cfg.dark_on_battery = v;
-                                this.persist_and_sync();
-                            },
-                        ),
-                    ))
-            })
-            .child({
-                let has_battery = self.daemon_status.has_battery;
-                let unit = self.ac_delay_unit;
-                let step = unit.step_amount();
-                let suffix = self.tr(unit.suffix_key());
-                let minus_lbl = format!("-{step}{suffix}");
-                let plus_lbl = format!("+{step}{suffix}");
-                let disp_val = unit.display_value(self.cfg.ac_resume_delay_secs);
-                let step_secs = match unit {
-                    DurationUnit::Seconds => 5u32,
-                    DurationUnit::Minutes => 60u32,
-                };
-                let hover_bg = pal.surface_alt;
-                div()
-                    .w_full()
-                    .when(!has_battery, |d| d.opacity(layout::DIMMED_OPACITY))
-                    .child(self.setting_card(
-                        pal,
-                        IconName::Timer,
-                        self.tr("cond.ac_delay.title"),
-                        self.tr("cond.ac_delay.desc"),
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(spacing::SM))
-                            .child(
-                                Button::new("ac-delay-m")
-                                    .xsmall()
-                                    .label(minus_lbl)
-                                    .disabled(!has_battery)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.cfg.ac_resume_delay_secs =
-                                            this.cfg.ac_resume_delay_secs.saturating_sub(step_secs);
-                                        let v = this
-                                            .ac_delay_unit
-                                            .display_value(this.cfg.ac_resume_delay_secs)
-                                            .to_string();
-                                        this.inputs
-                                            .ac_resume_delay_secs
-                                            .update(cx, |s, cx| s.set_value(v, window, cx));
-                                        this.persist_and_sync();
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(2.0))
-                                    .child(self.clickable_numeric(
-                                        "edit-ac-delay",
-                                        EditField::AcResumeDelay,
-                                        disp_val.to_string(),
-                                        &self.inputs.ac_resume_delay_secs,
-                                        sizes::INPUT_NUM_W,
-                                        cx,
-                                    ))
-                                    .child(
-                                        div()
-                                            .id("ac-delay-unit-toggle")
-                                            .px(px(3.0))
-                                            .py(px(1.0))
-                                            .rounded(px(radii::SM))
-                                            .text_xs()
-                                            .text_color(rgb(pal.muted))
-                                            .cursor_pointer()
-                                            .hover(move |s| s.bg(rgb(hover_bg)))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                let next = this.ac_delay_unit.toggle();
-                                                this.ac_delay_unit = next;
-                                                let v = next
-                                                    .display_value(this.cfg.ac_resume_delay_secs)
-                                                    .to_string();
-                                                this.inputs
-                                                    .ac_resume_delay_secs
-                                                    .update(cx, |s, cx| s.set_value(v, window, cx));
-                                                cx.notify();
-                                            }))
-                                            .child(suffix),
-                                    ),
-                            )
-                            .child(
-                                Button::new("ac-delay-p")
-                                    .xsmall()
-                                    .label(plus_lbl)
-                                    .disabled(!has_battery)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.cfg.ac_resume_delay_secs = (this
-                                            .cfg
-                                            .ac_resume_delay_secs
-                                            .saturating_add(step_secs))
-                                        .min(300);
-                                        let v = this
-                                            .ac_delay_unit
-                                            .display_value(this.cfg.ac_resume_delay_secs)
-                                            .to_string();
-                                        this.inputs
-                                            .ac_resume_delay_secs
-                                            .update(cx, |s, cx| s.set_value(v, window, cx));
-                                        this.persist_and_sync();
-                                        cx.notify();
-                                    })),
+                            IconName::Battery,
+                            self.tr("cond.battery.title"),
+                            desc,
+                            Self::neutral_checkbox(
+                                "chk-battery",
+                                self.cfg.dark_on_battery,
+                                !has_battery,
+                                None,
+                                pal,
+                                cx,
+                                |this, v, _, _| {
+                                    this.cfg.dark_on_battery = v;
+                                    this.persist_and_sync();
+                                },
                             ),
-                    ))
+                        ))
+                })
+                .child({
+                    let has_battery = self.daemon_status.has_battery;
+                    let unit = self.ac_delay_unit;
+                    let step = unit.step_amount();
+                    let suffix = self.tr(unit.suffix_key());
+                    let minus_lbl = format!("-{step}{suffix}");
+                    let plus_lbl = format!("+{step}{suffix}");
+                    let disp_val = unit.display_value(self.cfg.ac_resume_delay_secs);
+                    let step_secs = match unit {
+                        DurationUnit::Seconds => 5u32,
+                        DurationUnit::Minutes => 60u32,
+                    };
+                    let hover_bg = pal.surface_alt;
+                    div()
+                        .w_full()
+                        .when(!has_battery, |d| d.opacity(layout::DIMMED_OPACITY))
+                        .child(self.setting_card(
+                            pal,
+                            IconName::Timer,
+                            self.tr("cond.ac_delay.title"),
+                            self.tr("cond.ac_delay.desc"),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(spacing::SM))
+                                .child(
+                                    Button::new("ac-delay-m")
+                                        .xsmall()
+                                        .label(minus_lbl)
+                                        .disabled(!has_battery)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.cfg.ac_resume_delay_secs =
+                                                this.cfg.ac_resume_delay_secs.saturating_sub(step_secs);
+                                            let v = this
+                                                .ac_delay_unit
+                                                .display_value(this.cfg.ac_resume_delay_secs)
+                                                .to_string();
+                                            this.inputs
+                                                .ac_resume_delay_secs
+                                                .update(cx, |s, cx| s.set_value(v, window, cx));
+                                            this.persist_and_sync();
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(2.0))
+                                        .child(self.clickable_numeric(
+                                            "edit-ac-delay",
+                                            EditField::AcResumeDelay,
+                                            disp_val.to_string(),
+                                            &self.inputs.ac_resume_delay_secs,
+                                            sizes::INPUT_NUM_W,
+                                            cx,
+                                        ))
+                                        .child(
+                                            div()
+                                                .id("ac-delay-unit-toggle")
+                                                .px(px(3.0))
+                                                .py(px(1.0))
+                                                .rounded(px(radii::SM))
+                                                .text_xs()
+                                                .text_color(rgb(pal.muted))
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(rgb(hover_bg)))
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    let next = this.ac_delay_unit.toggle();
+                                                    this.ac_delay_unit = next;
+                                                    let v = next
+                                                        .display_value(this.cfg.ac_resume_delay_secs)
+                                                        .to_string();
+                                                    this.inputs
+                                                        .ac_resume_delay_secs
+                                                        .update(cx, |s, cx| {
+                                                            s.set_value(v, window, cx)
+                                                        });
+                                                    cx.notify();
+                                                }))
+                                                .child(suffix),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("ac-delay-p")
+                                        .xsmall()
+                                        .label(plus_lbl)
+                                        .disabled(!has_battery)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.cfg.ac_resume_delay_secs = (this
+                                                .cfg
+                                                .ac_resume_delay_secs
+                                                .saturating_add(step_secs))
+                                            .min(300);
+                                            let v = this
+                                                .ac_delay_unit
+                                                .display_value(this.cfg.ac_resume_delay_secs)
+                                                .to_string();
+                                            this.inputs
+                                                .ac_resume_delay_secs
+                                                .update(cx, |s, cx| s.set_value(v, window, cx));
+                                            this.persist_and_sync();
+                                            cx.notify();
+                                        })),
+                                ),
+                        ))
+                })
             })
     }
 }
