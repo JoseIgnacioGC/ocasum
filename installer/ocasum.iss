@@ -54,6 +54,8 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilen
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "OcasumDaemon"; ValueData: """{app}\{#MyDaemonExeName}"""; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\JoseIgnacioGC.Ocasum"; ValueType: string; ValueName: "DisplayName"; ValueData: "Ocasum"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\JoseIgnacioGC.Ocasum"; ValueType: string; ValueName: "IconUri"; ValueData: "{app}\ocasum.ico"; Flags: uninsdeletekey
 
 [Run]
 Filename: "{app}\{#MyDaemonExeName}"; StatusMsg: "Starting Ocasum background service..."; Flags: nowait runhidden

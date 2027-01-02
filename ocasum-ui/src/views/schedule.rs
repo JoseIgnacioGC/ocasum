@@ -1,14 +1,14 @@
 use crate::app::{EditField, OcasumApp};
+use crate::numeric_input::{Meridiem, TimeClockMode, format_hour_for_input};
 use crate::palettes::UiPalette;
-use crate::tokens::{sizes, spacing};
+use crate::tokens::{layout, radii, sizes, spacing};
 use gpui::{Context, div, prelude::*, px, rgb};
 use gpui_component::Icon;
 use gpui_component::button::Button;
 use gpui_component::switch::Switch;
 use gpui_component::Sizable as _;
 use gpui_kit_assets::IconName;
-use ocasum_core::config::{ForceMode, ScheduleMode};
-use std::path::PathBuf;
+use ocasum_core::config::ScheduleMode;
 
 impl OcasumApp {
     fn render_time_pair_slot(
@@ -71,7 +71,10 @@ impl OcasumApp {
                                 &mut this.cfg.light_minute,
                                 -15,
                             );
-                            let hh = format!("{:02}", this.cfg.light_hour);
+                            let hh = format_hour_for_input(
+                                this.cfg.light_hour,
+                                TimeClockMode::from_bool(this.use_24h_time),
+                            );
                             let mm = format!("{:02}", this.cfg.light_minute);
                             this.inputs
                                 .light_hour
@@ -85,7 +88,10 @@ impl OcasumApp {
                                 &mut this.cfg.dark_minute,
                                 -15,
                             );
-                            let hh = format!("{:02}", this.cfg.dark_hour);
+                            let hh = format_hour_for_input(
+                                this.cfg.dark_hour,
+                                TimeClockMode::from_bool(this.use_24h_time),
+                            );
                             let mm = format!("{:02}", this.cfg.dark_minute);
                             this.inputs
                                 .dark_hour
@@ -106,15 +112,7 @@ impl OcasumApp {
                     .child(self.clickable_numeric(
                         id_h,
                         h_field,
-                        if self.use_24h_time {
-                            format!("{hour:02}")
-                        } else {
-                            let h12 = match hour % 12 {
-                                0 => 12,
-                                v => v,
-                            };
-                            format!("{h12:02}")
-                        },
+                        format_hour_for_input(hour, TimeClockMode::from_bool(self.use_24h_time)),
                         h_in,
                         sizes::INPUT_TIME_W,
                         cx,
@@ -129,12 +127,46 @@ impl OcasumApp {
                         cx,
                     ))
                     .when(!self.use_24h_time, |d| {
+                        let mer = Meridiem::from_24h(hour).1;
+                        let toggle_id = if light {
+                            "ampm-light-toggle"
+                        } else {
+                            "ampm-dark-toggle"
+                        };
+                        let hover_bg = pal.surface_alt;
                         d.child(
                             div()
+                                .id(toggle_id)
                                 .text_xs()
                                 .text_color(rgb(pal.muted))
-                                .pl(px(spacing::XXS))
-                                .child(if hour < 12 { "AM" } else { "PM" }),
+                                .px(px(3.0))
+                                .py(px(1.0))
+                                .rounded(px(radii::SM))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(rgb(hover_bg)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let mode = TimeClockMode::from_bool(this.use_24h_time);
+                                    if light {
+                                        this.cfg.light_hour =
+                                            Meridiem::flip_hour_24(this.cfg.light_hour);
+                                        let hh =
+                                            format_hour_for_input(this.cfg.light_hour, mode);
+                                        this.inputs
+                                            .light_hour
+                                            .update(cx, |s, cx| s.set_value(hh, window, cx));
+                                    } else {
+                                        this.cfg.dark_hour =
+                                            Meridiem::flip_hour_24(this.cfg.dark_hour);
+                                        let hh =
+                                            format_hour_for_input(this.cfg.dark_hour, mode);
+                                        this.inputs
+                                            .dark_hour
+                                            .update(cx, |s, cx| s.set_value(hh, window, cx));
+                                    }
+                                    this.persist_and_sync();
+                                    cx.notify();
+                                }))
+                                .child(mer.label()),
                         )
                     }),
             )
@@ -149,7 +181,10 @@ impl OcasumApp {
                                 &mut this.cfg.light_minute,
                                 15,
                             );
-                            let hh = format!("{:02}", this.cfg.light_hour);
+                            let hh = format_hour_for_input(
+                                this.cfg.light_hour,
+                                TimeClockMode::from_bool(this.use_24h_time),
+                            );
                             let mm = format!("{:02}", this.cfg.light_minute);
                             this.inputs
                                 .light_hour
@@ -163,7 +198,10 @@ impl OcasumApp {
                                 &mut this.cfg.dark_minute,
                                 15,
                             );
-                            let hh = format!("{:02}", this.cfg.dark_hour);
+                            let hh = format_hour_for_input(
+                                this.cfg.dark_hour,
+                                TimeClockMode::from_bool(this.use_24h_time),
+                            );
                             let mm = format!("{:02}", this.cfg.dark_minute);
                             this.inputs
                                 .dark_hour
@@ -196,12 +234,9 @@ impl OcasumApp {
         } else {
             self.tr("sched.postpone.inactive")
         };
-        let force_opts: Vec<(String, bool, Option<PathBuf>)> = ForceMode::ALL
-            .iter()
-            .map(|f| (self.tr(f.i18n_key()), *f == self.cfg.force_mode, None))
-            .collect();
         let show_coords = self.cfg.schedule_mode == ScheduleMode::Coordinates;
         let show_als = self.cfg.schedule_mode == ScheduleMode::AmbientSensor;
+        let als_supported = self.daemon_status.als_supported;
 
         div()
             .flex()
@@ -221,25 +256,6 @@ impl OcasumApp {
                         this.persist_and_sync();
                         cx.notify();
                     })),
-            ))
-            .child(self.setting_card(
-                pal,
-                IconName::SlidersHorizontal,
-                self.tr("sched.force.title"),
-                self.tr("sched.force.desc"),
-                Self::dropdown_select(
-                    "dd-force-mode",
-                    self.tr(self.cfg.force_mode.i18n_key()),
-                    force_opts,
-                    160.0,
-                    pal,
-                    cx,
-                    |this, idx, _| {
-                        this.cfg.force_mode = ForceMode::ALL[idx];
-                        this.cfg.manual_override_until_epoch = 0;
-                        this.persist_and_sync();
-                    },
-                ),
             ))
             .child(
                 div()
@@ -261,53 +277,72 @@ impl OcasumApp {
                     )
                     .children(ScheduleMode::ALL.into_iter().enumerate().map(|(i, m)| {
                         let active = self.cfg.schedule_mode == m;
+                        let disabled = m == ScheduleMode::AmbientSensor && !als_supported;
                         div()
                             .id(("sched-mode", i))
                             .flex()
                             .items_center()
+                            .justify_between()
                             .gap(px(spacing::LG))
                             .px(px(spacing::LG))
                             .py(px(7.0))
                             .rounded_md()
-                            .cursor_pointer()
+                            .when(disabled, |d| d.opacity(layout::DIMMED_OPACITY))
+                            .when(!disabled, |d| d.cursor_pointer())
                             .bg(rgb(if active {
                                 pal.surface_alt
                             } else {
                                 pal.card_bg
                             }))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.cfg.schedule_mode = m;
-                                this.persist_and_sync();
-                                cx.notify();
-                            }))
+                            .when(!disabled, |d| {
+                                d.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cfg.schedule_mode = m;
+                                    this.persist_and_sync();
+                                    cx.notify();
+                                }))
+                            })
                             .child(
                                 div()
-                                    .size(px(sizes::RADIO_OUTER))
-                                    .rounded_full()
-                                    .border_2()
-                                    .border_color(rgb(if active {
-                                        pal.accent
-                                    } else {
-                                        pal.border
-                                    }))
                                     .flex()
                                     .items_center()
-                                    .justify_center()
-                                    .when(active, |d| {
-                                        d.child(
-                                            div()
-                                                .size(px(sizes::RADIO_INNER))
-                                                .rounded_full()
-                                                .bg(rgb(pal.accent)),
-                                        )
-                                    }),
+                                    .gap(px(spacing::LG))
+                                    .child(
+                                        div()
+                                            .size(px(sizes::RADIO_OUTER))
+                                            .rounded_full()
+                                            .border_2()
+                                            .border_color(rgb(if active {
+                                                pal.accent
+                                            } else {
+                                                pal.border
+                                            }))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(active, |d| {
+                                                d.child(
+                                                    div()
+                                                        .size(px(sizes::RADIO_INNER))
+                                                        .rounded_full()
+                                                        .bg(rgb(pal.accent)),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(rgb(pal.text))
+                                            .child(self.tr(m.i18n_key())),
+                                    ),
                             )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(pal.text))
-                                    .child(self.tr(m.i18n_key())),
-                            )
+                            .when(disabled, |d| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(pal.muted))
+                                        .child(self.tr("sched.als.unavailable")),
+                                )
+                            })
                     }))
                     .child(
                         div()

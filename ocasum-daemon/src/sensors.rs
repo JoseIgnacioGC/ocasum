@@ -103,6 +103,11 @@ pub fn cached_geo_coords() -> Option<(f64, f64)> {
     *guard
 }
 
+pub fn has_ambient_light_sensor() -> bool {
+    let _com = ComApartmentGuard::enter();
+    LightSensor::GetDefault().is_ok()
+}
+
 pub fn read_als_lux() -> Option<f32> {
     #[cfg(feature = "dev-control")]
     if let Some(lux) = conditions::simulated_als_lux() {

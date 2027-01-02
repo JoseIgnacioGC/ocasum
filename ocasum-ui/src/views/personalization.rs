@@ -571,7 +571,7 @@ impl OcasumApp {
         };
         let fill_w = match step {
             0 => 0.0,
-            1 => 43.0,
+            1 => 42.0,
             _ => 62.0,
         };
         let thumb_bg = match step {
@@ -610,12 +610,17 @@ impl OcasumApp {
             .child(
                 div()
                     .absolute()
-                    .top(px(2.0))
-                    .left(px(thumb_x))
-                    .size(px(18.0))
-                    .rounded_full()
-                    .bg(rgb(thumb_bg))
-                    .shadow_sm(),
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .ml(px(thumb_x))
+                            .size(px(18.0))
+                            .rounded_full()
+                            .bg(rgb(thumb_bg))
+                            .shadow_sm(),
+                    ),
             )
             .child(
                 div()

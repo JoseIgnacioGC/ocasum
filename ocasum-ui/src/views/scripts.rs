@@ -1,7 +1,8 @@
 use crate::app::{EditField, OcasumApp};
 use crate::ipc;
+use crate::numeric_input::DurationUnit;
 use crate::palettes::UiPalette;
-use crate::tokens::{sizes, spacing};
+use crate::tokens::{radii, sizes, spacing};
 use gpui::{Context, SharedString, div, prelude::*, px, rgb};
 use gpui_component::Icon;
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -315,14 +316,36 @@ impl OcasumApp {
                                         .child(
                                             Button::new(("script-to-m", i))
                                                 .xsmall()
-                                                .label("-5s")
+                                                .label({
+                                                    let u = self
+                                                        .script_timeout_units
+                                                        .get(&i)
+                                                        .copied()
+                                                        .unwrap_or(DurationUnit::Seconds);
+                                                    format!(
+                                                        "-{}{}",
+                                                        u.step_amount(),
+                                                        self.tr(u.suffix_key())
+                                                    )
+                                                })
                                                 .on_click(cx.listener(move |this, _, window, cx| {
+                                                    let u = this
+                                                        .script_timeout_units
+                                                        .get(&i)
+                                                        .copied()
+                                                        .unwrap_or(DurationUnit::Seconds);
+                                                    let step_secs = match u {
+                                                        DurationUnit::Seconds => 5u32,
+                                                        DurationUnit::Minutes => 60u32,
+                                                    };
                                                     if let Some(item) = this.cfg.scripts.get_mut(i) {
                                                         item.timeout_secs = item
                                                             .timeout_secs
-                                                            .saturating_sub(5)
+                                                            .saturating_sub(step_secs)
                                                             .max(1);
-                                                        let v = item.timeout_secs.to_string();
+                                                        let v = u
+                                                            .display_value(item.timeout_secs)
+                                                            .to_string();
                                                         if let Some(ent) =
                                                             this.inputs.script_timeouts.get(i)
                                                         {
@@ -335,27 +358,104 @@ impl OcasumApp {
                                                     }
                                                 })),
                                         )
-                                        .child(self.clickable_numeric(
-                                            ("edit-script-to", i),
-                                            EditField::ScriptTimeout(i),
-                                            format!(
-                                                "{}{}",
-                                                timeout_secs,
-                                                self.tr("common.seconds_short")
-                                            ),
-                                            &input_ent,
-                                            sizes::INPUT_NUM_W,
-                                            cx,
-                                        ))
+                                        .child({
+                                            let u = self
+                                                .script_timeout_units
+                                                .get(&i)
+                                                .copied()
+                                                .unwrap_or(DurationUnit::Seconds);
+                                            let suffix = self.tr(u.suffix_key());
+                                            let disp = u.display_value(timeout_secs).to_string();
+                                            let hover_bg = pal.surface_alt;
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(2.0))
+                                                .child(self.clickable_numeric(
+                                                    ("edit-script-to", i),
+                                                    EditField::ScriptTimeout(i),
+                                                    disp,
+                                                    &input_ent,
+                                                    sizes::INPUT_NUM_W,
+                                                    cx,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .id(("script-to-unit", i))
+                                                        .px(px(3.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(radii::SM))
+                                                        .text_xs()
+                                                        .text_color(rgb(pal.muted))
+                                                        .cursor_pointer()
+                                                        .hover(move |s| s.bg(rgb(hover_bg)))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                let cur = this
+                                                                    .script_timeout_units
+                                                                    .get(&i)
+                                                                    .copied()
+                                                                    .unwrap_or(
+                                                                        DurationUnit::Seconds,
+                                                                    );
+                                                                let next = cur.toggle();
+                                                                this.script_timeout_units
+                                                                    .insert(i, next);
+                                                                if let Some(item) =
+                                                                    this.cfg.scripts.get(i)
+                                                                    && let Some(ent) = this
+                                                                        .inputs
+                                                                        .script_timeouts
+                                                                        .get(i)
+                                                                {
+                                                                    let v = next
+                                                                        .display_value(
+                                                                            item.timeout_secs,
+                                                                        )
+                                                                        .to_string();
+                                                                    ent.update(cx, |st, cx| {
+                                                                        st.set_value(v, window, cx)
+                                                                    });
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(suffix),
+                                                )
+                                        })
                                         .child(
                                             Button::new(("script-to-p", i))
                                                 .xsmall()
-                                                .label("+5s")
+                                                .label({
+                                                    let u = self
+                                                        .script_timeout_units
+                                                        .get(&i)
+                                                        .copied()
+                                                        .unwrap_or(DurationUnit::Seconds);
+                                                    format!(
+                                                        "+{}{}",
+                                                        u.step_amount(),
+                                                        self.tr(u.suffix_key())
+                                                    )
+                                                })
                                                 .on_click(cx.listener(move |this, _, window, cx| {
+                                                    let u = this
+                                                        .script_timeout_units
+                                                        .get(&i)
+                                                        .copied()
+                                                        .unwrap_or(DurationUnit::Seconds);
+                                                    let step_secs = match u {
+                                                        DurationUnit::Seconds => 5u32,
+                                                        DurationUnit::Minutes => 60u32,
+                                                    };
                                                     if let Some(item) = this.cfg.scripts.get_mut(i) {
-                                                        item.timeout_secs =
-                                                            (item.timeout_secs + 5).min(600);
-                                                        let v = item.timeout_secs.to_string();
+                                                        item.timeout_secs = (item
+                                                            .timeout_secs
+                                                            .saturating_add(step_secs))
+                                                        .min(600);
+                                                        let v = u
+                                                            .display_value(item.timeout_secs)
+                                                            .to_string();
                                                         if let Some(ent) =
                                                             this.inputs.script_timeouts.get(i)
                                                         {

@@ -275,6 +275,15 @@ pub fn idle_minutes() -> u32 {
     now.wrapping_sub(lii.dwTime) / 60_000
 }
 
+pub fn has_battery() -> bool {
+    let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+    // SAFETY: status is a valid stack buffer of type SYSTEM_POWER_STATUS.
+    if unsafe { GetSystemPowerStatus(&mut status) } == 0 {
+        return false;
+    }
+    status.BatteryFlag != 255 && (status.BatteryFlag & 128) == 0
+}
+
 pub fn is_on_ac_power() -> bool {
     #[cfg(feature = "dev-control")]
     if let Some(v) = simulated_on_ac() {

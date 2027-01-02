@@ -233,6 +233,8 @@ pub fn refresh_hardware_status() -> (bool, Option<u8>, Option<bool>, Option<u16>
     let internal = get_internal_brightness();
     let cur_b = internal.or_else(get_ddcci_brightness);
     let supported = cur_b.is_some();
+    let als_supported = crate::sensors::has_ambient_light_sensor();
+    let has_battery = crate::conditions::has_battery();
     let nl_state = nightlight().read_state().ok().map(|s| s.is_active());
     let nl_k = nightlight()
         .read_settings()
@@ -241,6 +243,8 @@ pub fn refresh_hardware_status() -> (bool, Option<u8>, Option<bool>, Option<u16>
         .map(|k| k.clamp(1200, 6500) as u16);
     let _ = update_daemon_status(env!("OCASUM_VERSION"), |st| {
         st.brightness_supported = supported;
+        st.als_supported = als_supported;
+        st.has_battery = has_battery;
         st.current_brightness = cur_b;
         st.current_night_light_on = nl_state;
         st.current_night_light_kelvin = nl_k;

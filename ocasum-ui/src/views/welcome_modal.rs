@@ -4,7 +4,6 @@ use crate::tokens::spacing;
 use gpui::{Context, ObjectFit, div, img, prelude::*, px, rgb};
 use gpui_component::Icon;
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::checkbox::Checkbox;
 use gpui_component::{Disableable as _, Sizable as _};
 use gpui_kit_assets::IconName;
 use ocasum_core::config::{truncate_path_left, truncate_text_end};
@@ -189,84 +188,100 @@ impl OcasumApp {
                                     .flex()
                                     .flex_wrap()
                                     .gap(px(spacing::MD))
-                                    .child(
-                                        Checkbox::new((id_pfx, 1usize))
-                                            .label(self.tr("welcome.cat.schedule"))
-                                            .checked(self.adm.selection.schedule_and_location)
-                                            .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                                this.adm.selection.schedule_and_location = *v;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Checkbox::new((id_pfx, 2usize))
-                                            .label(self.tr("welcome.cat.areas"))
-                                            .checked(self.adm.selection.system_areas)
-                                            .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                                this.adm.selection.system_areas = *v;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Checkbox::new((id_pfx, 3usize))
-                                            .label(self.tr("welcome.cat.wallpapers"))
-                                            .checked(self.adm.selection.wallpapers_and_cursors)
-                                            .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                                this.adm.selection.wallpapers_and_cursors = *v;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Checkbox::new((id_pfx, 4usize))
-                                            .label(self.tr("welcome.cat.accent"))
-                                            .checked(self.adm.selection.accent_colors)
-                                            .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                                this.adm.selection.accent_colors = *v;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Checkbox::new((id_pfx, 5usize))
-                                            .label(self.tr("welcome.cat.conditions"))
-                                            .checked(self.adm.selection.conditions)
-                                            .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                                this.adm.selection.conditions = *v;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Checkbox::new((id_pfx, 6usize))
-                                            .label(self.tr("welcome.cat.hotkeys"))
-                                            .checked(self.adm.selection.hotkeys)
-                                            .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                                this.adm.selection.hotkeys = *v;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Checkbox::new((id_pfx, 7usize))
-                                            .label(self.tr("welcome.cat.scripts"))
-                                            .checked(self.adm.selection.scripts)
-                                            .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                                this.adm.selection.scripts = *v;
-                                                cx.notify();
-                                            })),
-                                    ),
+                                    .child(Self::neutral_checkbox(
+                                        (id_pfx, 1usize),
+                                        self.adm.selection.schedule_and_location,
+                                        false,
+                                        Some(self.tr("welcome.cat.schedule")),
+                                        pal,
+                                        cx,
+                                        |this, v, _, _| {
+                                            this.adm.selection.schedule_and_location = v;
+                                        },
+                                    ))
+                                    .child(Self::neutral_checkbox(
+                                        (id_pfx, 2usize),
+                                        self.adm.selection.system_areas,
+                                        false,
+                                        Some(self.tr("welcome.cat.areas")),
+                                        pal,
+                                        cx,
+                                        |this, v, _, _| {
+                                            this.adm.selection.system_areas = v;
+                                        },
+                                    ))
+                                    .child(Self::neutral_checkbox(
+                                        (id_pfx, 3usize),
+                                        self.adm.selection.wallpapers_and_cursors,
+                                        false,
+                                        Some(self.tr("welcome.cat.wallpapers")),
+                                        pal,
+                                        cx,
+                                        |this, v, _, _| {
+                                            this.adm.selection.wallpapers_and_cursors = v;
+                                        },
+                                    ))
+                                    .child(Self::neutral_checkbox(
+                                        (id_pfx, 4usize),
+                                        self.adm.selection.accent_colors,
+                                        false,
+                                        Some(self.tr("welcome.cat.accent")),
+                                        pal,
+                                        cx,
+                                        |this, v, _, _| {
+                                            this.adm.selection.accent_colors = v;
+                                        },
+                                    ))
+                                    .child(Self::neutral_checkbox(
+                                        (id_pfx, 5usize),
+                                        self.adm.selection.conditions,
+                                        false,
+                                        Some(self.tr("welcome.cat.conditions")),
+                                        pal,
+                                        cx,
+                                        |this, v, _, _| {
+                                            this.adm.selection.conditions = v;
+                                        },
+                                    ))
+                                    .child(Self::neutral_checkbox(
+                                        (id_pfx, 6usize),
+                                        self.adm.selection.hotkeys,
+                                        false,
+                                        Some(self.tr("welcome.cat.hotkeys")),
+                                        pal,
+                                        cx,
+                                        |this, v, _, _| {
+                                            this.adm.selection.hotkeys = v;
+                                        },
+                                    ))
+                                    .child(Self::neutral_checkbox(
+                                        (id_pfx, 7usize),
+                                        self.adm.selection.scripts,
+                                        false,
+                                        Some(self.tr("welcome.cat.scripts")),
+                                        pal,
+                                        cx,
+                                        |this, v, _, _| {
+                                            this.adm.selection.scripts = v;
+                                        },
+                                    )),
                             )
                             .child(
                                 div()
                                     .pt(px(spacing::XS))
                                     .border_t_1()
                                     .border_color(rgb(pal.border))
-                                    .child(
-                                        Checkbox::new((id_pfx, 8usize))
-                                            .label(self.tr("welcome.cat.disable_adm"))
-                                            .checked(self.adm.selection.disable_adm_autostart)
-                                            .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                                this.adm.selection.disable_adm_autostart = *v;
-                                                cx.notify();
-                                            })),
-                                    ),
+                                    .child(Self::neutral_checkbox(
+                                        (id_pfx, 8usize),
+                                        self.adm.selection.disable_adm_autostart,
+                                        false,
+                                        Some(self.tr("welcome.cat.disable_adm")),
+                                        pal,
+                                        cx,
+                                        |this, v, _, _| {
+                                            this.adm.selection.disable_adm_autostart = v;
+                                        },
+                                    )),
                             ),
                     )
                     .when_some(self.adm.notice.clone(), |d, notice| {

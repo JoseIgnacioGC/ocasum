@@ -569,6 +569,10 @@ pub struct DaemonStatus {
     #[serde(default)]
     pub brightness_supported: bool,
     #[serde(default)]
+    pub als_supported: bool,
+    #[serde(default)]
+    pub has_battery: bool,
+    #[serde(default)]
     pub current_brightness: Option<u8>,
     #[serde(default)]
     pub current_night_light_on: Option<bool>,
@@ -589,6 +593,8 @@ impl Default for DaemonStatus {
             notify_deferred_target: String::new(),
             notify_due_epoch: 0,
             brightness_supported: false,
+            als_supported: false,
+            has_battery: false,
             current_brightness: None,
             current_night_light_on: None,
             current_night_light_kelvin: None,

@@ -17,6 +17,7 @@ mod hot_bridge;
 mod hot_views;
 mod hotkey_recorder;
 mod ipc;
+mod numeric_input;
 mod palettes;
 mod single_instance;
 mod tokens;

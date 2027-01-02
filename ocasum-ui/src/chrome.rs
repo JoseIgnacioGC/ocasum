@@ -688,6 +688,57 @@ impl OcasumApp {
         *minutes = (next % 60) as u32;
     }
 
+    pub(crate) fn neutral_checkbox(
+        id: impl Into<ElementId>,
+        checked: bool,
+        disabled: bool,
+        label: Option<String>,
+        pal: &UiPalette,
+        cx: &mut Context<Self>,
+        on_toggle: impl Fn(&mut Self, bool, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        let box_bg = if checked { pal.text } else { pal.card_bg };
+        let box_border = if checked { pal.text } else { pal.muted };
+        let check_fg = pal.card_bg;
+        let text_c = pal.text;
+
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .gap(px(spacing::MD))
+            .when(disabled, |d| d.opacity(layout::DIMMED_OPACITY))
+            .when(!disabled, |d| d.cursor_pointer())
+            .when(!disabled, |d| {
+                d.on_click(cx.listener(move |this, _, window, cx| {
+                    on_toggle(this, !checked, window, cx);
+                    cx.notify();
+                }))
+            })
+            .child(
+                div()
+                    .size(px(16.0))
+                    .rounded(px(radii::SM))
+                    .bg(rgb(box_bg))
+                    .border_1()
+                    .border_color(rgb(box_border))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(checked, |d| {
+                        d.child(
+                            Icon::new(IconName::Check)
+                                .size(px(11.0))
+                                .text_color(rgb(check_fg)),
+                        )
+                    }),
+            )
+            .when_some(label, |d, txt| {
+                d.child(div().text_sm().text_color(rgb(text_c)).child(txt))
+            })
+    }
+
     pub(crate) fn clickable_numeric(
         &self,
         id: impl Into<ElementId>,

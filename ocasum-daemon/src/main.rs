@@ -173,10 +173,34 @@ fn refresh_detected_monitors() {
     }
 }
 
+const OCASUM_APP_ID: &str = "JoseIgnacioGC.Ocasum";
+
+fn ensure_toast_app_id_registered() {
+    let subkey = format!(r"Software\Classes\AppUserModelId\{OCASUM_APP_ID}");
+    if let Err(e) = ocasum_core::win32::set_reg_sz(&subkey, Some("DisplayName"), "Ocasum") {
+        tracing::warn!(error = %e, "failed to register toast display name");
+    }
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let candidates = [
+            dir.join("ocasum.ico"),
+            dir.join("assets").join("ocasum.ico"),
+        ];
+        if let Some(ico) = candidates.into_iter().find(|p| p.exists()) {
+            let uri = ico.to_string_lossy();
+            if let Err(e) = ocasum_core::win32::set_reg_sz(&subkey, Some("IconUri"), &uri) {
+                tracing::warn!(error = %e, "failed to register toast icon uri");
+            }
+        }
+    }
+}
+
 fn show_pre_switch_toast(grace_min: u32) {
     let body = format!("Switching theme in {grace_min} min");
     thread::spawn(move || {
-        if let Err(e) = Toast::new(Toast::POWERSHELL_APP_ID)
+        ensure_toast_app_id_registered();
+        if let Err(e) = Toast::new(OCASUM_APP_ID)
             .title("Ocasum")
             .text1(&body)
             .duration(ToastDuration::Short)
@@ -1358,6 +1382,7 @@ fn run_daemon(cli: DaemonCli, started_at: Instant) -> Result<()> {
             cfg.gpu_sample_secs,
         );
     }
+    ensure_toast_app_id_registered();
     refresh_detected_monitors();
     display::refresh_hardware_status();
     sensors::refresh_geolocation_if_needed(&cfg);

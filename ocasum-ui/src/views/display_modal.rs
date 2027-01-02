@@ -1,4 +1,5 @@
 use crate::app::{EditField, OcasumApp};
+use crate::numeric_input::{Meridiem, TimeClockMode, format_hour_for_input};
 use crate::palettes::UiPalette;
 use crate::tokens::{layout, radii, sizes, spacing};
 use gpui::{
@@ -11,6 +12,7 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::Input;
 use gpui_component::slider::Slider;
 use gpui_component::switch::Switch;
+use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
 use ocasum_core::config::{
     DisplayStep, ThemeMode, WallpaperMode, default_display_steps, hex_to_u32,
@@ -526,22 +528,13 @@ impl OcasumApp {
         } else {
             layout::DIMMED_OPACITY
         };
-        let hour_display = if self.use_24h_time {
-            format!("{:02}", step.hour % 24)
-        } else {
-            let h12 = match step.hour % 12 {
-                0 => 12,
-                v => v,
-            };
-            format!("{h12:02}")
-        };
+        let mode = TimeClockMode::from_bool(self.use_24h_time);
+        let hour_display = format_hour_for_input(step.hour, mode);
         let min_display = format!("{:02}", step.minute.min(59));
         let suffix = if self.use_24h_time {
             None
-        } else if step.hour < 12 {
-            Some("AM")
         } else {
-            Some("PM")
+            Some(Meridiem::from_24h(step.hour).1.label())
         };
 
         div()
@@ -580,7 +573,10 @@ impl OcasumApp {
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         if let Some(s) = this.cfg.display_steps.get_mut(orig_idx) {
                                             step_time_wrap(s, -15);
-                                            let hh = format!("{:02}", s.hour);
+                                            let hh = format_hour_for_input(
+                                                s.hour,
+                                                TimeClockMode::from_bool(this.use_24h_time),
+                                            );
                                             let mm = format!("{:02}", s.minute);
                                             this.inputs
                                                 .pin_hour
@@ -609,11 +605,33 @@ impl OcasumApp {
                                 cx,
                             ))
                             .when_some(suffix, |d, sfx| {
+                                let hover_bg = pal.card_bg;
                                 d.child(
                                     div()
-                                        .pl(px(2.0))
+                                        .id("pin-ampm-toggle")
+                                        .px(px(3.0))
+                                        .py(px(1.0))
+                                        .rounded(px(radii::SM))
                                         .text_xs()
                                         .text_color(rgb(pal.muted))
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(rgb(hover_bg)))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if let Some(s) =
+                                                this.cfg.display_steps.get_mut(orig_idx)
+                                            {
+                                                s.hour = Meridiem::flip_hour_24(s.hour);
+                                                let hh = format_hour_for_input(
+                                                    s.hour,
+                                                    TimeClockMode::from_bool(this.use_24h_time),
+                                                );
+                                                this.inputs.pin_hour.update(cx, |st, cx| {
+                                                    st.set_value(hh, window, cx)
+                                                });
+                                                this.persist_and_sync();
+                                                cx.notify();
+                                            }
+                                        }))
                                         .child(sfx),
                                 )
                             })
@@ -626,7 +644,10 @@ impl OcasumApp {
                                             if let Some(s) = this.cfg.display_steps.get_mut(orig_idx)
                                             {
                                                 step_time_wrap(s, 15);
-                                                let hh = format!("{:02}", s.hour);
+                                                let hh = format_hour_for_input(
+                                                    s.hour,
+                                                    TimeClockMode::from_bool(this.use_24h_time),
+                                                );
                                                 let mm = format!("{:02}", s.minute);
                                                 this.inputs.pin_hour.update(cx, |st, cx| {
                                                     st.set_value(hh, window, cx)
@@ -805,9 +826,33 @@ impl OcasumApp {
                                     .gap(px(spacing::XXS))
                                     .child(
                                         div()
-                                            .text_sm()
-                                            .text_color(rgb(pal.text))
-                                            .child(self.tr("pers.display.smooth_title")),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(spacing::XS))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(rgb(pal.text))
+                                                    .child(self.tr("pers.display.smooth_title")),
+                                            )
+                                            .child({
+                                                let warn_text =
+                                                    self.tr("pers.display.smooth_warning");
+                                                div()
+                                                    .id("display-smooth-warn-icon")
+                                                    .flex()
+                                                    .items_center()
+                                                    .cursor_pointer()
+                                                    .tooltip(move |window, cx| {
+                                                        Tooltip::new(warn_text.clone())
+                                                            .build(window, cx)
+                                                    })
+                                                    .child(
+                                                        Icon::new(IconName::TriangleAlert)
+                                                            .size(px(sizes::ICON_SM))
+                                                            .text_color(rgb(pal.warn)),
+                                                    )
+                                            }),
                                     )
                                     .child(
                                         div()
@@ -824,29 +869,6 @@ impl OcasumApp {
                                         this.persist_and_sync();
                                         cx.notify();
                                     })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(spacing::MD))
-                            .p(px(spacing::MD))
-                            .rounded_md()
-                            .bg(rgba(0xF59E_0B18))
-                            .border_1()
-                            .border_color(rgb(pal.warn))
-                            .child(
-                                Icon::new(IconName::TriangleAlert)
-                                    .size(px(sizes::ICON_BASE))
-                                    .text_color(rgb(pal.warn))
-                                    .flex_shrink_0(),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(pal.text))
-                                    .child(self.tr("pers.display.smooth_warning")),
                             ),
                     ),
             )

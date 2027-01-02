@@ -522,6 +522,8 @@ pub struct OcasumApp {
     pub(crate) dragging_pin_idx: Option<usize>,
     pub(crate) timeline_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(crate) use_24h_time: bool,
+    pub(crate) ac_delay_unit: crate::numeric_input::DurationUnit,
+    pub(crate) script_timeout_units: HashMap<usize, crate::numeric_input::DurationUnit>,
     pub(crate) last_config_mtime: Option<SystemTime>,
     pub(crate) pending_input_sync: bool,
     pub(crate) update_status: UpdateStatus,
@@ -609,6 +611,58 @@ fn make_float_input(
     })
 }
 
+fn bind_hour_field(
+    entity: &Entity<InputState>,
+    window: &mut Window,
+    cx: &mut Context<OcasumApp>,
+    getter: fn(&Config) -> u8,
+    setter: fn(&mut Config, u8),
+) -> Subscription {
+    cx.subscribe_in(entity, window, move |this, state, event, window, cx| {
+        let mode = crate::numeric_input::TimeClockMode::from_bool(this.use_24h_time);
+        let cur = getter(&this.cfg);
+        match event {
+            InputEvent::Change => {
+                let txt = state.read(cx).value();
+                match crate::numeric_input::clamp_hour_live(txt.as_ref(), mode, cur) {
+                    crate::numeric_input::LiveClamp::Incomplete => {}
+                    crate::numeric_input::LiveClamp::Valid(h24) => {
+                        if h24 != cur {
+                            setter(&mut this.cfg, h24);
+                            this.persist_and_sync();
+                            cx.notify();
+                        }
+                    }
+                    crate::numeric_input::LiveClamp::Clamped { value, rewritten } => {
+                        if txt.as_ref() != rewritten {
+                            state.update(cx, |s, cx| s.set_value(rewritten, window, cx));
+                        }
+                        if value != cur {
+                            setter(&mut this.cfg, value);
+                            this.persist_and_sync();
+                        }
+                        cx.notify();
+                    }
+                }
+            }
+            InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                let txt = state.read(cx).value();
+                let (h24, formatted) = crate::numeric_input::commit_hour(txt.as_ref(), mode, cur);
+                if txt.as_ref() != formatted {
+                    state.update(cx, |s, cx| s.set_value(formatted, window, cx));
+                }
+                if h24 != cur {
+                    setter(&mut this.cfg, h24);
+                    this.persist_and_sync();
+                }
+                this.editing_field = None;
+                cx.notify();
+            }
+            InputEvent::Focus => {}
+        }
+    })
+}
+
 fn bind_u32_field(
     entity: &Entity<InputState>,
     bounds: (u32, u32, bool),
@@ -621,13 +675,25 @@ fn bind_u32_field(
     cx.subscribe_in(entity, window, move |this, state, event, window, cx| match event {
         InputEvent::Change => {
             let txt = state.read(cx).value();
-            if let Ok(parsed) = txt.trim().parse::<u32>()
-                && (min..=max).contains(&parsed)
-                && getter(&this.cfg) != parsed
-            {
-                setter(&mut this.cfg, parsed);
-                this.persist_and_sync();
-                cx.notify();
+            match crate::numeric_input::clamp_uint_live(txt.as_ref(), min, max) {
+                crate::numeric_input::LiveClamp::Incomplete => {}
+                crate::numeric_input::LiveClamp::Valid(val) => {
+                    if getter(&this.cfg) != val {
+                        setter(&mut this.cfg, val);
+                        this.persist_and_sync();
+                        cx.notify();
+                    }
+                }
+                crate::numeric_input::LiveClamp::Clamped { value, rewritten } => {
+                    if txt.as_ref() != rewritten {
+                        state.update(cx, |s, cx| s.set_value(rewritten, window, cx));
+                    }
+                    if getter(&this.cfg) != value {
+                        setter(&mut this.cfg, value);
+                        this.persist_and_sync();
+                    }
+                    cx.notify();
+                }
             }
         }
         InputEvent::PressEnter { .. } | InputEvent::Blur => {
@@ -668,13 +734,25 @@ fn bind_i32_field(
     cx.subscribe_in(entity, window, move |this, state, event, window, cx| match event {
         InputEvent::Change => {
             let txt = state.read(cx).value();
-            if let Ok(parsed) = txt.trim().parse::<i32>()
-                && (min..=max).contains(&parsed)
-                && getter(&this.cfg) != parsed
-            {
-                setter(&mut this.cfg, parsed);
-                this.persist_and_sync();
-                cx.notify();
+            match crate::numeric_input::clamp_int_live(txt.as_ref(), min, max) {
+                crate::numeric_input::LiveClamp::Incomplete => {}
+                crate::numeric_input::LiveClamp::Valid(val) => {
+                    if getter(&this.cfg) != val {
+                        setter(&mut this.cfg, val);
+                        this.persist_and_sync();
+                        cx.notify();
+                    }
+                }
+                crate::numeric_input::LiveClamp::Clamped { value, rewritten } => {
+                    if txt.as_ref() != rewritten {
+                        state.update(cx, |s, cx| s.set_value(rewritten, window, cx));
+                    }
+                    if getter(&this.cfg) != value {
+                        setter(&mut this.cfg, value);
+                        this.persist_and_sync();
+                    }
+                    cx.notify();
+                }
             }
         }
         InputEvent::PressEnter { .. } | InputEvent::Blur => {
@@ -711,14 +789,25 @@ fn bind_f64_field(
     cx.subscribe_in(entity, window, move |this, state, event, window, cx| match event {
         InputEvent::Change => {
             let txt = state.read(cx).value();
-            if let Ok(parsed) = txt.trim().parse::<f64>()
-                && parsed.is_finite()
-                && (min..=max).contains(&parsed)
-                && (getter(&this.cfg) - parsed).abs() > 1e-6
-            {
-                setter(&mut this.cfg, parsed);
-                this.persist_and_sync();
-                cx.notify();
+            match crate::numeric_input::clamp_float_live(txt.as_ref(), min, max) {
+                crate::numeric_input::LiveClamp::Incomplete => {}
+                crate::numeric_input::LiveClamp::Valid(val) => {
+                    if (getter(&this.cfg) - val).abs() > 1e-6 {
+                        setter(&mut this.cfg, val);
+                        this.persist_and_sync();
+                        cx.notify();
+                    }
+                }
+                crate::numeric_input::LiveClamp::Clamped { value, rewritten } => {
+                    if txt.as_ref() != rewritten {
+                        state.update(cx, |s, cx| s.set_value(rewritten, window, cx));
+                    }
+                    if (getter(&this.cfg) - value).abs() > 1e-6 {
+                        setter(&mut this.cfg, value);
+                        this.persist_and_sync();
+                    }
+                    cx.notify();
+                }
             }
         }
         InputEvent::PressEnter { .. } | InputEvent::Blur => {
@@ -828,10 +917,20 @@ impl OcasumApp {
         let init_pin_k = init_pin.map(|s| s.kelvin).unwrap_or(3400);
         let init_pin_b = init_pin.map(|s| s.brightness).unwrap_or(50);
 
+        let init_use_24h = system_uses_24h_time();
+        let init_clock = crate::numeric_input::TimeClockMode::from_bool(init_use_24h);
         let inputs = NumericInputs {
-            light_hour: make_uint_input(format!("{:02}", cfg.light_hour), window, cx),
+            light_hour: make_uint_input(
+                crate::numeric_input::format_hour_for_input(cfg.light_hour, init_clock),
+                window,
+                cx,
+            ),
             light_minute: make_uint_input(format!("{:02}", cfg.light_minute), window, cx),
-            dark_hour: make_uint_input(format!("{:02}", cfg.dark_hour), window, cx),
+            dark_hour: make_uint_input(
+                crate::numeric_input::format_hour_for_input(cfg.dark_hour, init_clock),
+                window,
+                cx,
+            ),
             dark_minute: make_uint_input(format!("{:02}", cfg.dark_minute), window, cx),
             postpone_hours: make_uint_input(cfg.postpone_hours.to_string(), window, cx),
             postpone_minutes: make_uint_input(cfg.postpone_minutes.to_string(), window, cx),
@@ -850,7 +949,11 @@ impl OcasumApp {
             sunset_offset_min: make_int_input(cfg.sunset_offset_min.to_string(), window, cx),
             latitude: make_float_input(format!("{:.2}", cfg.latitude), window, cx),
             longitude: make_float_input(format!("{:.2}", cfg.longitude), window, cx),
-            pin_hour: make_uint_input(format!("{init_pin_h:02}"), window, cx),
+            pin_hour: make_uint_input(
+                crate::numeric_input::format_hour_for_input(init_pin_h, init_clock),
+                window,
+                cx,
+            ),
             pin_minute: make_uint_input(format!("{init_pin_m:02}"), window, cx),
             script_timeouts: Vec::new(),
         };
@@ -966,13 +1069,12 @@ impl OcasumApp {
         ];
 
         let input_subs = vec![
-            bind_u32_field(
+            bind_hour_field(
                 &inputs.light_hour,
-                (0, 23, true),
                 window,
                 cx,
-                |c| c.light_hour as u32,
-                |c, v| c.light_hour = v as u8,
+                |c| c.light_hour,
+                |c, v| c.light_hour = v,
             ),
             bind_u32_field(
                 &inputs.light_minute,
@@ -982,13 +1084,12 @@ impl OcasumApp {
                 |c| c.light_minute as u32,
                 |c, v| c.light_minute = v as u8,
             ),
-            bind_u32_field(
+            bind_hour_field(
                 &inputs.dark_hour,
-                (0, 23, true),
                 window,
                 cx,
-                |c| c.dark_hour as u32,
-                |c, v| c.dark_hour = v as u8,
+                |c| c.dark_hour,
+                |c, v| c.dark_hour = v,
             ),
             bind_u32_field(
                 &inputs.dark_minute,
@@ -1062,14 +1163,59 @@ impl OcasumApp {
                 |c| c.als_lux_threshold,
                 |c, v| c.als_lux_threshold = v,
             ),
-            bind_u32_field(
-                &inputs.ac_resume_delay_secs,
-                (0, 300, false),
-                window,
-                cx,
-                |c| c.ac_resume_delay_secs,
-                |c, v| c.ac_resume_delay_secs = v,
-            ),
+            cx.subscribe_in(&inputs.ac_resume_delay_secs, window, |this, state, event, window, cx| {
+                let u = this.ac_delay_unit;
+                let min_d = u.min_display(0);
+                let max_d = u.max_display(300);
+                match event {
+                    InputEvent::Change => {
+                        let txt = state.read(cx).value();
+                        match crate::numeric_input::clamp_uint_live(txt.as_ref(), min_d, max_d) {
+                            crate::numeric_input::LiveClamp::Incomplete => {}
+                            crate::numeric_input::LiveClamp::Valid(val) => {
+                                let secs = u.to_seconds(val).min(300);
+                                if this.cfg.ac_resume_delay_secs != secs {
+                                    this.cfg.ac_resume_delay_secs = secs;
+                                    this.persist_and_sync();
+                                    cx.notify();
+                                }
+                            }
+                            crate::numeric_input::LiveClamp::Clamped { value, rewritten } => {
+                                if txt.as_ref() != rewritten {
+                                    state.update(cx, |s, cx| s.set_value(rewritten, window, cx));
+                                }
+                                let secs = u.to_seconds(value).min(300);
+                                if this.cfg.ac_resume_delay_secs != secs {
+                                    this.cfg.ac_resume_delay_secs = secs;
+                                    this.persist_and_sync();
+                                }
+                                cx.notify();
+                            }
+                        }
+                    }
+                    InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                        let txt = state.read(cx).value();
+                        let fallback = u.display_value(this.cfg.ac_resume_delay_secs);
+                        let val = txt
+                            .trim()
+                            .parse::<u32>()
+                            .unwrap_or(fallback)
+                            .clamp(min_d, max_d);
+                        let formatted = val.to_string();
+                        if txt.as_ref() != formatted {
+                            state.update(cx, |s, cx| s.set_value(formatted, window, cx));
+                        }
+                        let secs = u.to_seconds(val).min(300);
+                        if this.cfg.ac_resume_delay_secs != secs {
+                            this.cfg.ac_resume_delay_secs = secs;
+                            this.persist_and_sync();
+                        }
+                        this.editing_field = None;
+                        cx.notify();
+                    }
+                    InputEvent::Focus => {}
+                }
+            }),
             bind_i32_field(
                 &inputs.sunrise_offset_min,
                 -120,
@@ -1110,40 +1256,52 @@ impl OcasumApp {
                 let Some(idx) = this.selected_display_step else {
                     return;
                 };
+                let mode = crate::numeric_input::TimeClockMode::from_bool(this.use_24h_time);
+                let cur = this
+                    .cfg
+                    .display_steps
+                    .get(idx)
+                    .map(|s| s.hour)
+                    .unwrap_or(0);
                 match event {
                     InputEvent::Change => {
                         let txt = state.read(cx).value();
-                        if let Ok(parsed) = txt.trim().parse::<u32>()
-                            && parsed <= 23
-                            && let Some(step) = this.cfg.display_steps.get_mut(idx)
-                            && step.hour != parsed as u8
-                        {
-                            step.hour = parsed as u8;
-                            this.persist_and_sync();
-                            cx.notify();
+                        match crate::numeric_input::clamp_hour_live(txt.as_ref(), mode, cur) {
+                            crate::numeric_input::LiveClamp::Incomplete => {}
+                            crate::numeric_input::LiveClamp::Valid(h24) => {
+                                if let Some(step) = this.cfg.display_steps.get_mut(idx)
+                                    && step.hour != h24
+                                {
+                                    step.hour = h24;
+                                    this.persist_and_sync();
+                                    cx.notify();
+                                }
+                            }
+                            crate::numeric_input::LiveClamp::Clamped { value, rewritten } => {
+                                if txt.as_ref() != rewritten {
+                                    state.update(cx, |s, cx| s.set_value(rewritten, window, cx));
+                                }
+                                if let Some(step) = this.cfg.display_steps.get_mut(idx)
+                                    && step.hour != value
+                                {
+                                    step.hour = value;
+                                    this.persist_and_sync();
+                                }
+                                cx.notify();
+                            }
                         }
                     }
                     InputEvent::PressEnter { .. } | InputEvent::Blur => {
                         let txt = state.read(cx).value();
-                        let fallback = this
-                            .cfg
-                            .display_steps
-                            .get(idx)
-                            .map(|s| s.hour)
-                            .unwrap_or(0);
-                        let val = txt
-                            .trim()
-                            .parse::<u32>()
-                            .unwrap_or(fallback as u32)
-                            .min(23) as u8;
-                        let formatted = format!("{val:02}");
+                        let (h24, formatted) =
+                            crate::numeric_input::commit_hour(txt.as_ref(), mode, cur);
                         if txt.as_ref() != formatted {
                             state.update(cx, |s, cx| s.set_value(formatted, window, cx));
                         }
                         if let Some(step) = this.cfg.display_steps.get_mut(idx)
-                            && step.hour != val
+                            && step.hour != h24
                         {
-                            step.hour = val;
+                            step.hour = h24;
                             this.persist_and_sync();
                         }
                         this.editing_field = None;
@@ -1159,14 +1317,29 @@ impl OcasumApp {
                 match event {
                     InputEvent::Change => {
                         let txt = state.read(cx).value();
-                        if let Ok(parsed) = txt.trim().parse::<u32>()
-                            && parsed <= 59
-                            && let Some(step) = this.cfg.display_steps.get_mut(idx)
-                            && step.minute != parsed as u8
-                        {
-                            step.minute = parsed as u8;
-                            this.persist_and_sync();
-                            cx.notify();
+                        match crate::numeric_input::clamp_uint_live(txt.as_ref(), 0, 59) {
+                            crate::numeric_input::LiveClamp::Incomplete => {}
+                            crate::numeric_input::LiveClamp::Valid(val) => {
+                                if let Some(step) = this.cfg.display_steps.get_mut(idx)
+                                    && step.minute != val as u8
+                                {
+                                    step.minute = val as u8;
+                                    this.persist_and_sync();
+                                    cx.notify();
+                                }
+                            }
+                            crate::numeric_input::LiveClamp::Clamped { value, rewritten } => {
+                                if txt.as_ref() != rewritten {
+                                    state.update(cx, |s, cx| s.set_value(rewritten, window, cx));
+                                }
+                                if let Some(step) = this.cfg.display_steps.get_mut(idx)
+                                    && step.minute != value as u8
+                                {
+                                    step.minute = value as u8;
+                                    this.persist_and_sync();
+                                }
+                                cx.notify();
+                            }
                         }
                     }
                     InputEvent::PressEnter { .. } | InputEvent::Blur => {
@@ -1302,7 +1475,9 @@ impl OcasumApp {
             selected_display_step: init_pin_idx,
             dragging_pin_idx: None,
             timeline_bounds: Rc::new(Cell::new(None)),
-            use_24h_time: system_uses_24h_time(),
+            use_24h_time: init_use_24h,
+            ac_delay_unit: crate::numeric_input::DurationUnit::Seconds,
+            script_timeout_units: HashMap::new(),
             last_config_mtime,
             pending_input_sync: false,
             update_status: UpdateStatus::Idle,
@@ -1572,20 +1747,49 @@ impl OcasumApp {
         self.inputs.script_timeouts.clear();
         self._script_subs.clear();
         for idx in 0..self.cfg.scripts.len() {
-            let val = self.cfg.scripts[idx].timeout_secs.clamp(1, 600);
+            let unit = self
+                .script_timeout_units
+                .get(&idx)
+                .copied()
+                .unwrap_or(crate::numeric_input::DurationUnit::Seconds);
+            let val = unit.display_value(self.cfg.scripts[idx].timeout_secs.clamp(1, 600));
             let input = make_uint_input(val.to_string(), window, cx);
             let sub = cx.subscribe_in(&input, window, move |this, state, event, window, cx| {
+                let u = this
+                    .script_timeout_units
+                    .get(&idx)
+                    .copied()
+                    .unwrap_or(crate::numeric_input::DurationUnit::Seconds);
+                let min_d = u.min_display(1);
+                let max_d = u.max_display(600);
                 match event {
                     InputEvent::Change => {
                         let txt = state.read(cx).value();
-                        if let Ok(parsed) = txt.trim().parse::<u32>()
-                            && (1..=600).contains(&parsed)
-                            && let Some(item) = this.cfg.scripts.get_mut(idx)
-                            && item.timeout_secs != parsed
-                        {
-                            item.timeout_secs = parsed;
-                            this.persist_and_sync();
-                            cx.notify();
+                        match crate::numeric_input::clamp_uint_live(txt.as_ref(), min_d, max_d) {
+                            crate::numeric_input::LiveClamp::Incomplete => {}
+                            crate::numeric_input::LiveClamp::Valid(parsed) => {
+                                let secs = u.to_seconds(parsed).clamp(1, 600);
+                                if let Some(item) = this.cfg.scripts.get_mut(idx)
+                                    && item.timeout_secs != secs
+                                {
+                                    item.timeout_secs = secs;
+                                    this.persist_and_sync();
+                                    cx.notify();
+                                }
+                            }
+                            crate::numeric_input::LiveClamp::Clamped { value, rewritten } => {
+                                if txt.as_ref() != rewritten {
+                                    state.update(cx, |s, cx| s.set_value(rewritten, window, cx));
+                                }
+                                let secs = u.to_seconds(value).clamp(1, 600);
+                                if let Some(item) = this.cfg.scripts.get_mut(idx)
+                                    && item.timeout_secs != secs
+                                {
+                                    item.timeout_secs = secs;
+                                    this.persist_and_sync();
+                                }
+                                cx.notify();
+                            }
                         }
                     }
                     InputEvent::PressEnter { .. } | InputEvent::Blur => {
@@ -1594,17 +1798,22 @@ impl OcasumApp {
                             .cfg
                             .scripts
                             .get(idx)
-                            .map(|s| s.timeout_secs)
-                            .unwrap_or(30);
-                        let clamped = txt.trim().parse::<u32>().unwrap_or(fallback).clamp(1, 600);
+                            .map(|s| u.display_value(s.timeout_secs))
+                            .unwrap_or(u.display_value(30).max(min_d));
+                        let clamped = txt
+                            .trim()
+                            .parse::<u32>()
+                            .unwrap_or(fallback)
+                            .clamp(min_d, max_d);
                         let formatted = clamped.to_string();
                         if txt.as_ref() != formatted {
                             state.update(cx, |s, cx| s.set_value(formatted, window, cx));
                         }
+                        let secs = u.to_seconds(clamped).clamp(1, 600);
                         if let Some(item) = this.cfg.scripts.get_mut(idx)
-                            && item.timeout_secs != clamped
+                            && item.timeout_secs != secs
                         {
-                            item.timeout_secs = clamped;
+                            item.timeout_secs = secs;
                             this.persist_and_sync();
                         }
                         this.editing_field = None;
@@ -1629,7 +1838,8 @@ impl OcasumApp {
             .unwrap_or(0);
         self.selected_display_step = Some(idx);
         let step = self.cfg.display_steps[idx].clone();
-        let hh = format!("{:02}", step.hour);
+        let mode = crate::numeric_input::TimeClockMode::from_bool(self.use_24h_time);
+        let hh = crate::numeric_input::format_hour_for_input(step.hour, mode);
         let mm = format!("{:02}", step.minute);
         self.inputs.pin_hour.update(cx, |s, cx| s.set_value(hh, window, cx));
         self.inputs.pin_minute.update(cx, |s, cx| s.set_value(mm, window, cx));
@@ -1646,13 +1856,20 @@ impl OcasumApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mode = crate::numeric_input::TimeClockMode::from_bool(self.use_24h_time);
         let pairs: Vec<(&Entity<InputState>, String)> = vec![
-            (&self.inputs.light_hour, format!("{:02}", self.cfg.light_hour)),
+            (
+                &self.inputs.light_hour,
+                crate::numeric_input::format_hour_for_input(self.cfg.light_hour, mode),
+            ),
             (
                 &self.inputs.light_minute,
                 format!("{:02}", self.cfg.light_minute),
             ),
-            (&self.inputs.dark_hour, format!("{:02}", self.cfg.dark_hour)),
+            (
+                &self.inputs.dark_hour,
+                crate::numeric_input::format_hour_for_input(self.cfg.dark_hour, mode),
+            ),
             (
                 &self.inputs.dark_minute,
                 format!("{:02}", self.cfg.dark_minute),
@@ -1691,7 +1908,9 @@ impl OcasumApp {
             ),
             (
                 &self.inputs.ac_resume_delay_secs,
-                self.cfg.ac_resume_delay_secs.to_string(),
+                self.ac_delay_unit
+                    .display_value(self.cfg.ac_resume_delay_secs)
+                    .to_string(),
             ),
             (
                 &self.inputs.sunrise_offset_min,

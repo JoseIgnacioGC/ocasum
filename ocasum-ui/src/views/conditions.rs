@@ -1,11 +1,11 @@
 use crate::app::{EditField, OcasumApp};
+use crate::numeric_input::DurationUnit;
 use crate::palettes::UiPalette;
-use crate::tokens::{sizes, spacing};
+use crate::tokens::{layout, radii, sizes, spacing};
 use gpui::{Context, div, prelude::*, px, rgb};
 use gpui_component::Icon;
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::checkbox::Checkbox;
-use gpui_component::Sizable as _;
+use gpui_component::{Disableable as _, Sizable as _};
 use gpui_kit_assets::IconName;
 use ocasum_core::config::{PROCESS_PRESETS, truncate_text_end};
 
@@ -26,13 +26,18 @@ impl OcasumApp {
                 IconName::Gamepad2,
                 self.tr("cond.games.title"),
                 self.tr("cond.games.desc"),
-                Checkbox::new("chk-games")
-                    .checked(self.cfg.skip_on_games)
-                    .on_click(cx.listener(|this, v: &bool, _, cx| {
-                        this.cfg.skip_on_games = *v;
+                Self::neutral_checkbox(
+                    "chk-games",
+                    self.cfg.skip_on_games,
+                    false,
+                    None,
+                    pal,
+                    cx,
+                    |this, v, _, _| {
+                        this.cfg.skip_on_games = v;
                         this.persist_and_sync();
-                        cx.notify();
-                    })),
+                    },
+                ),
             ))
             .child(
                 div()
@@ -90,15 +95,18 @@ impl OcasumApp {
                                             ),
                                     ),
                             )
-                            .child(
-                                Checkbox::new("chk-gpu-gaming")
-                                    .checked(self.cfg.gpu_gaming_enabled)
-                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                        this.cfg.gpu_gaming_enabled = *v;
-                                        this.persist_and_sync();
-                                        cx.notify();
-                                    })),
-                            ),
+                            .child(Self::neutral_checkbox(
+                                "chk-gpu-gaming",
+                                self.cfg.gpu_gaming_enabled,
+                                false,
+                                None,
+                                pal,
+                                cx,
+                                |this, v, _, _| {
+                                    this.cfg.gpu_gaming_enabled = v;
+                                    this.persist_and_sync();
+                                },
+                            )),
                     )
                     .when(self.cfg.gpu_gaming_enabled, |d| {
                         d.child(
@@ -237,13 +245,18 @@ impl OcasumApp {
                 IconName::Monitor,
                 self.tr("cond.procs.title"),
                 self.tr("cond.procs.desc"),
-                Checkbox::new("chk-procs")
-                    .checked(self.cfg.skip_on_processes)
-                    .on_click(cx.listener(|this, v: &bool, _, cx| {
-                        this.cfg.skip_on_processes = *v;
+                Self::neutral_checkbox(
+                    "chk-procs",
+                    self.cfg.skip_on_processes,
+                    false,
+                    None,
+                    pal,
+                    cx,
+                    |this, v, _, _| {
+                        this.cfg.skip_on_processes = v;
                         this.persist_and_sync();
-                        cx.notify();
-                    })),
+                    },
+                ),
             ))
             .child(
                 div()
@@ -385,13 +398,18 @@ impl OcasumApp {
                 IconName::Shield,
                 self.tr("cond.rdp.title"),
                 self.tr("cond.rdp.desc"),
-                Checkbox::new("chk-rdp")
-                    .checked(self.cfg.pause_on_rdp)
-                    .on_click(cx.listener(|this, v: &bool, _, cx| {
-                        this.cfg.pause_on_rdp = *v;
+                Self::neutral_checkbox(
+                    "chk-rdp",
+                    self.cfg.pause_on_rdp,
+                    false,
+                    None,
+                    pal,
+                    cx,
+                    |this, v, _, _| {
+                        this.cfg.pause_on_rdp = v;
                         this.persist_and_sync();
-                        cx.notify();
-                    })),
+                    },
+                ),
             ))
             .child(self.setting_card(
                 pal,
@@ -444,15 +462,18 @@ impl OcasumApp {
                                 cx.notify();
                             })),
                     )
-                    .child(
-                        Checkbox::new("chk-idle")
-                            .checked(self.cfg.require_idle)
-                            .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                this.cfg.require_idle = *v;
-                                this.persist_and_sync();
-                                cx.notify();
-                            })),
-                    ),
+                    .child(Self::neutral_checkbox(
+                        "chk-idle",
+                        self.cfg.require_idle,
+                        false,
+                        None,
+                        pal,
+                        cx,
+                        |this, v, _, _| {
+                            this.cfg.require_idle = v;
+                            this.persist_and_sync();
+                        },
+                    )),
             ))
             .child(self.setting_card(
                 pal,
@@ -504,28 +525,36 @@ impl OcasumApp {
                                 cx.notify();
                             })),
                     )
-                    .child(
-                        Checkbox::new("chk-notify")
-                            .checked(self.cfg.notify_before_switch)
-                            .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                this.cfg.notify_before_switch = *v;
-                                this.persist_and_sync();
-                                cx.notify();
-                            })),
-                    ),
+                    .child(Self::neutral_checkbox(
+                        "chk-notify",
+                        self.cfg.notify_before_switch,
+                        false,
+                        None,
+                        pal,
+                        cx,
+                        |this, v, _, _| {
+                            this.cfg.notify_before_switch = v;
+                            this.persist_and_sync();
+                        },
+                    )),
             ))
             .child(self.setting_card(
                 pal,
                 IconName::Zap,
                 self.tr("cond.saver.title"),
                 self.tr("cond.saver.desc"),
-                Checkbox::new("chk-saver")
-                    .checked(self.cfg.dark_on_energy_saver)
-                    .on_click(cx.listener(|this, v: &bool, _, cx| {
-                        this.cfg.dark_on_energy_saver = *v;
+                Self::neutral_checkbox(
+                    "chk-saver",
+                    self.cfg.dark_on_energy_saver,
+                    false,
+                    None,
+                    pal,
+                    cx,
+                    |this, v, _, _| {
+                        this.cfg.dark_on_energy_saver = v;
                         this.persist_and_sync();
-                        cx.notify();
-                    })),
+                    },
+                ),
             ))
             .child(
                 div()
@@ -534,70 +563,139 @@ impl OcasumApp {
                     .text_color(rgb(pal.muted))
                     .child(self.tr("cond.section.battery")),
             )
-            .child(self.setting_card(
-                pal,
-                IconName::Battery,
-                self.tr("cond.battery.title"),
-                self.tr("cond.battery.desc"),
-                Checkbox::new("chk-battery")
-                    .checked(self.cfg.dark_on_battery)
-                    .on_click(cx.listener(|this, v: &bool, _, cx| {
-                        this.cfg.dark_on_battery = *v;
-                        this.persist_and_sync();
-                        cx.notify();
-                    })),
-            ))
-            .child(self.setting_card(
-                pal,
-                IconName::Timer,
-                self.tr("cond.ac_delay.title"),
-                self.tr("cond.ac_delay.desc"),
+            .child({
+                let has_battery = self.daemon_status.has_battery;
+                let desc = if has_battery {
+                    self.tr("cond.battery.desc")
+                } else {
+                    self.tr("cond.battery.unavailable")
+                };
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(spacing::SM))
-                    .child(
-                        Button::new("ac-delay-m")
-                            .xsmall()
-                            .label("-5s")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.cfg.ac_resume_delay_secs =
-                                    this.cfg.ac_resume_delay_secs.saturating_sub(5);
-                                let v = this.cfg.ac_resume_delay_secs.to_string();
-                                this.inputs
-                                    .ac_resume_delay_secs
-                                    .update(cx, |s, cx| s.set_value(v, window, cx));
+                    .w_full()
+                    .when(!has_battery, |d| d.opacity(layout::DIMMED_OPACITY))
+                    .child(self.setting_card(
+                        pal,
+                        IconName::Battery,
+                        self.tr("cond.battery.title"),
+                        desc,
+                        Self::neutral_checkbox(
+                            "chk-battery",
+                            self.cfg.dark_on_battery,
+                            !has_battery,
+                            None,
+                            pal,
+                            cx,
+                            |this, v, _, _| {
+                                this.cfg.dark_on_battery = v;
                                 this.persist_and_sync();
-                                cx.notify();
-                            })),
-                    )
-                    .child(self.clickable_numeric(
-                        "edit-ac-delay",
-                        EditField::AcResumeDelay,
-                        format!(
-                            "{}{}",
-                            self.cfg.ac_resume_delay_secs,
-                            self.tr("common.seconds_short")
+                            },
                         ),
-                        &self.inputs.ac_resume_delay_secs,
-                        sizes::INPUT_NUM_W,
-                        cx,
                     ))
-                    .child(
-                        Button::new("ac-delay-p")
-                            .xsmall()
-                            .label("+5s")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.cfg.ac_resume_delay_secs =
-                                    (this.cfg.ac_resume_delay_secs + 5).min(300);
-                                let v = this.cfg.ac_resume_delay_secs.to_string();
-                                this.inputs
-                                    .ac_resume_delay_secs
-                                    .update(cx, |s, cx| s.set_value(v, window, cx));
-                                this.persist_and_sync();
-                                cx.notify();
-                            })),
-                    ),
-            ))
+            })
+            .child({
+                let has_battery = self.daemon_status.has_battery;
+                let unit = self.ac_delay_unit;
+                let step = unit.step_amount();
+                let suffix = self.tr(unit.suffix_key());
+                let minus_lbl = format!("-{step}{suffix}");
+                let plus_lbl = format!("+{step}{suffix}");
+                let disp_val = unit.display_value(self.cfg.ac_resume_delay_secs);
+                let step_secs = match unit {
+                    DurationUnit::Seconds => 5u32,
+                    DurationUnit::Minutes => 60u32,
+                };
+                let hover_bg = pal.surface_alt;
+                div()
+                    .w_full()
+                    .when(!has_battery, |d| d.opacity(layout::DIMMED_OPACITY))
+                    .child(self.setting_card(
+                        pal,
+                        IconName::Timer,
+                        self.tr("cond.ac_delay.title"),
+                        self.tr("cond.ac_delay.desc"),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(spacing::SM))
+                            .child(
+                                Button::new("ac-delay-m")
+                                    .xsmall()
+                                    .label(minus_lbl)
+                                    .disabled(!has_battery)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.cfg.ac_resume_delay_secs =
+                                            this.cfg.ac_resume_delay_secs.saturating_sub(step_secs);
+                                        let v = this
+                                            .ac_delay_unit
+                                            .display_value(this.cfg.ac_resume_delay_secs)
+                                            .to_string();
+                                        this.inputs
+                                            .ac_resume_delay_secs
+                                            .update(cx, |s, cx| s.set_value(v, window, cx));
+                                        this.persist_and_sync();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .child(self.clickable_numeric(
+                                        "edit-ac-delay",
+                                        EditField::AcResumeDelay,
+                                        disp_val.to_string(),
+                                        &self.inputs.ac_resume_delay_secs,
+                                        sizes::INPUT_NUM_W,
+                                        cx,
+                                    ))
+                                    .child(
+                                        div()
+                                            .id("ac-delay-unit-toggle")
+                                            .px(px(3.0))
+                                            .py(px(1.0))
+                                            .rounded(px(radii::SM))
+                                            .text_xs()
+                                            .text_color(rgb(pal.muted))
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(rgb(hover_bg)))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                let next = this.ac_delay_unit.toggle();
+                                                this.ac_delay_unit = next;
+                                                let v = next
+                                                    .display_value(this.cfg.ac_resume_delay_secs)
+                                                    .to_string();
+                                                this.inputs
+                                                    .ac_resume_delay_secs
+                                                    .update(cx, |s, cx| s.set_value(v, window, cx));
+                                                cx.notify();
+                                            }))
+                                            .child(suffix),
+                                    ),
+                            )
+                            .child(
+                                Button::new("ac-delay-p")
+                                    .xsmall()
+                                    .label(plus_lbl)
+                                    .disabled(!has_battery)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.cfg.ac_resume_delay_secs = (this
+                                            .cfg
+                                            .ac_resume_delay_secs
+                                            .saturating_add(step_secs))
+                                        .min(300);
+                                        let v = this
+                                            .ac_delay_unit
+                                            .display_value(this.cfg.ac_resume_delay_secs)
+                                            .to_string();
+                                        this.inputs
+                                            .ac_resume_delay_secs
+                                            .update(cx, |s, cx| s.set_value(v, window, cx));
+                                        this.persist_and_sync();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ))
+            })
     }
 }
