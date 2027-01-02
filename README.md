@@ -50,7 +50,15 @@ Requires Windows 10 (22H2+) or Windows 11 (x64).
 ## Benchmark
 
 > [!NOTE]
-> Background process benchmarks comparing Ocasum and Auto Dark Mode (idle RAM, idle CPU, and switch latency) are pending.
+> Initial background service measurements for Ocasum `v0.1.6`, taken 10 seconds after startup with the window closed (`MiB = 1024² bytes`). Auto Dark Mode comparisons, 5-minute idle CPU, and switch latency tests are pending.
+
+| Metric | Auto Dark Mode | Ocasum |
+|---|---:|---:|
+| Idle memory usage | - | 19.4 MiB |
+| Dedicated idle memory | - | 8.1 MiB |
+| Peak memory usage | - | 25.4 MiB |
+| Average idle CPU over 5 minutes | - | - |
+| Theme switch latency | - | - |
 
 ### Why it is faster
 
