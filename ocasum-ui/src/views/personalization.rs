@@ -11,7 +11,7 @@ use gpui_component::{Disableable as _, Sizable as _};
 use gpui_kit_assets::IconName;
 use ocasum_core::config::{
     AreaBehavior, WallpaperMode, WallpaperPosition, hex_to_u32, kelvin_to_preview_rgb,
-    kelvin_to_tint_rgba, truncate_path_left, truncate_text_end,
+    relative_night_light_overlay_rgba, truncate_path_left, truncate_text_end,
 };
 use std::path::PathBuf;
 
@@ -330,7 +330,12 @@ impl OcasumApp {
         let solid_u32 = hex_to_u32(&slot.solid_color);
         let is_picture = slot.mode == WallpaperMode::Picture;
         let is_spotlight = slot.mode == WallpaperMode::Spotlight;
-        let tint_rgba = kelvin_to_tint_rgba(kelvin, nl_on);
+        let tint_rgba = relative_night_light_overlay_rgba(
+            nl_on,
+            kelvin,
+            self.daemon_status.current_night_light_on,
+            self.daemon_status.current_night_light_kelvin,
+        );
         let br_dim_alpha = if br_active {
             (((100u8.saturating_sub(brightness)) as f32 / 100.0) * 115.0)
                 .round()

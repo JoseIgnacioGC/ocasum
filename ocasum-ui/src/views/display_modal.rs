@@ -16,7 +16,7 @@ use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
 use ocasum_core::config::{
     DisplayStep, ThemeMode, WallpaperMode, default_display_steps, hex_to_u32,
-    kelvin_to_preview_rgb, kelvin_to_tint_rgba, resolve_display_target,
+    kelvin_to_preview_rgb, relative_night_light_overlay_rgba, resolve_display_target,
 };
 use std::path::PathBuf;
 
@@ -39,7 +39,12 @@ impl OcasumApp {
         let kelvin = step.kelvin.clamp(1200, 6500);
         let nl_on = step.night_light_on;
         let brightness = step.brightness.min(100);
-        let tint_rgba = kelvin_to_tint_rgba(kelvin, nl_on);
+        let tint_rgba = relative_night_light_overlay_rgba(
+            nl_on,
+            kelvin,
+            self.daemon_status.current_night_light_on,
+            self.daemon_status.current_night_light_kelvin,
+        );
         let br_dim_alpha = if br_active {
             (((100u8.saturating_sub(brightness)) as f32 / 100.0) * 115.0)
                 .round()

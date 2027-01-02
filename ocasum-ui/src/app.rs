@@ -548,6 +548,7 @@ pub struct OcasumApp {
     pub(crate) mem_log_enabled: bool,
     pub(crate) mem_interval_secs: u64,
     pub(crate) last_mem_sample: Instant,
+    pub(crate) last_live_slider_sync: Instant,
     pub(crate) control_rx: Option<std::sync::mpsc::Receiver<crate::control_server::UiPendingControl>>,
     pub(crate) control_hub: Option<ocasum_core::control::EventHub>,
     #[cfg(debug_assertions)]
@@ -1023,11 +1024,30 @@ impl OcasumApp {
             cx.subscribe(&display_sliders.temp_light, |this, _, event: &SliderEvent, cx| {
                 match event {
                     SliderEvent::Change(v) => {
-                        this.cfg.light_night_light_kelvin = slider_to_kelvin(v.end());
+                        let k = slider_to_kelvin(v.end());
+                        this.cfg.light_night_light_kelvin = k;
+                        if this.cfg.switch_display
+                            && !this.cfg.display_advanced_enabled
+                            && this.mode == ThemeMode::Light
+                            && this.cfg.light_night_light_on
+                        {
+                            this.daemon_status.current_night_light_on = Some(true);
+                            this.daemon_status.current_night_light_kelvin = Some(k);
+                        }
+                        this.persist_and_sync_throttled();
                         cx.notify();
                     }
                     SliderEvent::Release(v) => {
-                        this.cfg.light_night_light_kelvin = slider_to_kelvin(v.end());
+                        let k = slider_to_kelvin(v.end());
+                        this.cfg.light_night_light_kelvin = k;
+                        if this.cfg.switch_display
+                            && !this.cfg.display_advanced_enabled
+                            && this.mode == ThemeMode::Light
+                            && this.cfg.light_night_light_on
+                        {
+                            this.daemon_status.current_night_light_on = Some(true);
+                            this.daemon_status.current_night_light_kelvin = Some(k);
+                        }
                         this.persist_and_sync();
                         cx.notify();
                     }
@@ -1036,11 +1056,30 @@ impl OcasumApp {
             cx.subscribe(&display_sliders.temp_dark, |this, _, event: &SliderEvent, cx| {
                 match event {
                     SliderEvent::Change(v) => {
-                        this.cfg.dark_night_light_kelvin = slider_to_kelvin(v.end());
+                        let k = slider_to_kelvin(v.end());
+                        this.cfg.dark_night_light_kelvin = k;
+                        if this.cfg.switch_display
+                            && !this.cfg.display_advanced_enabled
+                            && this.mode == ThemeMode::Dark
+                            && this.cfg.dark_night_light_on
+                        {
+                            this.daemon_status.current_night_light_on = Some(true);
+                            this.daemon_status.current_night_light_kelvin = Some(k);
+                        }
+                        this.persist_and_sync_throttled();
                         cx.notify();
                     }
                     SliderEvent::Release(v) => {
-                        this.cfg.dark_night_light_kelvin = slider_to_kelvin(v.end());
+                        let k = slider_to_kelvin(v.end());
+                        this.cfg.dark_night_light_kelvin = k;
+                        if this.cfg.switch_display
+                            && !this.cfg.display_advanced_enabled
+                            && this.mode == ThemeMode::Dark
+                            && this.cfg.dark_night_light_on
+                        {
+                            this.daemon_status.current_night_light_on = Some(true);
+                            this.daemon_status.current_night_light_kelvin = Some(k);
+                        }
                         this.persist_and_sync();
                         cx.notify();
                     }
@@ -1050,6 +1089,7 @@ impl OcasumApp {
                 match event {
                     SliderEvent::Change(v) => {
                         this.cfg.light_brightness = v.end().round().clamp(0.0, 100.0) as u8;
+                        this.persist_and_sync_throttled();
                         cx.notify();
                     }
                     SliderEvent::Release(v) => {
@@ -1063,6 +1103,7 @@ impl OcasumApp {
                 match event {
                     SliderEvent::Change(v) => {
                         this.cfg.dark_brightness = v.end().round().clamp(0.0, 100.0) as u8;
+                        this.persist_and_sync_throttled();
                         cx.notify();
                     }
                     SliderEvent::Release(v) => {
@@ -1079,6 +1120,7 @@ impl OcasumApp {
                     match event {
                         SliderEvent::Change(v) => {
                             step.kelvin = slider_to_kelvin(v.end());
+                            this.persist_and_sync_throttled();
                             cx.notify();
                         }
                         SliderEvent::Release(v) => {
@@ -1096,6 +1138,7 @@ impl OcasumApp {
                     match event {
                         SliderEvent::Change(v) => {
                             step.brightness = v.end().round().clamp(0.0, 100.0) as u8;
+                            this.persist_and_sync_throttled();
                             cx.notify();
                         }
                         SliderEvent::Release(v) => {
@@ -1538,6 +1581,9 @@ impl OcasumApp {
             mem_log_enabled,
             mem_interval_secs,
             last_mem_sample: Instant::now(),
+            last_live_slider_sync: Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now),
             control_rx,
             control_hub,
             #[cfg(debug_assertions)]
@@ -1998,6 +2044,7 @@ impl OcasumApp {
                         SliderEvent::Change(v) => {
                             let t = this.ensure_hdr_target_mut(&p_l, cur_l);
                             t.light_nits = ocasum_core::config::snap_sdr_nits(v.end().round() as u16);
+                            this.persist_and_sync_throttled();
                             cx.notify();
                         }
                         SliderEvent::Release(v) => {
@@ -2015,6 +2062,7 @@ impl OcasumApp {
                         SliderEvent::Change(v) => {
                             let t = this.ensure_hdr_target_mut(&p_d, cur_d);
                             t.dark_nits = ocasum_core::config::snap_sdr_nits(v.end().round() as u16);
+                            this.persist_and_sync_throttled();
                             cx.notify();
                         }
                         SliderEvent::Release(v) => {
@@ -2035,6 +2083,7 @@ impl OcasumApp {
                             SliderEvent::Change(v) => {
                                 let t = Self::ensure_pin_hdr_target_mut(step, &p_p, cur_p);
                                 t.nits = ocasum_core::config::snap_sdr_nits(v.end().round() as u16);
+                                this.persist_and_sync_throttled();
                                 cx.notify();
                             }
                             SliderEvent::Release(v) => {
@@ -2428,6 +2477,13 @@ impl OcasumApp {
             if let Err(e) = telemetry::append_memory_sample(&snap) {
                 tracing::warn!(error = %e, "failed to append ui memory telemetry");
             }
+        }
+    }
+
+    pub(crate) fn persist_and_sync_throttled(&mut self) {
+        if self.last_live_slider_sync.elapsed() >= Duration::from_millis(65) {
+            self.last_live_slider_sync = Instant::now();
+            self.persist_and_sync();
         }
     }
 

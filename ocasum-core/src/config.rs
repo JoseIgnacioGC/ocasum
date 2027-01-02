@@ -485,6 +485,83 @@ pub fn kelvin_to_tint_rgba(kelvin: u16, on: bool) -> u32 {
     (rgb << 8) | alpha
 }
 
+pub fn relative_night_light_overlay_rgba(
+    target_on: bool,
+    target_kelvin: u16,
+    active_on: Option<bool>,
+    active_kelvin: Option<u16>,
+) -> u32 {
+    const MIRED_MIN: f32 = 1_000_000.0 / 6500.0;
+    const MIRED_MAX: f32 = 1_000_000.0 / 1200.0;
+    const MIRED_SPAN: f32 = MIRED_MAX - MIRED_MIN;
+
+    let eff_target_k = if target_on {
+        target_kelvin.clamp(1200, 6500) as f32
+    } else {
+        6500.0
+    };
+    let eff_active_k = if active_on == Some(true) {
+        active_kelvin.unwrap_or(6500).clamp(1200, 6500) as f32
+    } else {
+        6500.0
+    };
+
+    let delta_mired = (1_000_000.0 / eff_target_k) - (1_000_000.0 / eff_active_k);
+    if delta_mired.abs() < 4.0 {
+        return 0x0000_0000;
+    }
+    if delta_mired > 0.0 {
+        let strength = (delta_mired / MIRED_SPAN).clamp(0.0, 1.0);
+        let alpha = (strength * 145.0).round().clamp(0.0, 155.0) as u32;
+        let rgb = kelvin_to_preview_rgb(eff_target_k as u16);
+        (rgb << 8) | alpha
+    } else {
+        let strength = ((-delta_mired) / MIRED_SPAN).clamp(0.0, 1.0);
+        let alpha = (strength * 115.0).round().clamp(0.0, 115.0) as u32;
+        (0x006E_A8FF << 8) | alpha
+    }
+}
+
+#[cfg(test)]
+mod night_light_overlay_tests {
+    use super::*;
+
+    #[test]
+    fn matches_screen_state_without_double_tint() {
+        assert_eq!(
+            relative_night_light_overlay_rgba(false, 6500, Some(false), Some(6500)),
+            0
+        );
+        assert_eq!(
+            relative_night_light_overlay_rgba(true, 4500, Some(true), Some(4500)),
+            0
+        );
+        assert_eq!(
+            relative_night_light_overlay_rgba(true, 4500, Some(true), Some(4520)),
+            0
+        );
+    }
+
+    #[test]
+    fn warm_delta_is_weaker_than_full_tint() {
+        let full = relative_night_light_overlay_rgba(true, 3000, Some(false), Some(6500));
+        let rel = relative_night_light_overlay_rgba(true, 3000, Some(true), Some(4500));
+        assert!(full & 0xFF > 0);
+        assert!(rel & 0xFF > 0);
+        assert!((rel & 0xFF) < (full & 0xFF));
+    }
+
+    #[test]
+    fn cooler_preview_applies_cool_counter_tint() {
+        let cool = relative_night_light_overlay_rgba(false, 6500, Some(true), Some(3200));
+        let r = (cool >> 24) & 0xFF;
+        let b = (cool >> 8) & 0xFF;
+        let a = cool & 0xFF;
+        assert!(a > 0);
+        assert!(b > r);
+    }
+}
+
 pub fn snap_sdr_nits(nits: u16) -> u16 {
     let clamped = nits.clamp(80, 480);
     let rem = clamped % 4;
