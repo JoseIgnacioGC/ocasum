@@ -83,14 +83,30 @@ impl Hsv {
     }
 }
 
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            c = if (c & 1) != 0 {
+                (c >> 1) ^ 0xEDB8_8320
+            } else {
+                c >> 1
+            };
+            j += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+
 fn crc32(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+        crc = (crc >> 8) ^ CRC32_TABLE[((crc ^ b as u32) & 0xFF) as usize];
     }
     !crc
 }
@@ -198,22 +214,41 @@ fn hue_ring_image() -> Arc<Image> {
     .clone()
 }
 
-pub fn sv_square_image(hue: f32) -> Arc<Image> {
-    let dim = sizes::WHEEL_SV_PX;
+#[multiversion::multiversion(targets("x86_64+avx2", "x86_64+sse4.2", "x86_64+sse2"))]
+fn fill_sv_square_rgba(rgba: &mut [u8], dim: u32, hue: f32) {
     let denom = (dim - 1) as f32;
-    let mut rgba = vec![0u8; (dim * dim * 4) as usize];
+    let h = hue.rem_euclid(360.0);
+    let sector = h / 60.0;
+    let sector_idx = sector as u32;
+    let f = sector - sector_idx as f32;
+    let (r_base, g_base, b_base) = match sector_idx {
+        0 => (1.0, f, 0.0),
+        1 => (1.0 - f, 1.0, 0.0),
+        2 => (0.0, 1.0, f),
+        3 => (0.0, 1.0 - f, 1.0),
+        4 => (f, 0.0, 1.0),
+        _ => (1.0, 0.0, 1.0 - f),
+    };
     for y in 0..dim {
         let v = 1.0 - (y as f32 / denom);
+        let v255 = v * 255.0;
+        let row_off = (y * dim * 4) as usize;
         for x in 0..dim {
             let s = x as f32 / denom;
-            let (r, g, b) = Hsv { h: hue, s, v }.to_rgb_u8();
-            let idx = ((y * dim + x) * 4) as usize;
-            rgba[idx] = r;
-            rgba[idx + 1] = g;
-            rgba[idx + 2] = b;
+            let inv_s = 1.0 - s;
+            let idx = row_off + (x * 4) as usize;
+            rgba[idx] = ((inv_s + s * r_base) * v255).round().clamp(0.0, 255.0) as u8;
+            rgba[idx + 1] = ((inv_s + s * g_base) * v255).round().clamp(0.0, 255.0) as u8;
+            rgba[idx + 2] = ((inv_s + s * b_base) * v255).round().clamp(0.0, 255.0) as u8;
             rgba[idx + 3] = 255;
         }
     }
+}
+
+pub fn sv_square_image(hue: f32) -> Arc<Image> {
+    let dim = sizes::WHEEL_SV_PX;
+    let mut rgba = vec![0u8; (dim * dim * 4) as usize];
+    fill_sv_square_rgba(&mut rgba, dim, hue);
     Arc::new(Image::from_bytes(ImageFormat::Png, encode_rgba_png(&rgba, dim, dim)))
 }
 

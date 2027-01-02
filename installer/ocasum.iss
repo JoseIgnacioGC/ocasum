@@ -44,8 +44,8 @@ Name: "autostart"; Description: "Start Ocasum background service when Windows st
 
 [Files]
 Source: "..\target\release\ocasum-ui.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\target\release\ocasum-daemon.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\target\release\ocasum-ctl.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release-lean\ocasum-daemon.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release-lean\ocasum-ctl.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\ocasum.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]

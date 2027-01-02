@@ -1,6 +1,7 @@
+use foldhash::{HashMap, HashMapExt as _};
 use ocasum_core::config::Config;
 use ocasum_core::win32::to_wide;
-use std::collections::HashMap;
+use smallvec::SmallVec;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
@@ -215,7 +216,7 @@ pub fn is_blocked_process_running(list: &[String]) -> bool {
     if list.is_empty() {
         return false;
     }
-    let lowered: Vec<String> = list
+    let lowered: SmallVec<String, 8> = list
         .iter()
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
@@ -359,7 +360,7 @@ pub struct SimulatedState {
 }
 
 #[cfg(feature = "dev-control")]
-static SIM_STATE: std::sync::Mutex<SimulatedState> = std::sync::Mutex::new(SimulatedState {
+static SIM_STATE: parking_lot::Mutex<SimulatedState> = parking_lot::Mutex::new(SimulatedState {
     on_ac: None,
     energy_saver: None,
     rdp: None,
@@ -370,11 +371,8 @@ static SIM_STATE: std::sync::Mutex<SimulatedState> = std::sync::Mutex::new(Simul
 });
 
 #[cfg(feature = "dev-control")]
-fn sim_lock() -> std::sync::MutexGuard<'static, SimulatedState> {
-    match SIM_STATE.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    }
+fn sim_lock() -> parking_lot::MutexGuard<'static, SimulatedState> {
+    SIM_STATE.lock()
 }
 
 #[cfg(feature = "dev-control")]

@@ -1,7 +1,8 @@
 use crate::conditions;
 use crate::wallpaper::ComApartmentGuard;
+use crossbeam_utils::CachePadded;
 use ocasum_core::config::{Config, ScheduleMode, ThemeMode};
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use windows::Devices::Geolocation::{GeolocationAccessStatus, Geolocator};
@@ -11,9 +12,10 @@ use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninit
 
 const GEO_REFRESH_INTERVAL_SECS: u64 = 1800;
 
-static CACHED_GEO_COORDS: Mutex<Option<(f64, f64)>> = Mutex::new(None);
-static LAST_GEO_FETCH_EPOCH: AtomicU64 = AtomicU64::new(0);
-static GEO_FETCH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static CACHED_GEO_COORDS: CachePadded<Mutex<Option<(f64, f64)>>> =
+    CachePadded::new(Mutex::new(None));
+static LAST_GEO_FETCH_EPOCH: CachePadded<AtomicU64> = CachePadded::new(AtomicU64::new(0));
+static GEO_FETCH_IN_FLIGHT: CachePadded<AtomicBool> = CachePadded::new(AtomicBool::new(false));
 
 struct ComMtaGuard {
     should_uninit: bool,
@@ -85,22 +87,14 @@ pub fn refresh_geolocation_if_needed(cfg: &Config) {
         })();
         LAST_GEO_FETCH_EPOCH.store(conditions::now_unix_secs(), Ordering::Relaxed);
         if let Some((lat, lon)) = fetched {
-            let mut guard = match CACHED_GEO_COORDS.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            *guard = Some((lat, lon));
+            *CACHED_GEO_COORDS.lock() = Some((lat, lon));
             tracing::info!(lat, lon, "geolocation updated");
         }
     });
 }
 
 pub fn cached_geo_coords() -> Option<(f64, f64)> {
-    let guard = match CACHED_GEO_COORDS.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    *guard
+    *CACHED_GEO_COORDS.lock()
 }
 
 pub fn has_ambient_light_sensor() -> bool {

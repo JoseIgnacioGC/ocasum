@@ -8,7 +8,7 @@ use crate::{
     postpone_next, reset_to_auto, toggle_paused,
 };
 use ocasum_core::config::{
-    ForceMode, SwitchSource, ThemeMode, config_json_schema, load_daemon_status, save_config,
+    ForceMode, SwitchSource, ThemeMode, load_daemon_status, save_config,
     validate_config_json_patch,
 };
 use ocasum_core::control::{
@@ -17,10 +17,11 @@ use ocasum_core::control::{
 use ocasum_core::solar;
 use ocasum_core::telemetry;
 use ocasum_core::win32::{list_cursor_schemes, sync_daemon_autostart};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::mpsc::{SyncSender, sync_channel};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -46,9 +47,7 @@ impl DaemonControlHandle {
         let res = spawn_pipe_server(pipe.clone(), hub.clone(), move |req| {
             let (tx, rx) = sync_channel(1);
             {
-                let Ok(mut q) = queue_c.lock() else {
-                    return ControlResponse::err(req.id, "control queue poisoned");
-                };
+                let mut q = queue_c.lock();
                 q.push_back(PendingControl { req, reply: tx });
             }
             // SAFETY: hwnd is the daemon's hidden top-level window alive for the entire process loop.
@@ -73,9 +72,7 @@ impl DaemonControlHandle {
     }
 
     pub fn drain(&self) -> Vec<PendingControl> {
-        let Ok(mut q) = self.queue.lock() else {
-            return Vec::new();
-        };
+        let mut q = self.queue.lock();
         q.drain(..).collect()
     }
 }
@@ -92,7 +89,7 @@ pub fn build_manifest(automation_enabled: bool) -> Value {
         "automation_api": automation_enabled,
         "pipe": daemon_pipe_name(),
         "capabilities": caps,
-        "config_schema": config_json_schema(),
+        "config_schema_provider": "ocasum-ctl config schema",
         "ops": {
             "user": ["ping", "agent_manifest", "status", "config_get", "config_schema", "config_validate", "config_patch", "action", "schedule_next", "monitors_list", "cursors_list"],
             "actions": ["toggle", "light", "dark", "reset_auto", "postpone", "pause", "resume", "reload", "quit"]
@@ -160,7 +157,10 @@ pub fn handle_request(hwnd: HWND, state: &mut DaemonState, req: ControlRequest) 
             Ok(v) => ControlResponse::ok(id, v),
             Err(e) => ControlResponse::err(id, e.to_string()),
         },
-        ControlOp::ConfigSchema => ControlResponse::ok(id, config_json_schema()),
+        ControlOp::ConfigSchema => ControlResponse::ok(
+            id,
+            json!({ "note": "Run 'ocasum-ctl config schema' for the full JSON Schema." }),
+        ),
         ControlOp::ConfigValidate { patch } => {
             match validate_config_json_patch(&state.cfg, &patch) {
                 Ok(next) => match serde_json::to_value(&next) {

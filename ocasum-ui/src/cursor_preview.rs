@@ -1,9 +1,9 @@
+use foldhash::fast::FixedState;
 use ocasum_core::config::app_data_dir;
 use ocasum_core::win32::{query_cursor_scheme_paths, to_wide};
-use std::collections::hash_map::DefaultHasher;
 use std::ffi::c_void;
 use std::fs;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::ptr::null_mut;
 use windows_sys::Win32::Graphics::Gdi::{
@@ -32,7 +32,7 @@ fn sanitize(name: &str) -> String {
 }
 
 fn scheme_fingerprint(paths: &[String]) -> String {
-    let mut h = DefaultHasher::new();
+    let mut h = FixedState::default().build_hasher();
     for p in paths {
         p.hash(&mut h);
         if let Ok(meta) = fs::metadata(p) {
@@ -66,6 +66,33 @@ fn load_cursor(path: &str, size: i32) -> HCURSOR {
         h = unsafe { LoadCursorFromFileW(wide.as_ptr()) };
     }
     h
+}
+
+#[multiversion::multiversion(targets("x86_64+avx2", "x86_64+sse4.2", "x86_64+sse2"))]
+fn convert_bgra_to_rgba(src: &[u8], dst: &mut [u8], force_opaque: bool) {
+    for (s, d) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+    {
+        let b = s[0];
+        let g = s[1];
+        let r = s[2];
+        let a = if force_opaque {
+            255
+        } else if s[3] != 0 {
+            s[3]
+        } else if r != 0 || g != 0 || b != 0 {
+            255
+        } else {
+            0
+        };
+        d[0] = r;
+        d[1] = g;
+        d[2] = b;
+        d[3] = a;
+    }
 }
 
 fn render_cursors_rgba(
@@ -138,29 +165,7 @@ fn render_cursors_rgba(
     }
 
     let mut out = vec![0u8; px_count * 4];
-    for (src, dst) in slice
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(out.as_chunks_mut::<4>().0.iter_mut())
-    {
-        let b = src[0];
-        let g = src[1];
-        let r = src[2];
-        let a = if bg_rgba.is_some() {
-            255
-        } else if src[3] != 0 {
-            src[3]
-        } else if r != 0 || g != 0 || b != 0 {
-            255
-        } else {
-            0
-        };
-        dst[0] = r;
-        dst[1] = g;
-        dst[2] = b;
-        dst[3] = a;
-    }
+    convert_bgra_to_rgba(slice, &mut out, bg_rgba.is_some());
 
     unsafe {
         SelectObject(hdc, old);
@@ -171,14 +176,30 @@ fn render_cursors_rgba(
     if drew_any { Some(out) } else { None }
 }
 
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            c = if (c & 1) != 0 {
+                (c >> 1) ^ 0xEDB8_8320
+            } else {
+                c >> 1
+            };
+            j += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+
 fn crc32(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+        crc = (crc >> 8) ^ CRC32_TABLE[((crc ^ b as u32) & 0xFF) as usize];
     }
     !crc
 }

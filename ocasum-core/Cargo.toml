@@ -5,13 +5,25 @@ edition = "2024"
 
 [dependencies]
 backtrace = "0.3.77"
+bitflags = "2.13.4"
+bumpalo = "3.20.4"
+compact_str = "0.10.0"
+crossbeam-utils = "0.8.23"
 dhat = { version = "0.3.3", optional = true }
+foldhash = "0.2.0"
 interprocess = "2.4.11"
+itoa = "1.0.19"
 jiff = "1.1.1"
-schemars = "1.2.3"
+memchr = "2.8.4"
+parking_lot = "0.13.0"
+postcard = { version = "1.2.0", features = ["alloc"] }
+schemars = { version = "1.2.3", optional = true }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-serde_yaml_ng = "0.10.0"
+serde_yaml_ng = { version = "0.10.0", optional = true }
+smallvec = "2.0.0"
+static_assertions = "1.1.0"
+thin-vec = "0.2.21"
 thiserror = "2.0.27"
 toml = "1.2.3"
 tracing = "0.1.45"
@@ -19,9 +31,13 @@ tracing-appender = "0.2.6"
 tracing-subscriber = { version = "0.3.24", features = ["fmt", "time", "env-filter", "json"] }
 widestring = "1.2.1"
 windows-registry = "0.101.0"
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_System_SystemInformation", "Win32_Security", "Win32_Security_Authorization", "Win32_Globalization", "Win32_System_ProcessStatus", "Win32_System_Time"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_System_SystemInformation", "Win32_Security", "Win32_Security_Authorization", "Win32_Globalization", "Win32_System_ProcessStatus", "Win32_System_Time", "Win32_System_Memory"] }
 
 [features]
 dhat = ["dep:dhat"]
 dhat-heap = ["dep:dhat"]
 dev-control = []
+schema = ["dep:schemars"]
+adm-import = ["dep:serde_yaml_ng"]
+schemars = ["dep:schemars"]
+serde_yaml_ng = ["dep:serde_yaml_ng"]

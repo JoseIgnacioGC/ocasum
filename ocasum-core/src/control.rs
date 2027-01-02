@@ -12,7 +12,8 @@ use serde_json::Value;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::thread;
 use widestring::U16CString;
 
@@ -172,15 +173,11 @@ impl EventHub {
     }
 
     pub fn add_subscriber(&self, stream: Stream) {
-        if let Ok(mut list) = self.subscribers.lock() {
-            list.push(stream);
-        }
+        self.subscribers.lock().push(stream);
     }
 
     pub fn publish(&self, source: &str, kind: &str, data: Value) {
-        let Ok(mut list) = self.subscribers.lock() else {
-            return;
-        };
+        let mut list = self.subscribers.lock();
         if list.is_empty() {
             return;
         }

@@ -1,3 +1,4 @@
+#[cfg(feature = "adm-import")]
 pub mod adm_import;
 pub mod config;
 pub mod control;
@@ -5,6 +6,7 @@ pub mod error;
 pub mod logger;
 #[cfg(feature = "dev-control")]
 pub mod perf_log;
+pub mod shm_status;
 pub mod solar;
 pub mod telemetry;
 pub mod win32;

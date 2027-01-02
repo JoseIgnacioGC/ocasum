@@ -1,12 +1,18 @@
 use crate::error::{CoreResult, OcasumError};
 use crate::win32::current_windows_is_light;
+use bitflags::bitflags;
+use bumpalo::Bump;
+use parking_lot::Mutex;
+#[cfg(feature = "schema")]
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
+use std::cell::RefCell;
 use std::env;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use thin_vec::ThinVec;
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 pub const APP_NAME: &str = "Ocasum";
@@ -20,7 +26,72 @@ pub const FALLBACK_ACCENT: u32 = 0xF97316;
 
 static STATUS_LOCK: Mutex<()> = Mutex::new(());
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+thread_local! {
+    static SCRATCH_ARENA: RefCell<Bump> = RefCell::new(Bump::with_capacity(2048));
+}
+
+pub fn with_scratch_arena<R>(f: impl FnOnce(&Bump) -> R) -> R {
+    SCRATCH_ARENA.with(|cell| {
+        let mut arena = cell.borrow_mut();
+        arena.reset();
+        f(&arena)
+    })
+}
+
+bitflags! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct DisplayStepFlags: u8 {
+        const NIGHT_LIGHT_ON = 1 << 0;
+        const BRIGHTNESS_ON = 1 << 1;
+    }
+}
+
+pub struct DisplayScheduleSoa {
+    pub secs_of_day: SmallVec<u32, 8>,
+    pub kelvins: SmallVec<u16, 8>,
+    pub brightnesses: SmallVec<u8, 8>,
+    pub flags: SmallVec<DisplayStepFlags, 8>,
+}
+
+impl DisplayScheduleSoa {
+    pub fn from_steps(steps: &[DisplayStep]) -> Self {
+        let mut order: SmallVec<(u32, usize), 8> = steps
+            .iter()
+            .enumerate()
+            .map(|(i, s)| ((s.hour.min(23) as u32) * 3600 + (s.minute.min(59) as u32) * 60, i))
+            .collect();
+        order.sort_unstable_by_key(|(t, _)| *t);
+
+        let cap = order.len();
+        let mut secs_of_day = SmallVec::with_capacity(cap);
+        let mut kelvins = SmallVec::with_capacity(cap);
+        let mut brightnesses = SmallVec::with_capacity(cap);
+        let mut flags = SmallVec::with_capacity(cap);
+        for (t, idx) in order {
+            let s = &steps[idx];
+            secs_of_day.push(t);
+            kelvins.push(s.kelvin.clamp(1200, 6500));
+            brightnesses.push(s.brightness.min(100));
+            let mut f = DisplayStepFlags::empty();
+            if s.night_light_on {
+                f |= DisplayStepFlags::NIGHT_LIGHT_ON;
+            }
+            if s.brightness_on {
+                f |= DisplayStepFlags::BRIGHTNESS_ON;
+            }
+            flags.push(f);
+        }
+        Self {
+            secs_of_day,
+            kelvins,
+            brightnesses,
+            flags,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeMode {
     Light,
@@ -65,7 +136,8 @@ impl ServiceState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ForceMode {
     #[default]
@@ -86,7 +158,8 @@ impl ForceMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SwitchSource {
     Manual,
@@ -126,7 +199,8 @@ impl SwitchSource {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ScheduleMode {
     CustomTime,
@@ -166,7 +240,8 @@ impl ScheduleMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AreaBehavior {
     Adapt,
@@ -193,7 +268,8 @@ impl AreaBehavior {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum WallpaperMode {
     Picture,
@@ -217,7 +293,8 @@ impl WallpaperMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum WallpaperPosition {
     Fill,
@@ -250,13 +327,14 @@ impl WallpaperPosition {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default)]
 pub struct WallpaperSlot {
-    pub mode: WallpaperMode,
     pub path: String,
-    pub position: WallpaperPosition,
     pub solid_color: String,
+    pub mode: WallpaperMode,
+    pub position: WallpaperPosition,
 }
 
 impl Default for WallpaperSlot {
@@ -270,7 +348,8 @@ impl Default for WallpaperSlot {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default)]
 pub struct MonitorWallpaper {
     pub monitor_id: String,
@@ -332,12 +411,13 @@ fn default_dark_brightness() -> u8 {
     45
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default)]
 pub struct PinHdrTarget {
     pub path: String,
-    pub on: bool,
     pub nits: u16,
+    pub on: bool,
 }
 
 impl Default for PinHdrTarget {
@@ -350,14 +430,15 @@ impl Default for PinHdrTarget {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default)]
 pub struct HdrMonitorTarget {
     pub path: String,
-    pub light_on: bool,
     pub light_nits: u16,
-    pub dark_on: bool,
     pub dark_nits: u16,
+    pub light_on: bool,
+    pub dark_on: bool,
 }
 
 impl Default for HdrMonitorTarget {
@@ -372,13 +453,14 @@ impl Default for HdrMonitorTarget {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default)]
 pub struct HdrMonitorStatus {
     pub path: String,
     pub name: String,
-    pub hdr_active: bool,
     pub current_nits: u16,
+    pub hdr_active: bool,
 }
 
 impl Default for HdrMonitorStatus {
@@ -392,19 +474,22 @@ impl Default for HdrMonitorStatus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default)]
 pub struct DisplayStep {
+    #[serde(default)]
+    pub hdr_targets: Vec<PinHdrTarget>,
+    pub kelvin: u16,
     pub hour: u8,
     pub minute: u8,
     pub night_light_on: bool,
-    pub kelvin: u16,
     #[serde(default = "default_true")]
     pub brightness_on: bool,
     pub brightness: u8,
-    #[serde(default)]
-    pub hdr_targets: Vec<PinHdrTarget>,
 }
+
+static_assertions::const_assert!(std::mem::size_of::<DisplayStep>() <= 32);
 
 impl Default for DisplayStep {
     fn default() -> Self {
@@ -452,26 +537,37 @@ pub fn default_display_steps() -> Vec<DisplayStep> {
     ]
 }
 
+const KELVIN_RGB_LUT: [u32; 107] = [
+    0xFF5600, 0xFF5A00, 0xFF5E00, 0xFF6200, 0xFF6500, 0xFF6900, 0xFF6C00, 0xFF7000,
+    0xFF7300, 0xFF7600, 0xFF7900, 0xFF7C00, 0xFF7E00, 0xFF8100, 0xFF8400, 0xFF8607,
+    0xFF890E, 0xFF8B15, 0xFF8E1B, 0xFF9021, 0xFF9227, 0xFF952D, 0xFF9732, 0xFF9937,
+    0xFF9B3D, 0xFF9D41, 0xFF9F46, 0xFFA14B, 0xFFA34F, 0xFFA553, 0xFFA757, 0xFFA95B,
+    0xFFAA5F, 0xFFAC63, 0xFFAE67, 0xFFB06A, 0xFFB16E, 0xFFB371, 0xFFB475, 0xFFB678,
+    0xFFB87B, 0xFFB97E, 0xFFBB81, 0xFFBC84, 0xFFBE87, 0xFFBF8A, 0xFFC18D, 0xFFC290,
+    0xFFC392, 0xFFC595, 0xFFC697, 0xFFC79A, 0xFFC99D, 0xFFCA9F, 0xFFCBA1, 0xFFCDA4,
+    0xFFCEA6, 0xFFCFA8, 0xFFD0AB, 0xFFD1AD, 0xFFD3AF, 0xFFD4B1, 0xFFD5B3, 0xFFD6B5,
+    0xFFD7B7, 0xFFD8B9, 0xFFDABB, 0xFFDBBD, 0xFFDCBF, 0xFFDDC1, 0xFFDEC3, 0xFFDFC5,
+    0xFFE0C7, 0xFFE1C9, 0xFFE2CA, 0xFFE3CC, 0xFFE4CE, 0xFFE5D0, 0xFFE6D1, 0xFFE7D3,
+    0xFFE8D5, 0xFFE9D6, 0xFFEAD8, 0xFFEBDA, 0xFFECDB, 0xFFEDDD, 0xFFEDDE, 0xFFEEE0,
+    0xFFEFE1, 0xFFF0E3, 0xFFF1E4, 0xFFF2E6, 0xFFF3E7, 0xFFF4E9, 0xFFF4EA, 0xFFF5EB,
+    0xFFF6ED, 0xFFF7EE, 0xFFF8F0, 0xFFF9F1, 0xFFF9F2, 0xFFFAF4, 0xFFFBF5, 0xFFFCF6,
+    0xFFFDF8, 0xFFFDF9, 0xFFFEFA,
+];
+
+#[inline]
 pub fn kelvin_to_preview_rgb(kelvin: u16) -> u32 {
-    let k = (kelvin.clamp(1200, 6500) as f32) / 100.0;
-    let r = if k <= 66.0 {
-        255.0
-    } else {
-        (329.69873 * (k - 60.0).powf(-0.13320476)).clamp(0.0, 255.0)
-    };
-    let g = if k <= 66.0 {
-        (99.4708 * k.ln() - 161.11957).clamp(0.0, 255.0)
-    } else {
-        (288.12216 * (k - 60.0).powf(-0.07551485)).clamp(0.0, 255.0)
-    };
-    let b = if k >= 66.0 {
-        255.0
-    } else if k <= 19.0 {
-        0.0
-    } else {
-        (138.51773 * (k - 10.0).ln() - 305.0448).clamp(0.0, 255.0)
-    };
-    ((r.round() as u32) << 16) | ((g.round() as u32) << 8) | (b.round() as u32)
+    let clamped = kelvin.clamp(1200, 6500) - 1200;
+    let idx = (clamped / 50) as usize;
+    let rem = (clamped % 50) as u32;
+    let a = KELVIN_RGB_LUT[idx];
+    if rem == 0 || idx + 1 >= KELVIN_RGB_LUT.len() {
+        return a;
+    }
+    let b = KELVIN_RGB_LUT[idx + 1];
+    let r = (((a >> 16) & 0xFF) * (50 - rem) + ((b >> 16) & 0xFF) * rem + 25) / 50;
+    let g = (((a >> 8) & 0xFF) * (50 - rem) + ((b >> 8) & 0xFF) * rem + 25) / 50;
+    let bl = ((a & 0xFF) * (50 - rem) + (b & 0xFF) * rem + 25) / 50;
+    (r << 16) | (g << 8) | bl
 }
 
 pub fn kelvin_to_tint_rgba(kelvin: u16, on: bool) -> u32 {
@@ -674,22 +770,28 @@ pub fn resolve_display_target(
         };
     }
 
-    let mut steps: Vec<(u32, &DisplayStep)> = cfg
-        .display_steps
-        .iter()
-        .map(|s| ((s.hour.min(23) as u32) * 3600 + (s.minute.min(59) as u32) * 60, s))
-        .collect();
-    steps.sort_by_key(|(t, _)| *t);
-
+    let soa = DisplayScheduleSoa::from_steps(&cfg.display_steps);
+    let len = soa.secs_of_day.len();
     let day = 86_400u32;
     let now = now_secs_of_day % day;
-    let cur_idx = steps
+    let cur_idx = soa
+        .secs_of_day
         .iter()
-        .rposition(|(t, _)| *t <= now)
-        .unwrap_or(steps.len() - 1);
-    let next_idx = (cur_idx + 1) % steps.len();
-    let (cur_t, cur) = steps[cur_idx];
-    let (next_t, next) = steps[next_idx];
+        .rposition(|&t| t <= now)
+        .unwrap_or(len - 1);
+    let next_idx = (cur_idx + 1) % len;
+    let cur_t = soa.secs_of_day[cur_idx];
+    let next_t = soa.secs_of_day[next_idx];
+    let cur_flags = soa.flags[cur_idx];
+    let next_flags = soa.flags[next_idx];
+    let cur_nl_on = cur_flags.contains(DisplayStepFlags::NIGHT_LIGHT_ON);
+    let next_nl_on = next_flags.contains(DisplayStepFlags::NIGHT_LIGHT_ON);
+    let cur_br_on = cur_flags.contains(DisplayStepFlags::BRIGHTNESS_ON);
+    let next_br_on = next_flags.contains(DisplayStepFlags::BRIGHTNESS_ON);
+    let cur_k = soa.kelvins[cur_idx];
+    let next_k = soa.kelvins[next_idx];
+    let cur_b = soa.brightnesses[cur_idx];
+    let next_b = soa.brightnesses[next_idx];
 
     let secs_to_next = if next_t > now {
         next_t - now
@@ -698,15 +800,9 @@ pub fn resolve_display_target(
     }
     .max(1);
 
-    if !cfg.display_smooth_transition || steps.len() == 1 {
+    if !cfg.display_smooth_transition || len == 1 {
         let ms = secs_to_next.min(86_400).saturating_mul(1000).saturating_add(250);
-        return (
-            cur.night_light_on,
-            cur.kelvin.clamp(1200, 6500),
-            cur.brightness_on,
-            cur.brightness.min(100),
-            Some(ms),
-        );
+        return (cur_nl_on, cur_k, cur_br_on, cur_b, Some(ms));
     }
 
     let span_secs = if next_t > cur_t {
@@ -722,31 +818,23 @@ pub fn resolve_display_target(
     };
     let frac = (elapsed_secs as f32 / span_secs as f32).clamp(0.0, 1.0);
 
-    let k0 = if cur.night_light_on {
-        cur.kelvin.clamp(1200, 6500) as f32
-    } else {
-        6500.0
-    };
-    let k1 = if next.night_light_on {
-        next.kelvin.clamp(1200, 6500) as f32
-    } else {
-        6500.0
-    };
+    let k0 = if cur_nl_on { cur_k as f32 } else { 6500.0 };
+    let k1 = if next_nl_on { next_k as f32 } else { 6500.0 };
     let interp_k = (k0 + (k1 - k0) * frac).round().clamp(1200.0, 6500.0) as u16;
-    let interp_on = cur.night_light_on || next.night_light_on && interp_k < 6450;
-    let interp_br_on = cur.brightness_on || next.brightness_on;
-    let b0 = cur.brightness.min(100) as f32;
-    let b1 = next.brightness.min(100) as f32;
+    let interp_on = cur_nl_on || (next_nl_on && interp_k < 6450);
+    let interp_br_on = cur_br_on || next_br_on;
+    let b0 = cur_b as f32;
+    let b1 = next_b as f32;
     let interp_b = (b0 + (b1 - b0) * frac).round().clamp(0.0, 100.0) as u8;
     let tick_ms = 60_000u32.min(secs_to_next.saturating_mul(1000).max(1000));
     (interp_on, interp_k, interp_br_on, interp_b, Some(tick_ms))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default)]
 pub struct CustomScript {
     pub name: String,
-    pub enabled: bool,
     pub command: String,
     pub working_directory: String,
     pub args_light: Vec<String>,
@@ -754,7 +842,10 @@ pub struct CustomScript {
     pub allowed_sources: Vec<SwitchSource>,
     #[serde(default = "default_script_timeout_secs")]
     pub timeout_secs: u32,
+    pub enabled: bool,
 }
+
+static_assertions::const_assert!(std::mem::size_of::<CustomScript>() <= 152);
 
 impl Default for CustomScript {
     fn default() -> Self {
@@ -771,11 +862,14 @@ impl Default for CustomScript {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct HotkeyBinding {
     pub modifiers: u32,
     pub vk: u32,
 }
+
+static_assertions::const_assert_eq!(std::mem::size_of::<HotkeyBinding>(), 8);
 
 impl HotkeyBinding {
     pub fn format(self) -> String {
@@ -786,32 +880,34 @@ impl HotkeyBinding {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DaemonStatus {
-    pub hotkey_conflicts: Vec<String>,
     pub last_switch_epoch: u64,
-    pub last_switch_source: String,
+    #[serde(default)]
+    pub notify_due_epoch: u64,
+    pub hotkey_conflicts: Vec<String>,
     pub last_script_errors: Vec<String>,
-    pub last_error: String,
     pub detected_monitors: Vec<(String, String)>,
+    #[serde(default)]
+    pub hdr_monitors: Vec<HdrMonitorStatus>,
+    pub last_switch_source: String,
+    pub last_error: String,
     pub version: String,
     #[serde(default)]
     pub notify_deferred_target: String,
     #[serde(default)]
-    pub notify_due_epoch: u64,
+    pub current_night_light_kelvin: Option<u16>,
+    #[serde(default)]
+    pub current_brightness: Option<u8>,
+    #[serde(default)]
+    pub current_night_light_on: Option<bool>,
     #[serde(default)]
     pub brightness_supported: bool,
     #[serde(default)]
     pub als_supported: bool,
     #[serde(default)]
     pub has_battery: bool,
-    #[serde(default)]
-    pub hdr_monitors: Vec<HdrMonitorStatus>,
-    #[serde(default)]
-    pub current_brightness: Option<u8>,
-    #[serde(default)]
-    pub current_night_light_on: Option<bool>,
-    #[serde(default)]
-    pub current_night_light_kelvin: Option<u16>,
 }
+
+static_assertions::const_assert!(std::mem::size_of::<DaemonStatus>() <= 224);
 
 impl Default for DaemonStatus {
     fn default() -> Self {
@@ -836,21 +932,64 @@ impl Default for DaemonStatus {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default)]
 pub struct Config {
+    #[serde(default)]
+    pub manual_override_until_epoch: u64,
+    pub postponed_until_epoch: u64,
+    pub latitude: f64,
+    pub longitude: f64,
+    #[serde(default = "default_language")]
+    pub language: String,
+    pub light_wallpaper_slot: WallpaperSlot,
+    pub dark_wallpaper_slot: WallpaperSlot,
+    #[serde(default)]
+    pub display_steps: Vec<DisplayStep>,
+    #[serde(default)]
+    pub hdr_monitor_targets: Vec<HdrMonitorTarget>,
+    pub monitor_wallpapers: Vec<MonitorWallpaper>,
+    pub light_theme_path: String,
+    pub dark_theme_path: String,
+    pub light_accent_hex: String,
+    pub dark_accent_hex: String,
+    pub light_cursor_scheme: String,
+    pub dark_cursor_scheme: String,
+    pub process_block_list: Vec<String>,
+    pub toggle_hotkeys: Vec<HotkeyBinding>,
+    pub force_light_hotkeys: Vec<HotkeyBinding>,
+    pub force_dark_hotkeys: Vec<HotkeyBinding>,
+    pub reset_auto_hotkeys: Vec<HotkeyBinding>,
+    pub postpone_hotkeys: Vec<HotkeyBinding>,
+    pub pause_toggle_hotkeys: Vec<HotkeyBinding>,
+    pub scripts: Vec<CustomScript>,
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
+    pub sunrise_offset_min: i32,
+    pub sunset_offset_min: i32,
+    pub postpone_hours: u32,
+    pub postpone_minutes: u32,
+    pub taskbar_switch_delay_ms: u32,
+    #[serde(default = "default_gpu_threshold_percent")]
+    pub gpu_threshold_percent: u32,
+    #[serde(default = "default_gpu_sample_secs")]
+    pub gpu_sample_secs: u32,
+    pub idle_threshold_min: u32,
+    pub notify_grace_min: u32,
+    pub ac_resume_delay_secs: u32,
+    #[serde(default = "default_als_lux_threshold")]
+    pub als_lux_threshold: u32,
+    #[serde(default = "default_light_kelvin")]
+    pub light_night_light_kelvin: u16,
+    #[serde(default = "default_dark_kelvin")]
+    pub dark_night_light_kelvin: u16,
     pub onboarding_completed: bool,
     #[serde(default = "default_automation_api")]
     pub automation_api: bool,
     pub paused: bool,
-    #[serde(default = "default_language")]
-    pub language: String,
     pub logging_enabled: bool,
     pub force_mode: ForceMode,
-    #[serde(default)]
-    pub manual_override_until_epoch: u64,
     pub pause_on_rdp: bool,
     pub schedule_enabled: bool,
     pub schedule_mode: ScheduleMode,
@@ -858,36 +997,22 @@ pub struct Config {
     pub light_minute: u8,
     pub dark_hour: u8,
     pub dark_minute: u8,
-    pub latitude: f64,
-    pub longitude: f64,
-    pub sunrise_offset_min: i32,
-    pub sunset_offset_min: i32,
-    pub postpone_hours: u32,
-    pub postpone_minutes: u32,
-    pub postponed_until_epoch: u64,
     pub windows_mode: AreaBehavior,
     pub apps_mode: AreaBehavior,
     pub accent_titlebar: bool,
     pub accent_titlebar_dark_only: bool,
     pub accent_taskbar: bool,
     pub accent_taskbar_dark_only: bool,
-    pub taskbar_switch_delay_ms: u32,
     pub switch_touch_keyboard: bool,
     pub dark_color_filter: bool,
     pub switch_lockscreen: bool,
     pub switch_wallpaper: bool,
-    pub light_wallpaper_slot: WallpaperSlot,
-    pub dark_wallpaper_slot: WallpaperSlot,
     #[serde(default)]
     pub switch_display: bool,
     #[serde(default)]
     pub light_night_light_on: bool,
-    #[serde(default = "default_light_kelvin")]
-    pub light_night_light_kelvin: u16,
     #[serde(default = "default_dark_nl_on")]
     pub dark_night_light_on: bool,
-    #[serde(default = "default_dark_kelvin")]
-    pub dark_night_light_kelvin: u16,
     #[serde(default)]
     pub light_brightness_on: bool,
     #[serde(default)]
@@ -900,52 +1025,26 @@ pub struct Config {
     pub display_advanced_enabled: bool,
     #[serde(default)]
     pub display_smooth_transition: bool,
-    #[serde(default)]
-    pub display_steps: Vec<DisplayStep>,
-    #[serde(default)]
-    pub hdr_monitor_targets: Vec<HdrMonitorTarget>,
     pub per_monitor_wallpapers: bool,
-    pub monitor_wallpapers: Vec<MonitorWallpaper>,
     pub use_theme_files: bool,
-    pub light_theme_path: String,
-    pub dark_theme_path: String,
     pub switch_accent_color: bool,
-    pub light_accent_hex: String,
-    pub dark_accent_hex: String,
     pub light_auto_accent: bool,
     pub dark_auto_accent: bool,
     pub switch_cursors: bool,
-    pub light_cursor_scheme: String,
-    pub dark_cursor_scheme: String,
     pub skip_on_games: bool,
     pub gpu_gaming_enabled: bool,
-    #[serde(default = "default_gpu_threshold_percent")]
-    pub gpu_threshold_percent: u32,
-    #[serde(default = "default_gpu_sample_secs")]
-    pub gpu_sample_secs: u32,
     pub skip_on_processes: bool,
-    pub process_block_list: Vec<String>,
     pub require_idle: bool,
-    pub idle_threshold_min: u32,
     pub notify_before_switch: bool,
-    pub notify_grace_min: u32,
     pub dark_on_energy_saver: bool,
     pub dark_on_battery: bool,
-    pub ac_resume_delay_secs: u32,
-    #[serde(default = "default_als_lux_threshold")]
-    pub als_lux_threshold: u32,
     pub hotkey_enabled: bool,
-    pub toggle_hotkeys: Vec<HotkeyBinding>,
-    pub force_light_hotkeys: Vec<HotkeyBinding>,
-    pub force_dark_hotkeys: Vec<HotkeyBinding>,
-    pub reset_auto_hotkeys: Vec<HotkeyBinding>,
-    pub postpone_hotkeys: Vec<HotkeyBinding>,
-    pub pause_toggle_hotkeys: Vec<HotkeyBinding>,
     pub scripts_enabled: bool,
-    pub scripts: Vec<CustomScript>,
     pub show_tray_icon: bool,
     pub autostart: bool,
 }
+
+static_assertions::const_assert!(std::mem::size_of::<Config>() <= 680);
 
 impl Default for Config {
     fn default() -> Self {
@@ -1128,8 +1227,8 @@ pub fn hex_to_u32(hex: &str) -> u32 {
     u32::from_str_radix(hex.trim().trim_start_matches('#'), 16).unwrap_or(FALLBACK_ACCENT)
 }
 
-pub fn modifiers_parts(modifiers: u32) -> Vec<&'static str> {
-    let mut parts = Vec::new();
+pub fn modifiers_parts(modifiers: u32) -> SmallVec<&'static str, 4> {
+    let mut parts = SmallVec::new();
     if (modifiers & 0x0002) != 0 {
         parts.push("Ctrl");
     }
@@ -1174,7 +1273,13 @@ pub fn vk_label(vk: u32) -> String {
         0x2E => String::from("Delete"),
         0x30..=0x39 => ((vk as u8) as char).to_string(),
         0x41..=0x5A => ((vk as u8) as char).to_string(),
-        0x70..=0x87 => format!("F{}", vk - 0x6F),
+        0x70..=0x87 => {
+            let mut itoa_buf = itoa::Buffer::new();
+            let mut out = String::with_capacity(3);
+            out.push('F');
+            out.push_str(itoa_buf.format(vk - 0x6F));
+            out
+        }
         0xBA => String::from(";"),
         0xBB => String::from("="),
         0xBC => String::from(","),
@@ -1190,14 +1295,23 @@ pub fn vk_label(vk: u32) -> String {
     }
 }
 
-pub fn hotkey_binding_label(binding: HotkeyBinding) -> String {
+pub fn format_hotkey_compact(binding: HotkeyBinding) -> compact_str::CompactString {
+    use std::fmt::Write as _;
     if binding.vk == 0 {
-        return String::from("Not set");
+        return compact_str::CompactString::const_new("Not set");
     }
-    let mut parts = modifiers_parts(binding.modifiers);
-    let key = vk_label(binding.vk);
-    parts.push(&key);
-    parts.join("+")
+    let mut out = compact_str::CompactString::with_capacity(24);
+    let parts = modifiers_parts(binding.modifiers);
+    for p in &parts {
+        out.push_str(p);
+        out.push('+');
+    }
+    let _ = write!(&mut out, "{}", vk_label(binding.vk));
+    out
+}
+
+pub fn hotkey_binding_label(binding: HotkeyBinding) -> String {
+    format_hotkey_compact(binding).into_string()
 }
 
 pub fn app_data_dir() -> PathBuf {
@@ -1256,7 +1370,8 @@ pub fn truncate_path_left(path: &str, max_chars: usize) -> String {
     if count <= max_chars || max_chars < 6 {
         return path.to_string();
     }
-    let sep = path.rfind(['\\', '/']);
+    let bytes = path.as_bytes();
+    let sep = memchr::memrchr2(b'\\', b'/', bytes);
     let file_part = sep.map(|i| &path[i..]).unwrap_or("");
     let file_len = file_part.chars().count();
     if file_len + 1 >= max_chars {
@@ -1270,11 +1385,15 @@ pub fn truncate_path_left(path: &str, max_chars: usize) -> String {
         .chars()
         .skip(count.saturating_sub(max_chars - 1))
         .collect();
-    if let Some(idx) = tail.find(['\\', '/']) {
+    if let Some(idx) = memchr::memchr2(b'\\', b'/', tail.as_bytes()) {
         format!("…{}", &tail[idx..])
     } else {
         format!("…{tail}")
     }
+}
+
+pub fn make_thin_slice<T>(items: Vec<T>) -> ThinVec<T> {
+    items.into_iter().collect()
 }
 
 pub fn truncate_text_end(text: &str, max_chars: usize) -> String {
@@ -1510,13 +1629,17 @@ pub fn load_config_checked() -> CoreResult<Config> {
     Ok(cfg)
 }
 
+#[cold]
+#[inline(never)]
+fn fallback_load_config(err: &OcasumError) -> Config {
+    tracing::error!(error = %err, "failed to load config.toml; falling back to defaults");
+    Config::default()
+}
+
 pub fn load_config() -> Config {
     match load_config_checked() {
         Ok(cfg) => cfg,
-        Err(err) => {
-            tracing::error!(error = %err, "failed to load config.toml; falling back to defaults");
-            Config::default()
-        }
+        Err(err) => fallback_load_config(&err),
     }
 }
 
@@ -1550,20 +1673,31 @@ pub fn load_daemon_status_checked(runtime_version: &str) -> CoreResult<DaemonSta
     Ok(st)
 }
 
+#[cold]
+#[inline(never)]
+fn fallback_load_status(err: &OcasumError, runtime_version: &str) -> DaemonStatus {
+    tracing::warn!(error = %err, "failed to load status.toml; using default status");
+    DaemonStatus {
+        version: runtime_version.to_string(),
+        ..DaemonStatus::default()
+    }
+}
+
 pub fn load_daemon_status(runtime_version: &str) -> DaemonStatus {
+    if let Some((_, mut st)) = crate::shm_status::read_status_shm() {
+        if st.version.trim().is_empty() {
+            st.version = runtime_version.to_string();
+        }
+        return st;
+    }
     match load_daemon_status_checked(runtime_version) {
         Ok(st) => st,
-        Err(err) => {
-            tracing::warn!(error = %err, "failed to load status.toml; using default status");
-            DaemonStatus {
-                version: runtime_version.to_string(),
-                ..DaemonStatus::default()
-            }
-        }
+        Err(err) => fallback_load_status(&err, runtime_version),
     }
 }
 
 pub fn save_daemon_status(status: &DaemonStatus) -> CoreResult<()> {
+    let _ = crate::shm_status::publish_status_shm(status);
     let path = status_path();
     let text = toml::to_string_pretty(status)?;
     atomic_write(&path, &text)
@@ -1573,10 +1707,7 @@ pub fn update_daemon_status<F: FnOnce(&mut DaemonStatus)>(
     runtime_version: &str,
     f: F,
 ) -> CoreResult<()> {
-    let _guard = match STATUS_LOCK.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
+    let _guard = STATUS_LOCK.lock();
     let mut st = load_daemon_status(runtime_version);
     f(&mut st);
     st.version = runtime_version.to_string();
@@ -1673,6 +1804,7 @@ pub fn export_anonymized_diagnostics(cfg: &Config, runtime_version: &str) -> Cor
     Ok(path)
 }
 
+#[cfg(feature = "schema")]
 pub fn config_json_schema() -> serde_json::Value {
     let schema = schemars::schema_for!(Config);
     serde_json::to_value(schema).unwrap_or_else(|_| serde_json::json!({}))

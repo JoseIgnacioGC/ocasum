@@ -21,7 +21,12 @@ debug = "line-tables-only"
 strip = "none"
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 panic = "unwind"
 strip = "symbols"
+
+[profile.release-lean]
+inherits = "release"
+opt-level = "s"
+panic = "abort"

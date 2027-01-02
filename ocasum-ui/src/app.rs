@@ -26,7 +26,7 @@ use ocasum_core::win32::{list_cursor_schemes, sync_daemon_autostart, system_uses
 use ocasum_core::{logger, telemetry};
 use rfd::FileDialog;
 use std::cell::Cell;
-use std::collections::HashMap;
+use foldhash::{HashMap, HashMapExt as _};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -529,6 +529,7 @@ pub struct OcasumApp {
     pub(crate) ac_delay_unit: crate::numeric_input::DurationUnit,
     pub(crate) script_timeout_units: HashMap<usize, crate::numeric_input::DurationUnit>,
     pub(crate) last_config_mtime: Option<SystemTime>,
+    pub(crate) last_status_shm_seq: Option<u64>,
     pub(crate) pending_input_sync: bool,
     pub(crate) update_status: UpdateStatus,
     pub(crate) update_rx: Option<Receiver<UpdateEvent>>,
@@ -1562,6 +1563,7 @@ impl OcasumApp {
             ac_delay_unit: crate::numeric_input::DurationUnit::Seconds,
             script_timeout_units: HashMap::new(),
             last_config_mtime,
+            last_status_shm_seq: None,
             pending_input_sync: false,
             update_status: UpdateStatus::Idle,
             update_rx: None,
@@ -2280,16 +2282,27 @@ impl OcasumApp {
                         dirty = true;
                     }
 
-                    let next_status = load_daemon_status(env!("OCASUM_VERSION"));
-                    if next_status.hotkey_conflicts != app.daemon_status.hotkey_conflicts
-                        || next_status.last_script_errors != app.daemon_status.last_script_errors
-                        || next_status.detected_monitors != app.daemon_status.detected_monitors
-                        || next_status.last_switch_epoch != app.daemon_status.last_switch_epoch
-                        || next_status.last_switch_source != app.daemon_status.last_switch_source
-                        || next_status.brightness_supported != app.daemon_status.brightness_supported
-                        || next_status.current_brightness != app.daemon_status.current_brightness
-                        || next_status.current_night_light_on != app.daemon_status.current_night_light_on
-                        || next_status.current_night_light_kelvin != app.daemon_status.current_night_light_kelvin
+                    let next_status_opt = match ocasum_core::shm_status::read_status_shm_seq() {
+                        Some(seq) if app.last_status_shm_seq == Some(seq) => None,
+                        Some(_) => match ocasum_core::shm_status::read_status_shm() {
+                            Some((seq, st)) => {
+                                app.last_status_shm_seq = Some(seq);
+                                Some(st)
+                            }
+                            None => None,
+                        },
+                        None => Some(load_daemon_status(env!("OCASUM_VERSION"))),
+                    };
+                    if let Some(next_status) = next_status_opt
+                        && (next_status.hotkey_conflicts != app.daemon_status.hotkey_conflicts
+                            || next_status.last_script_errors != app.daemon_status.last_script_errors
+                            || next_status.detected_monitors != app.daemon_status.detected_monitors
+                            || next_status.last_switch_epoch != app.daemon_status.last_switch_epoch
+                            || next_status.last_switch_source != app.daemon_status.last_switch_source
+                            || next_status.brightness_supported != app.daemon_status.brightness_supported
+                            || next_status.current_brightness != app.daemon_status.current_brightness
+                            || next_status.current_night_light_on != app.daemon_status.current_night_light_on
+                            || next_status.current_night_light_kelvin != app.daemon_status.current_night_light_kelvin)
                     {
                         app.daemon_status = next_status;
                         dirty = true;

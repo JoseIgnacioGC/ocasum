@@ -4,6 +4,10 @@
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
+#[cfg(not(feature = "dhat-heap"))]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod cli;
 mod conditions;
 mod control_server;
@@ -42,8 +46,14 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Power::{
     HPOWERNOTIFY, RegisterPowerSettingNotification, UnregisterPowerSettingNotification,
 };
+use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows_sys::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
+use windows_sys::Win32::System::Threading::{
+    BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+    ProcessPowerThrottling, SetPriorityClass, SetProcessInformation,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DispatchMessageW, FindWindowW,
@@ -145,6 +155,38 @@ struct DaemonState {
 
 thread_local! {
     static STATE: RefCell<Option<DaemonState>> = const { RefCell::new(None) };
+}
+
+#[cold]
+#[inline(never)]
+fn enable_eco_qos_and_low_priority() {
+    // SAFETY: GetCurrentProcess returns a pseudo-handle valid for the lifetime of this process.
+    let proc = unsafe { GetCurrentProcess() };
+    // SAFETY: proc is the current process pseudo-handle.
+    unsafe {
+        SetPriorityClass(proc, BELOW_NORMAL_PRIORITY_CLASS);
+    }
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    };
+    // SAFETY: state matches PROCESS_POWER_THROTTLING_STATE layout and size for ProcessPowerThrottling.
+    unsafe {
+        let _ = SetProcessInformation(
+            proc,
+            ProcessPowerThrottling,
+            &state as *const PROCESS_POWER_THROTTLING_STATE as *const std::ffi::c_void,
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
+}
+
+fn trim_working_set() {
+    // SAFETY: GetCurrentProcess returns a valid pseudo-handle for K32EmptyWorkingSet.
+    unsafe {
+        let _ = K32EmptyWorkingSet(GetCurrentProcess());
+    }
 }
 
 fn find_daemon_window() -> HWND {
@@ -1345,6 +1387,7 @@ fn run_daemon(cli: DaemonCli, started_at: Instant) -> Result<()> {
     }
 
     let _root_com = wallpaper::ComApartmentGuard::enter();
+    enable_eco_qos_and_low_priority();
 
     let cfg = load_config();
     let resolved_level = cli.resolved_log_level(cfg.logging_enabled);
@@ -1506,6 +1549,7 @@ fn run_daemon(cli: DaemonCli, started_at: Instant) -> Result<()> {
         }
         *cell.borrow_mut() = Some(st);
     });
+    trim_working_set();
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {

@@ -8,9 +8,7 @@ use gpui::{Context, Window};
 use ocasum_core::config::{
     AreaBehavior, Config, CustomScript, ForceMode, ScheduleMode, save_config,
 };
-use ocasum_core::config::{
-    ThemeMode, config_json_schema, load_daemon_status, validate_config_json_patch,
-};
+use ocasum_core::config::{ThemeMode, load_daemon_status, validate_config_json_patch};
 use ocasum_core::control::{
     ControlOp, ControlRequest, ControlResponse, EventHub, spawn_pipe_server, ui_pipe_name,
 };
@@ -71,7 +69,7 @@ pub fn build_ui_manifest(automation_enabled: bool) -> Value {
         "automation_api": automation_enabled,
         "pipe": ui_pipe_name(),
         "capabilities": caps,
-        "config_schema": config_json_schema(),
+        "config_schema_provider": "ocasum-ctl config schema",
         "ops": {
             "user": ["ping", "agent_manifest", "status", "config_get", "config_schema", "config_validate", "config_patch", "action"],
             "actions": ["toggle_theme", "light", "dark", "reload", "quit"]
@@ -164,7 +162,10 @@ pub fn handle_ui_request(
             Ok(v) => ControlResponse::ok(id, v),
             Err(e) => ControlResponse::err(id, e.to_string()),
         },
-        ControlOp::ConfigSchema => ControlResponse::ok(id, config_json_schema()),
+        ControlOp::ConfigSchema => ControlResponse::ok(
+            id,
+            json!({ "note": "Run 'ocasum-ctl config schema' for the full JSON Schema." }),
+        ),
         ControlOp::ConfigValidate { patch } => {
             match validate_config_json_patch(&app.cfg, &patch) {
                 Ok(next) => match serde_json::to_value(&next) {

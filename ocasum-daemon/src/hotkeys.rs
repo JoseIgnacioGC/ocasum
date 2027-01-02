@@ -1,4 +1,5 @@
 use ocasum_core::config::{Config, HotkeyBinding, update_daemon_status};
+use smallvec::SmallVec;
 use windows_sys::Win32::Foundation::{GetLastError, HWND};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
@@ -31,7 +32,7 @@ fn register_hotkey_group(
     hwnd: HWND,
     base: i32,
     bindings: &[HotkeyBinding],
-    conflicts: &mut Vec<String>,
+    conflicts: &mut SmallVec<String, 4>,
 ) {
     for (i, hk) in bindings.iter().take(MAX_HOTKEYS_PER_ACTION).enumerate() {
         if hk.vk == 0 {
@@ -53,7 +54,7 @@ fn register_hotkey_group(
 
 pub fn update_hotkeys(hwnd: HWND, cfg: &Config) {
     unregister_all_hotkeys(hwnd);
-    let mut conflicts: Vec<String> = Vec::new();
+    let mut conflicts: SmallVec<String, 4> = SmallVec::new();
     if cfg.hotkey_enabled {
         if !cfg.paused {
             register_hotkey_group(hwnd, HOTKEY_TOGGLE_BASE, &cfg.toggle_hotkeys, &mut conflicts);
@@ -90,6 +91,6 @@ pub fn update_hotkeys(hwnd: HWND, cfg: &Config) {
         );
     }
     let _ = update_daemon_status(env!("OCASUM_VERSION"), |st| {
-        st.hotkey_conflicts = conflicts;
+        st.hotkey_conflicts = conflicts.into_vec();
     });
 }

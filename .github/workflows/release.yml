@@ -61,7 +61,11 @@ jobs:
       - name: Build Ocasum workspace
         env:
           OCASUM_VERSION: ${{ steps.version.outputs.version }}
-        run: cargo build --workspace --release
+        run: |
+          cargo build --release -p ocasum-ui
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --profile release-lean -p ocasum-daemon -p ocasum-ctl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package portable archive
         run: |
@@ -73,7 +77,7 @@ jobs:
           }
           New-Item -ItemType Directory -Path $stage -Force | Out-Null
           Copy-Item "target/release/ocasum-ui.exe" $stage
-          Copy-Item "target/release/ocasum-daemon.exe" $stage
+          Copy-Item "target/release-lean/ocasum-daemon.exe" $stage
           Copy-Item "assets/ocasum.ico" $stage
           $zipPath = "dist/ocasum-windows-x64.zip"
           if (Test-Path $zipPath) {

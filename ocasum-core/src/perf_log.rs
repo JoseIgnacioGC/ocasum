@@ -2,11 +2,12 @@ use crate::config::logs_dir;
 use crate::telemetry::sample_current_process;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use foldhash::HashMap;
+use parking_lot::Mutex;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::Instant;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
@@ -101,15 +102,12 @@ pub fn init_perf_log(process_label: &str) {
         OpenOptions::new().create(true).append(true).open(&path).ok()
     });
     let slot = PERF_WRITER.get_or_init(|| Mutex::new(None));
-    if let Ok(mut guard) = slot.lock() {
-        *guard = file;
-    }
+    *slot.lock() = file;
 }
 
 pub fn flush_perf_log() {
     if let Some(slot) = PERF_WRITER.get()
-        && let Ok(mut guard) = slot.lock()
-        && let Some(file) = guard.as_mut()
+        && let Some(file) = slot.lock().as_mut()
     {
         let _ = file.flush();
     }
@@ -121,10 +119,8 @@ pub fn reset_perf_log() -> std::io::Result<()> {
     if path.exists() {
         fs::remove_file(&path)?;
     }
-    if let Some(slot) = PERF_WRITER.get()
-        && let Ok(mut guard) = slot.lock()
-    {
-        *guard = OpenOptions::new().create(true).append(true).open(&path).ok();
+    if let Some(slot) = PERF_WRITER.get() {
+        *slot.lock() = OpenOptions::new().create(true).append(true).open(&path).ok();
     }
     Ok(())
 }
@@ -136,9 +132,7 @@ fn write_record(rec: &PerfSpanRecord) {
     let Some(slot) = PERF_WRITER.get() else {
         return;
     };
-    if let Ok(mut guard) = slot.lock()
-        && let Some(file) = guard.as_mut()
-    {
+    if let Some(file) = slot.lock().as_mut() {
         let _ = writeln!(file, "{line}");
     }
 }

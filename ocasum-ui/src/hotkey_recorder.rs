@@ -1,6 +1,6 @@
 use ocasum_core::config::HotkeyBinding;
+use parking_lot::Mutex;
 use std::ptr::null_mut;
-use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
@@ -50,9 +50,9 @@ unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: WPARAM, l_param
         let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
         let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
 
-        if let Ok(mut guard) = HOOK_STATE.lock()
-            && let Some(state) = guard.as_mut()
         {
+            let mut guard = HOOK_STATE.lock();
+            if let Some(state) = guard.as_mut() {
                 if let Some(bit) = modifier_bit(vk) {
                     if is_down {
                         state.modifiers |= bit;
@@ -78,6 +78,7 @@ unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: WPARAM, l_param
                 if is_up {
                     return 1;
                 }
+            }
         }
     }
     // SAFETY: forwards unhandled hook events down the chain.
@@ -95,9 +96,7 @@ impl HotkeyRecorder {
         let (tx, rx) = mpsc::channel();
         let (tid_tx, tid_rx) = mpsc::channel();
 
-        if let Ok(mut guard) = HOOK_STATE.lock() {
-            *guard = Some(HookState { tx, modifiers: 0 });
-        }
+        *HOOK_STATE.lock() = Some(HookState { tx, modifiers: 0 });
 
         let handle = thread::spawn(move || {
             let tid = unsafe { GetCurrentThreadId() };
@@ -116,9 +115,7 @@ impl HotkeyRecorder {
                     UnhookWindowsHookEx(hook);
                 }
             }
-            if let Ok(mut guard) = HOOK_STATE.lock() {
-                *guard = None;
-            }
+            *HOOK_STATE.lock() = None;
         });
 
         let thread_id = tid_rx.recv().unwrap_or(0);
@@ -140,8 +137,6 @@ impl Drop for HotkeyRecorder {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
-        if let Ok(mut guard) = HOOK_STATE.lock() {
-            *guard = None;
-        }
+        *HOOK_STATE.lock() = None;
     }
 }

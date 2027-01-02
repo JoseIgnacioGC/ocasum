@@ -82,7 +82,7 @@ pub fn locate_daemon_exe() -> Option<PathBuf> {
             return Some(sibling);
         }
         if let Some(target_dir) = dir.parent() {
-            for profile in ["release", "debug"] {
+            for profile in ["release-lean", "release", "debug"] {
                 let ws_candidate = target_dir.join(profile).join(brand::DAEMON_EXE);
                 if ws_candidate.exists() {
                     return Some(ws_candidate);
